@@ -1,0 +1,9 @@
+config BR2_PACKAGE_UHYLIANT_BASE
+	bool "uhyliant-base"
+	depends on BR2_PACKAGE_DROPBEAR_OPENIPC
+	depends on BR2_PACKAGE_UBOOT_TOOLS
+	help
+	  FPV Uhyliant camera base: key-only SSH login (no password at all),
+	  first boot from the station's keys in the U-Boot environment, the
+	  guard, forgetting the operator at power-off, Waybeam defaults for
+	  FPV, no NTP and nothing that calls outside servers.

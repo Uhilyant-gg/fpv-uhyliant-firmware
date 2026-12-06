@@ -1,1 +1,33 @@
-# fpv-uhyliant-firmware
+# FPV Uhyliant — прошивка камери
+
+Наша прошивка для камери дрона на SigmaStar SSC30KQ + IMX335 (16 МБ). Основа — OpenIPC на закріпленому коміті
+(`openipc.lock`), відео — відкритий FPV-енкодер Waybeam (без Majestic), усе наше вже всередині.
+
+План і рішення власника: `docs/OWN_FIRMWARE_PLAN_UA.md` у репозиторії станції
+(`Uhilyant-gg/fpv-uhyliant-updates`).
+
+## Що в образі
+
+- Waybeam (HTTP API лише на `127.0.0.1`, станція говорить з ним через агента).
+- `uhagent` — агент станції (статус, керування по IP, захист від втрат); джерело — `src/agent/uhagent.c` станції.
+- Вхід лише SSH-ключами: пароля немає зовсім (`S50dropbear -s -g`, `root:*`). Ключ станції приходить через U-Boot env
+  під час прошивки (`uh_keys`), ключі розробника — лише публічні частини в `usr/share/uhyliant/keys/`.
+- Сторож (`uhguard`), забування станції при ввімкненні (`S01uhforget`), WireGuard. Без NTP, ZeroTier, Majestic.
+
+## Збірка
+
+```sh
+./build.sh                       # out/ssc30kq_uhyliant/: firmware.bin, пакет для sysupgrade, manifest.json
+BOARD=ssc30kq_lite ./build.sh    # офіційний lite з того самого дерева (для порівняння)
+```
+
+Linux x86-64 (Ubuntu 24.04): `automake autotools-dev bc build-essential cpio curl file git libncurses-dev libtool
+lzop make rsync unzip wget libssl-dev python3`. Перевірка образу: `tools/check_image.py` (розмір копії ≤ 7 МіБ,
+склад, жодного пароля чи приватного ключа).
+
+Ніколи не кладіть у цей репозиторій паролі чи приватні ключі.
+
+## Випуски
+
+Тег `v*` → CI збирає образ і кладе його в Releases цього репозиторію (позначка «тестова, на камері не перевірена»,
+доки не пройде день тестів) разом із `SHA256SUMS`. Станція бере образ лише за закріпленим SHA-256.

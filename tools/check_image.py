@@ -1,0 +1,126 @@
+"""Checks a built image and writes its manifest (out/<board>/manifest.json): sizes, SHA-256, what is inside.
+
+Fails (exit 1) when the image breaks a rule the station or the camera relies on:
+  - firmware.bin fits its slot (our board: one A/B copy = 7 MiB; any board: the 16 MB chip), the kernel fits what
+    U-Boot reads (2 MiB);
+  - our board: Waybeam, our agent, guard, forget, first boot, key-only SSH; no Majestic, ZeroTier, NTP, claim page,
+    no password for root, no private key anywhere.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import struct
+import sys
+from pathlib import Path
+
+KIB = 1024
+SLOT_KIB = 7 * 1024  # one A/B copy (docs/OWN_FIRMWARE_PLAN_UA.md, section 3)
+CHIP_FIRMWARE_KIB = 16 * 1024 - 320 - 256  # OpenIPC's split limit on 16 MB
+KERNEL_READ_KIB = 2048
+
+REQUIRED = [
+    "usr/bin/waybeam",
+    "usr/bin/json_cli",
+    "etc/waybeam.json",
+    "etc/init.d/S95waybeam",
+    "usr/bin/uhagent",
+    "usr/bin/uhguard",
+    "usr/bin/uhkeys",
+    "etc/init.d/S01uhforget",
+    "etc/init.d/S02uhfirstboot",
+    "etc/init.d/S99uhguard",
+    "usr/bin/wg",
+]
+FORBIDDEN = [
+    "usr/bin/majestic",
+    "etc/init.d/S95majestic",
+    "var/www/setup.html",
+    "usr/sbin/zerotier-one",
+    "etc/init.d/S90zerotier",
+    "etc/init.d/S49ntpd",
+    "usr/sbin/openipc-claim",
+]
+PRIVATE_KEY = re.compile(rb"-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----")
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def uimage_size(firmware: bytes) -> int:
+    magic, _, _, size = struct.unpack(">IIII", firmware[:16])
+    if magic != 0x27051956:
+        raise ValueError("firmware.bin does not start with a uImage")
+    return 64 + size
+
+
+def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
+    errors = []
+    firmware = (out / "firmware.bin").read_bytes()
+    kernel = uimage_size(firmware)
+    info = {
+        "board": board,
+        "firmware_bin": {"size": len(firmware), "sha256": hashlib.sha256(firmware).hexdigest()},
+        "kernel_size": kernel,
+        "rootfs_size": len(firmware) - kernel,
+        "packages": {p.name: {"size": p.stat().st_size, "sha256": sha256(p)} for p in sorted(out.glob("*.tgz"))},
+    }
+    limit = SLOT_KIB if "uhyliant" in board else CHIP_FIRMWARE_KIB
+    if len(firmware) > limit * KIB:
+        errors.append(f"firmware.bin {len(firmware) // KIB} KiB > {limit} KiB")
+    if kernel > KERNEL_READ_KIB * KIB:
+        errors.append(f"kernel {kernel // KIB} KiB > {KERNEL_READ_KIB} KiB")
+    release = {}
+    if (out / "os-release").exists():
+        for line in (out / "os-release").read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                release[key] = value.strip('"')
+    info["os_release"] = release
+    if "uhyliant" in board and target is not None:
+        for rel in REQUIRED:
+            if not (target / rel).exists():
+                errors.append(f"missing {rel}")
+        for rel in FORBIDDEN:
+            if (target / rel).exists():
+                errors.append(f"must not be in the image: {rel}")
+        if release.get("BUILD_OPTION") != "uhyliant" or not release.get("UHYLIANT_VERSION"):
+            errors.append("os-release has no BUILD_OPTION=uhyliant / UHYLIANT_VERSION")
+        shadow = (target / "etc/shadow").read_text().splitlines()
+        root = next((line for line in shadow if line.startswith("root:")), "")
+        if root.split(":")[1:2] != ["*"]:
+            errors.append("root must have no password (shadow field '*')")
+        dropbear = (target / "etc/init.d/S50dropbear").read_text()
+        if not re.search(r'DAEMON_ARGS="[^"]*-s\b', dropbear) or re.search(r'DAEMON_ARGS="[^"]*-B\b', dropbear):
+            errors.append("dropbear must run with -s (no password login) and without -B")
+        waybeam = json.loads((target / "etc/waybeam.json").read_text())
+        if waybeam.get("outgoing", {}).get("server") or waybeam.get("discovery", {}).get("enabled"):
+            errors.append("waybeam.json must send nowhere and announce nothing by default")
+        for path in target.rglob("*"):
+            if path.is_file() and not path.is_symlink() and path.stat().st_size < 64 * KIB:
+                if PRIVATE_KEY.search(path.read_bytes()):
+                    errors.append(f"private key in the image: {path.relative_to(target)}")
+        info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))
+    return info, errors
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--board", required=True)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--target", type=Path)
+    args = parser.parse_args(argv)
+    info, errors = check(args.board, args.out, args.target)
+    (args.out / "manifest.json").write_text(json.dumps(info, indent=2) + "\n")
+    print(json.dumps({k: info[k] for k in ("board", "firmware_bin", "kernel_size", "rootfs_size")}, indent=2))
+    for error in errors:
+        print(f"ERROR: {error}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

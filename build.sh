@@ -1,0 +1,91 @@
+#!/bin/sh
+# Builds the FPV Uhyliant camera firmware from the pinned OpenIPC tree (openipc.lock) and our additions (uhyliant/).
+#
+#   ./build.sh                  ssc30kq_uhyliant (our image: Waybeam, no Majestic)
+#   BOARD=ssc30kq_lite ./build.sh   the official lite image from the same pinned tree (reference)
+#
+# Output: out/<board>/ with firmware.bin, the sysupgrade package, sizes and SHA-256 (tools/check_image.py).
+set -eu
+
+ROOT=$(cd "$(dirname "$0")" && pwd)
+# Buildroot refuses a PATH with spaces (WSL adds the Windows one): keep only the parts without.
+PATH=$(echo "$PATH" | tr ':' '
+' | grep -v ' ' | paste -sd: -)
+export PATH
+. "$ROOT/openipc.lock"
+BOARD=${BOARD:-ssc30kq_uhyliant}
+SRC=${SRC:-$ROOT/work/openipc}
+DL=${BR2_DL_DIR:-$ROOT/work/dl}
+OUT=$ROOT/out/$BOARD
+export BR2_DL_DIR="$DL"
+
+say() { echo "== $*"; }
+
+# 1. The OpenIPC tree at the pinned commit, clean.
+if [ ! -d "$SRC/.git" ]; then
+	mkdir -p "$SRC"
+	git -C "$SRC" init -q
+	git -C "$SRC" remote add origin https://github.com/OpenIPC/firmware.git
+fi
+say "OpenIPC $OPENIPC_COMMIT"
+git -C "$SRC" fetch -q --depth 1 origin "$OPENIPC_COMMIT"
+git -C "$SRC" checkout -q --force FETCH_HEAD
+git -C "$SRC" clean -q -fdx -e output
+test "$(git -C "$SRC" rev-parse HEAD)" = "$OPENIPC_COMMIT"
+
+# 2. The toolchain: downloaded once, accepted only with the pinned SHA-256 (OpenIPC's release asset is replaced in
+#    place when they rebuild it, so a changed file must stop the build, not slip in).
+TC_DIR="$DL/toolchain-external-custom"
+TC_FILE="$TC_DIR/$(basename "$TOOLCHAIN_URL")"
+mkdir -p "$TC_DIR"
+if [ ! -f "$TC_FILE" ] || ! echo "$TOOLCHAIN_SHA256  $TC_FILE" | sha256sum -c --status; then
+	say "toolchain download"
+	curl -fsSL -o "$TC_FILE.part" "$TOOLCHAIN_URL"
+	mv "$TC_FILE.part" "$TC_FILE"
+fi
+echo "$TOOLCHAIN_SHA256  $TC_FILE" | sha256sum -c --status || {
+	echo "ERROR: toolchain SHA-256 differs from openipc.lock: $(sha256sum "$TC_FILE")" >&2
+	exit 1
+}
+
+# 3. Our additions: packages into general/package (+ one `source` line each), our board defconfig with the pinned
+#    kernel, late overlays / post-build hooks (they run after OpenIPC's own overlay, so ours win).
+for dir in "$ROOT"/uhyliant/package/*/; do
+	name=$(basename "$dir")
+	rm -rf "$SRC/general/package/$name"
+	cp -r "$dir" "$SRC/general/package/$name"
+	echo "source \"\$BR2_EXTERNAL_GENERAL_PATH/package/$name/Config.in\"" >>"$SRC/general/package/Config.in"
+done
+for cfg in "$ROOT"/uhyliant/configs/*_defconfig; do
+	sed -e "s/@LINUX_COMMIT@/$LINUX_COMMIT/g" "$cfg" >"$SRC/br-ext-chip-sigmastar/configs/$(basename "$cfg")"
+done
+cat "$ROOT/uhyliant/late-overlays.list" >>"$SRC/general/scripts/late-overlays.list"
+cat "$ROOT/uhyliant/late-post-build-hooks.list" >>"$SRC/general/scripts/late-post-build-hooks.list"
+# Waybeam's HTTP API has no login: on our image it listens on the camera itself only, the station reaches it through
+# our agent (HMAC). Applied to OpenIPC's own waybeam package (its pinned commit).
+cat "$ROOT/uhyliant/waybeam-loopback.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
+
+# 4. Build. Reproducible: fixed timestamps for every file in the image.
+export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)
+export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)
+export GIT_BRANCH=uhyliant
+export BUILD_ID="uhyliant-$GIT_HASH"
+export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.1.0-$GIT_HASH}
+say "make BOARD=$BOARD"
+(cd "$SRC" && make BOARD="$BOARD")
+# OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
+# to the end, so a missing line stops here.
+case "$BOARD" in *uhyliant*)
+	grep -q '^UHYLIANT_VERSION=' "$SRC/output/target/usr/lib/os-release" || {
+		echo "ERROR: our post-build hook did not finish (run it by hand: uhyliant/package/uhyliant-base/post-build.sh)" >&2
+		exit 1
+	} ;;
+esac
+
+# 5. Collect the result.
+rm -rf "$OUT"
+mkdir -p "$OUT"
+cp "$SRC"/output/images/firmware.bin "$SRC"/output/images/*.tgz "$OUT"/
+cp "$SRC"/output/target/usr/lib/os-release "$OUT"/os-release
+python3 "$ROOT/tools/check_image.py" --board "$BOARD" --out "$OUT" --target "$SRC/output/target"
+say "done: $OUT"

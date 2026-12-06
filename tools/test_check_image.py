@@ -1,0 +1,63 @@
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import check_image  # noqa: E402
+
+
+def uimage(body: bytes) -> bytes:
+    return struct.pack(">IIII", 0x27051956, 0, 0, len(body)) + b"\0" * 48 + body
+
+
+class CheckImage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.out = self.tmp / "out"
+        self.target = self.tmp / "target"
+        self.out.mkdir()
+        (self.out / "firmware.bin").write_bytes(uimage(b"k" * 1000) + b"r" * 5000)
+        (self.out / "os-release").write_text("BUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n")
+        for rel in check_image.REQUIRED:
+            path = self.target / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        (self.target / "etc/shadow").write_text("root:*:19477::::::\n")
+        (self.target / "etc/init.d/S50dropbear").write_text('DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"\n')
+        (self.target / "etc/waybeam.json").write_text(json.dumps({"outgoing": {"server": ""}, "discovery": {"enabled": False}}))
+        (self.target / "usr/share/uhyliant/keys").mkdir(parents=True)
+
+    def check(self):
+        return check_image.check("ssc30kq_uhyliant", self.out, self.target)
+
+    def test_good_image(self):
+        info, errors = self.check()
+        self.assertEqual(errors, [])
+        self.assertEqual(info["kernel_size"], 64 + 1000)
+
+    def test_password_or_blank_login_refused(self):
+        (self.target / "etc/shadow").write_text("root::19477::::::\n")
+        (self.target / "etc/init.d/S50dropbear").write_text('DAEMON_ARGS="-R -B -k -p 22"\n')
+        _, errors = self.check()
+        self.assertTrue(any("no password" in e for e in errors))
+        self.assertTrue(any("dropbear" in e for e in errors))
+
+    def test_majestic_and_private_key_refused(self):
+        majestic = self.target / "usr/bin/majestic"
+        majestic.write_text("x")
+        (self.target / "etc/key").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        _, errors = self.check()
+        self.assertTrue(any("majestic" in e for e in errors))
+        self.assertTrue(any("private key" in e for e in errors))
+
+    def test_too_big_for_a_slot(self):
+        (self.out / "firmware.bin").write_bytes(uimage(b"k") + b"r" * (7 * 1024 * 1024))
+        _, errors = self.check()
+        self.assertTrue(any("firmware.bin" in e for e in errors))
+
+
+if __name__ == "__main__":
+    unittest.main()
