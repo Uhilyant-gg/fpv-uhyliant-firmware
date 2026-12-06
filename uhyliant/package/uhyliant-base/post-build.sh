@@ -1,0 +1,46 @@
+#!/bin/sh
+# FPV Uhyliant post-build hook (after OpenIPC's own overlay and ours): modes, nothing that calls outside, the mark,
+# Waybeam defaults for FPV.
+set -eu
+T=$1
+chmod 600 "$T/etc/shadow"
+chmod 755 "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
+	"$T/etc/init.d/S99uhguard" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys"
+# No NTP (the station sets the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
+rm -f "$T/etc/init.d/S49ntpd" "$T/usr/sbin/openipc-claim"
+sed -i '\#^/usr/sbin/openipc-claim$#d' "$T/etc/shells" 2>/dev/null || true
+# The mark the station reads (firmware_pin.release_ok): BUILD_OPTION is the variant (uhyliant).
+grep -q '^BUILD_OPTION=uhyliant$' "$T/usr/lib/os-release"
+# Waybeam: nothing sent anywhere until the station asks (the agent sets the address), no mDNS, FPV defaults.
+# (No shutter limit here: Waybeam's IMX335 driver keeps the shutter at most 1/fps by itself.)
+python3 - "$T/etc/waybeam.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    cfg = json.load(f)
+want = {
+    ("outgoing", "enabled"): False,
+    ("outgoing", "server"): "",
+    ("discovery", "enabled"): False,
+    ("snapshot", "enabled"): False,
+    ("record", "enabled"): False,
+    ("video0", "size"): "1280x720",
+    ("video0", "fps"): 60,
+    ("video0", "bitrate"): 4096,
+    ("video0", "gopSize"): 1.0,
+    ("system", "webPort"): 80,
+}
+missing = []
+for (section, key), value in want.items():
+    if key in cfg.get(section, {}):
+        cfg[section][key] = value
+    else:
+        missing.append(f"{section}.{key}")
+if missing:
+    sys.exit("waybeam.json has no " + ", ".join(missing) + ": the pinned Waybeam changed, check the defaults")
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
+# Our version, written last: build.sh takes its presence as «this hook ran to the end».
+echo "UHYLIANT_VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"

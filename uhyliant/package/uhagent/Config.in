@@ -1,0 +1,8 @@
+config BR2_PACKAGE_UHAGENT
+	bool "uhagent"
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	help
+	  FPV Uhyliant camera agent: status for the station, the drone's
+	  controls over IP (HMAC-tagged UDP), loss protection (Reed-Solomon
+	  spares for the video) and a bridge to the Waybeam encoder's local
+	  HTTP API. Source: the station's src/agent/uhagent.c (openipc.lock).

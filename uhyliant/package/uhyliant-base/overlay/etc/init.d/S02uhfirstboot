@@ -1,0 +1,36 @@
+#!/bin/sh
+# FPV Uhyliant: who may log in. No password exists on this camera; SSH takes keys only (S50dropbear -s -g).
+#  - station keys: written by the station into the U-Boot environment when it flashed the camera (uh_keys, ';' between
+#    keys), moved here and deleted from the environment; group stations' keys are added later with `uhkeys add`;
+#  - developer keys: shipped in the image (/usr/share/uhyliant/keys/*.pub), so a new image replaces a lost one.
+# Also takes the station's device id (uh_id) and flash mark (uh_mark) the same way, and makes the camera's own
+# WireGuard key on its first boot (the private key never leaves the camera).
+case "$1" in
+start)
+	mkdir -p /etc/uhyliant
+	chmod 700 /etc/uhyliant
+	keys=$(fw_printenv -n uh_keys 2>/dev/null)
+	if [ -n "$keys" ]; then
+		echo "$keys" | tr ';' '\n' | while read -r key; do
+			[ -n "$key" ] && uhkeys add "$key" >/dev/null
+		done
+		fw_setenv uh_keys
+		logger -t uhfirstboot "station keys taken from the boot environment"
+	fi
+	id=$(fw_printenv -n uh_id 2>/dev/null)
+	if [ -n "$id" ]; then
+		echo "$id" >/etc/uhyliant-id
+		fw_setenv uh_id
+	fi
+	mark=$(fw_printenv -n uh_mark 2>/dev/null)
+	if [ -n "$mark" ]; then
+		echo "$mark" >/etc/uhyliant-flash
+		fw_setenv uh_mark
+	fi
+	if [ ! -s /etc/uhyliant/wg.key ] && command -v wg >/dev/null; then
+		(umask 077 && wg genkey >/etc/uhyliant/wg.key)
+	fi
+	uhkeys apply
+	sync
+	;;
+esac

@@ -1,0 +1,12 @@
+#!/bin/sh
+# FPV Uhyliant: the camera forgets where the station is at every power-on (before the network and the video start).
+# The station writes its address again after every connection (through the agent).
+case "$1" in
+start)
+	if [ -f /etc/waybeam.json ]; then
+		json_cli -s .outgoing.enabled false -i /etc/waybeam.json
+		json_cli -s .outgoing.server '""' -i /etc/waybeam.json
+	fi
+	rm -f /tmp/uh_station
+	;;
+esac

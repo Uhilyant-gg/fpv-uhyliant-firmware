@@ -1,0 +1,98 @@
+name: build
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts parse
+        run: |
+          for f in build.sh uhyliant/package/uhyliant-base/post-build.sh \
+                   uhyliant/package/uhyliant-base/overlay/etc/init.d/* \
+                   uhyliant/package/uhyliant-base/overlay/usr/bin/*; do
+            sh -n "$f" || exit 1
+          done
+      - name: Tools
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Agent source matches the station's pinned commit
+        run: |
+          . ./openipc.lock
+          curl -fsSL "https://raw.githubusercontent.com/$STATION_REPO/$AGENT_COMMIT/src/agent/uhagent.c" -o /tmp/uhagent.c
+          cmp /tmp/uhagent.c uhyliant/package/uhagent/src/uhagent.c
+      - name: No private key or password in the repository
+        run: |
+          ! grep -rIlE -- '-----BEGIN (OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----' --exclude-dir=.git .
+
+  firmware:
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [ssc30kq_uhyliant]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq automake autotools-dev bc build-essential cpio curl file git libncurses-dev \
+            libtool lzop make rsync unzip wget libssl-dev python3 squashfs-tools
+      - name: Downloads cache
+        uses: actions/cache@v4
+        with:
+          path: work/dl
+          key: dl-${{ hashFiles('openipc.lock') }}
+          restore-keys: dl-
+      - name: Compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.board }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.board }}-
+      - name: Build
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./build.sh
+      - name: Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.board }}
+          path: out/${{ matrix.board }}/
+          retention-days: 30
+
+  release:
+    # A tag v* = a test image in this repository's own Releases (owner, 2026-12-06), marked «not verified on a
+    # camera» until a test day passes. The station takes it only by its pinned SHA-256.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: firmware
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ssc30kq_uhyliant
+          path: image
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd image
+          sha256sum firmware.bin *.tgz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "$TAG (тестова, на камері не перевірена)" \
+            --notes "Тестовий образ для SSC30KQ + IMX335 (16 МБ). На справжній камері ще не перевірений. SHA-256 — у SHA256SUMS." \
+            firmware.bin *.tgz manifest.json os-release SHA256SUMS

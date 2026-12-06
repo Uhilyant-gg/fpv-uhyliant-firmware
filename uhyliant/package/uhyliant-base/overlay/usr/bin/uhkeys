@@ -1,0 +1,40 @@
+#!/bin/sh
+# FPV Uhyliant: the keys that may log in over SSH (no passwords exist on this camera).
+#   uhkeys add "<public key line>"     a station's key (kept in /etc/uhyliant/station_keys)
+#   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment)
+#   uhkeys list                        what may log in now
+#   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
+STATION=/etc/uhyliant/station_keys
+AUTH=/etc/dropbear/authorized_keys
+apply() {
+	mkdir -p /etc/dropbear
+	chmod 700 /etc/dropbear
+	{
+		[ -f "$STATION" ] && grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) ' "$STATION"
+		for f in /usr/share/uhyliant/keys/*.pub; do [ -f "$f" ] && grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) ' "$f"; done
+	} | awk '!seen[$2]++' >"$AUTH.new"
+	chmod 600 "$AUTH.new"
+	mv "$AUTH.new" "$AUTH"
+}
+case "$1" in
+add)
+	case "$2" in
+	ssh-ed25519\ * | ssh-rsa\ * | ecdsa-sha2-nistp256\ *) ;;
+	*) echo "not a public key" >&2; exit 1 ;;
+	esac
+	mkdir -p /etc/uhyliant
+	touch "$STATION"
+	chmod 600 "$STATION"
+	grep -qF "$(echo "$2" | cut -d' ' -f2)" "$STATION" || echo "$2" >>"$STATION"
+	apply
+	;;
+remove)
+	[ -n "$2" ] && [ -f "$STATION" ] || exit 1
+	grep -vF "$2" "$STATION" >"$STATION.new"
+	mv "$STATION.new" "$STATION"
+	apply
+	;;
+list) cat "$AUTH" 2>/dev/null ;;
+apply) apply ;;
+*) echo "usage: uhkeys add|remove|list|apply" >&2; exit 1 ;;
+esac

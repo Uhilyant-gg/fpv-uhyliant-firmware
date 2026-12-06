@@ -1,0 +1,40 @@
+#!/bin/sh
+# FPV Uhyliant camera guard (part of the image). The station notes on the camera every 20 s that it is there and
+# whether the drone is armed (/tmp/uh_station: at=<uptime> armed=1|0|u station=<ip>).
+#  - Wi-Fi off while armed, unless the station or the default route comes through it;
+#  - only when the last note said "not armed": no station for 180 s -> network restart, 900 s -> reboot.
+NOTE=/tmp/uh_station
+net_done=0
+wifi_off=0
+while true; do
+  sleep 10
+  [ -f "$NOTE" ] || continue
+  now=$(cut -d. -f1 /proc/uptime)
+  seen=$(sed -n 's/^at=//p' "$NOTE")
+  armed=$(sed -n 's/^armed=//p' "$NOTE")
+  station=$(sed -n 's/^station=//p' "$NOTE")
+  [ -n "$seen" ] && [ -n "$now" ] || continue
+  age=$((now - seen))
+  [ $age -lt 0 ] && age=0
+  if [ -d /sys/class/net/wlan0 ]; then
+    via_wifi=0
+    [ -n "$station" ] && ip route get "$station" 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
+    ip route show default 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
+    if [ "$armed" = 1 ] && [ $via_wifi = 0 ] && [ $wifi_off = 0 ]; then
+      ifconfig wlan0 down && wifi_off=1 && logger -t uhguard "wifi off: armed"
+    elif [ "$armed" = 0 ] && [ $wifi_off = 1 ]; then
+      ifconfig wlan0 up && wifi_off=0 && logger -t uhguard "wifi on: disarmed"
+    fi
+  fi
+  [ "$armed" = 0 ] || continue
+  if [ $age -lt 180 ]; then net_done=0; continue; fi
+  if [ $age -ge 900 ]; then
+    logger -t uhguard "no station for $age s: reboot"
+    rm -f "$NOTE"; sync; reboot; exit 0
+  fi
+  if [ $net_done = 0 ]; then
+    net_done=1
+    logger -t uhguard "no station for $age s: network restart"
+    if [ -x /etc/init.d/S40network ]; then /etc/init.d/S40network restart; else ifdown -a; ifup -a; fi
+  fi
+done
