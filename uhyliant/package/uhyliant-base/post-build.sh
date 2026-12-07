@@ -5,7 +5,7 @@ set -eu
 T=$1
 chmod 600 "$T/etc/shadow"
 chmod 755 "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
-	"$T/etc/init.d/S99uhguard" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys"
+	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S60uhuvc" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys"
 # No NTP (the station sets the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
 rm -f "$T/etc/init.d/S49ntpd" "$T/usr/sbin/openipc-claim"
 sed -i '\#^/usr/sbin/openipc-claim$#d' "$T/etc/shells" 2>/dev/null || true

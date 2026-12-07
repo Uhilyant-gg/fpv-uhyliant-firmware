@@ -64,6 +64,9 @@ cat "$ROOT/uhyliant/late-post-build-hooks.list" >>"$SRC/general/scripts/late-pos
 # Waybeam's HTTP API has no login: on our image it listens on the camera itself only, the station reaches it through
 # our agent (HMAC). Applied to OpenIPC's own waybeam package (its pinned commit).
 cat "$ROOT/uhyliant/waybeam-loopback.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
+# Picture-in-picture with a USB camera: our module in the Waybeam tree (uhyliant/waybeam/apply.py, after patching).
+cp -r "$ROOT/uhyliant/waybeam" "$SRC/general/package/waybeam/uhyliant"
+cat "$ROOT/uhyliant/waybeam-pip.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 
 # 4. Build. Reproducible: fixed timestamps for every file in the image.
 export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)

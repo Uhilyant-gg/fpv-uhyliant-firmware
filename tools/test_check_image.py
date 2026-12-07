@@ -29,6 +29,10 @@ class CheckImage(unittest.TestCase):
         (self.target / "etc/init.d/S50dropbear").write_text('DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"\n')
         (self.target / "etc/waybeam.json").write_text(json.dumps({"outgoing": {"server": ""}, "discovery": {"enabled": False}}))
         (self.target / "usr/share/uhyliant/keys").mkdir(parents=True)
+        uvc = self.target / "lib/modules/4.9.84/kernel/drivers/media/usb/uvc/uvcvideo.ko"
+        uvc.parent.mkdir(parents=True)
+        uvc.write_bytes(b"ko")
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip...")
 
     def check(self):
         return check_image.check("ssc30kq_uhyliant", self.out, self.target)
@@ -52,6 +56,13 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("majestic" in e for e in errors))
         self.assertTrue(any("private key" in e for e in errors))
+
+    def test_picture_in_picture_needed(self):
+        (self.target / "lib/modules/4.9.84/kernel/drivers/media/usb/uvc/uvcvideo.ko").unlink()
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF")
+        _, errors = self.check()
+        self.assertTrue(any("uvcvideo" in e for e in errors))
+        self.assertTrue(any("/api/v1/pip" in e for e in errors))
 
     def test_too_big_for_a_slot(self):
         (self.out / "firmware.bin").write_bytes(uimage(b"k") + b"r" * (7 * 1024 * 1024))
