@@ -7,12 +7,20 @@
 # station reads the public half (`uhwg pubkey`) and adds it to the hub. What the hub is comes from the station:
 # over SSH (`uhwg set` + `uhwg restart`) or, at a flash, from the U-Boot environment (uh_wg, S02uhfirstboot).
 #
+# The rendezvous «uh-meet» (owner, 2026-12-07: «2 зараз, 1 потім»): when the hub PC changes network (home Wi-Fi →
+# Starlink) the addresses in wg.conf are old. The hub publishes where it is now (id = sha256 of its public key); the
+# camera publishes its own public address and port the same way, so the hub sends toward the camera while the camera
+# sends toward the hub (both NATs open at once). No relay: behind two strict NATs the direct link may still fail.
+# Nothing there is secret (WireGuard proves who is at the other end); the camera's write token
+# /etc/uhyliant/meet.token is made here once and kept with the key.
+#
 #   uhwg pubkey            the camera's public key
 #   uhwg set               read the config from stdin, check it, keep it in /etc/uhyliant/wg.conf (nothing else)
 #   uhwg restart | up | down
 #   uhwg clear             forget the hub (config removed, link down)
 #   uhwg status            key=value lines for the station: address, endpoint, handshake age (s, -1 never), rx, tx
-#   uhwg watch             (S42uhwg) tries the hub's next address when the current one gets no handshake
+#   uhwg watch             (S42uhwg) tries the hub's next address when the current one gets no handshake, and talks
+#                          to the rendezvous
 #
 # Config (one key=value per line, nothing else is accepted):
 #   address=10.47.1.5/16   the camera's address in the group's network
@@ -20,15 +28,28 @@
 #   hub_key=<base64>       the hub's public key
 #   endpoint=host:port     the hub's addresses, tried in order (public IPv4, [IPv6], LAN, a name); one or more
 #   keepalive=15           seconds (optional)
-CONF=/etc/uhyliant/wg.conf
-KEY=/etc/uhyliant/wg.key
+#   listen=51848           the camera's own UDP port (optional; fixed, so the hub knows where to send)
+#   meet=https://host      the rendezvous (optional, together with meet_hub)
+#   meet_hub=<32 hex>      the hub's id there
+R=${UHWG_ROOT:-} # tests only: a directory standing in for /
+CONF=$R/etc/uhyliant/wg.conf
+KEY=$R/etc/uhyliant/wg.key
+TOKEN=$R/etc/uhyliant/meet.token
+CA=$R/usr/share/uhyliant/meet-ca.pem
 DEV=wg0
-INDEX=/var/run/uhwg.index
+NET=$R/sys/class/net
+RUN=$R/var/run
+INDEX=$RUN/uhwg.index
+MEET_EP=$RUN/uhwg.meet # the hub's addresses from the rendezvous (tried before the ones in wg.conf)
+MEET_STATE=$RUN/uhwg.meetstate
 TRY_S=20       # a new address gets this long for its first handshake
 STALE_S=150    # WireGuard shakes hands every 2 minutes while the link lives (keepalive keeps it alive)
+PUT_S=300      # the camera's own record: sent this often (the rendezvous writes it only when it changed, or 6 h)
+PUT_STALE_S=60 # … while the link is down (the camera's public address may just have changed)
+GET_S=30       # the hub's record: asked this often while the link is down
 
 value() { sed -n "s/^$1=//p" "$CONF" | head -n 1; }
-endpoints() { sed -n 's/^endpoint=//p' "$CONF"; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
 
 check() {
 	# $1 = file; every line must be one of the known keys with a safe value.
@@ -38,9 +59,20 @@ check() {
 	/^hub_key=[A-Za-z0-9+\/]{43}=$/ { k++; next }
 	/^endpoint=(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9][A-Za-z0-9.-]*):[0-9]{1,5}$/ { e++; next }
 	/^keepalive=[0-9]{1,3}$/ { next }
+	/^listen=[0-9]{1,5}$/ { l++; next }
+	/^meet=https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$/ { m++; next }
+	/^meet_hub=[0-9a-f]{32}$/ { h++; next }
 	/^$/ { next }
 	{ bad++ }
-	END { exit !(a == 1 && w == 1 && k == 1 && e >= 1 && !bad) }' "$1"
+	END { exit !(a == 1 && w == 1 && k == 1 && e >= 1 && l <= 1 && m <= 1 && m == h && !bad) }' "$1"
+}
+
+endpoints() {
+	# the rendezvous' addresses first (where the hub is now), then wg.conf's; each once
+	{
+		cat "$MEET_EP" 2>/dev/null
+		sed -n 's/^endpoint=//p' "$CONF"
+	} | awk 'NF && !seen[$0]++'
 }
 
 endpoint_at() {
@@ -57,7 +89,8 @@ up() {
 	ip link del dev "$DEV" 2>/dev/null
 	ip link add dev "$DEV" type wireguard || return 1
 	ka=$(value keepalive)
-	wg set "$DEV" private-key "$KEY" peer "$(value hub_key)" allowed-ips "$(value allowed)" \
+	lp=$(value listen)
+	wg set "$DEV" ${lp:+listen-port "$lp"} private-key "$KEY" peer "$(value hub_key)" allowed-ips "$(value allowed)" \
 		persistent-keepalive "${ka:-15}" || return 1
 	ip address add "$(value address)" dev "$DEV"
 	ip link set up dev "$DEV"
@@ -68,7 +101,7 @@ up() {
 use() {
 	# point the hub peer at address number $1 (a name is resolved now; a failure just waits for the next turn)
 	e=$(endpoint_at "$1") || return 1
-	echo "$1 $(cut -d. -f1 /proc/uptime)" >"$INDEX"
+	echo "$1 $(uptime_s)" >"$INDEX"
 	wg set "$DEV" peer "$(value hub_key)" endpoint "$e" 2>/dev/null
 }
 
@@ -80,17 +113,119 @@ handshake_age() {
 	echo $age
 }
 
+# --- the rendezvous ----------------------------------------------------------------------------------------------
+meet_on() { [ -n "$(value meet)" ] && [ -n "$(value meet_hub)" ] && command -v curl >/dev/null; }
+
+own_id() { wg pubkey <"$KEY" 2>/dev/null | tr -d '\n' | sha256sum | cut -c1-32; }
+
+token() {
+	if [ ! -s "$TOKEN" ]; then
+		(umask 077 && head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$TOKEN.new" && mv "$TOKEN.new" "$TOKEN")
+	fi
+	cat "$TOKEN" 2>/dev/null
+}
+
+meet_get() {
+	# GET $1 (a path) → stdout. Checked against our small CA list; a certificate problem falls back to no check for
+	# reading only (a forged answer can only point at a wrong address: WireGuard refuses anyone but the hub).
+	url="$(value meet)$1"
+	if [ -s "$CA" ]; then
+		curl -fsS -m 10 --cacert "$CA" "$url" 2>/dev/null && return 0
+		case $? in 35 | 51 | 58 | 60 | 77 | 83 | 90 | 91) ;; *) return 1 ;; esac
+	fi
+	curl -fsS -m 10 -k "$url" 2>/dev/null
+}
+
+meet_put() {
+	# PUT the camera's own record ($2) under its id ($1). The token goes in a header file (not on the command line)
+	# and only over a checked connection.
+	url="$(value meet)/v1/where/$1"
+	hdr=$RUN/uhwg.auth
+	(umask 077 && printf 'Authorization: Bearer %s\n' "$(token)" >"$hdr")
+	ca=
+	[ -s "$CA" ] && ca="--cacert $CA"
+	# shellcheck disable=SC2086
+	curl -fsS -m 10 $ca -X PUT -H @"$hdr" -H 'content-type: application/json' --data-binary "$2" "$url" >/dev/null 2>&1
+	ok=$?
+	rm -f "$hdr"
+	return $ok
+}
+
+own_record() {
+	lp=$(value listen)
+	v6=$(ip -6 -o address show scope global 2>/dev/null |
+		awk '{sub(/\/.*/, "", $4); if ($4 ~ /^[0-9a-fA-F:]+$/ && n < 4) { printf "%s\"%s\"", (n++ ? "," : ""), $4 }}')
+	printf '{"v":1,"port":%s,"v6":[%s]}' "${lp:-0}" "$v6"
+}
+
+hub_endpoints() {
+	# the hub's record (one line of JSON) → its addresses, each checked like wg.conf's
+	json=$(meet_get "/v1/where/$(value meet_hub)" | tr -d '\n\r ' | head -c 4096)
+	[ -n "$json" ] || return 1
+	port=$(echo "$json" | sed -n 's/.*"port":\([0-9]\{1,5\}\).*/\1/p')
+	[ -n "$port" ] || return 1
+	ip=$(echo "$json" | sed -n 's/.*"ip":"\([0-9A-Fa-f.:]*\)".*/\1/p')
+	{
+		case "$ip" in
+		*:*) echo "[$ip]:$port" ;;
+		?*) echo "$ip:$port" ;;
+		esac
+		for k in v6 lan; do
+			echo "$json" | sed -n "s/.*\"$k\":\[\([^]]*\)\].*/\1/p" | tr ',' '\n' | tr -d '"' | while read -r a; do
+				case "$a" in
+				*:*) echo "[$a]:$port" ;;
+				?*) echo "$a:$port" ;;
+				esac
+			done
+		done
+	} | awk '/^(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$/ && n < 8 { print; n++ }'
+}
+
+meet_tick() {
+	# $1 = 1 when the link is down. State file: <last put> <last get> <record sent>
+	meet_on || return 0
+	stale=$1
+	now=$(uptime_s)
+	set -- $(cat "$MEET_STATE" 2>/dev/null)
+	put=${1:--100000} got=${2:--100000} sent=${3:-}
+	rec=$(own_record)
+	every=$PUT_S
+	[ "$stale" = 1 ] && every=$PUT_STALE_S
+	if [ "$rec" != "$sent" ] || [ $((now - put)) -ge $every ]; then
+		id=$(own_id)
+		if [ -n "$id" ] && meet_put "$id" "$rec"; then
+			put=$now sent=$rec
+		else
+			put=$((now - every + 30)) # try again in 30 s
+		fi
+	fi
+	if [ "$stale" = 1 ] && [ $((now - got)) -ge $GET_S ]; then
+		got=$now
+		found=$(hub_endpoints)
+		if [ -n "$found" ] && [ "$found" != "$(cat "$MEET_EP" 2>/dev/null)" ]; then
+			echo "$found" >"$MEET_EP"
+			logger -t uhwg "hub found through the rendezvous: $(echo "$found" | tr '\n' ' ')"
+			[ -d "$NET/$DEV" ] && use 0 # the new place first, now
+		fi
+	fi
+	echo "$put $got $sent" >"$MEET_STATE"
+}
+
 watch() {
 	while true; do
 		sleep 5
-		[ -d "/sys/class/net/$DEV" ] && [ -s "$CONF" ] || continue
+		[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || continue
 		set -- $(cat "$INDEX" 2>/dev/null)
 		i=${1:-0}
 		since=${2:-0}
-		now=$(cut -d. -f1 /proc/uptime)
 		age=$(handshake_age)
-		if [ "$age" -ge 0 ] && [ "$age" -lt $STALE_S ]; then continue; fi
-		[ $((now - since)) -ge $TRY_S ] || continue
+		if [ "$age" -ge 0 ] && [ "$age" -lt $STALE_S ]; then
+			meet_tick 0
+			continue
+		fi
+		meet_tick 1
+		[ "$(cat "$INDEX" 2>/dev/null)" = "$i $since" ] || continue # the rendezvous just pointed it somewhere new
+		[ $(($(uptime_s) - since)) -ge $TRY_S ] || continue
 		use $((i + 1))
 	done
 }
@@ -99,7 +234,8 @@ status() {
 	echo "pub=$(wg pubkey <"$KEY" 2>/dev/null)"
 	[ -s "$CONF" ] || { echo "state=none"; return; }
 	echo "address=$(value address)"
-	if [ ! -d "/sys/class/net/$DEV" ]; then echo "state=down"; return; fi
+	if meet_on; then echo "meet=on"; else echo "meet=off"; fi
+	if [ ! -d "$NET/$DEV" ]; then echo "state=down"; return; fi
 	echo "state=up"
 	echo "endpoint=$(wg show "$DEV" endpoints 2>/dev/null | awk '{print $2; exit}')"
 	echo "handshake=$(handshake_age)"
@@ -109,8 +245,8 @@ status() {
 case "$1" in
 pubkey) wg pubkey <"$KEY" ;;
 set)
-	mkdir -p /etc/uhyliant
-	chmod 700 /etc/uhyliant
+	mkdir -p "$R/etc/uhyliant"
+	chmod 700 "$R/etc/uhyliant"
 	cat >"$CONF.new"
 	if ! check "$CONF.new"; then
 		rm -f "$CONF.new"
@@ -121,19 +257,26 @@ set)
 	mv "$CONF.new" "$CONF"
 	;;
 up) up ;;
-down) ip link del dev "$DEV" 2>/dev/null; true ;;
+down)
+	ip link del dev "$DEV" 2>/dev/null
+	true
+	;;
 restart)
-	if [ -x /etc/init.d/S42uhwg ]; then /etc/init.d/S42uhwg restart; else ip link del dev "$DEV" 2>/dev/null; up; fi
+	if [ -x "$R/etc/init.d/S42uhwg" ]; then "$R/etc/init.d/S42uhwg" restart; else
+		ip link del dev "$DEV" 2>/dev/null
+		up
+	fi
 	;;
 clear)
-	rm -f "$CONF"
+	rm -f "$CONF" "$MEET_EP" "$MEET_STATE"
 	ip link del dev "$DEV" 2>/dev/null
 	true
 	;;
 status) status ;;
 watch) watch ;;
+meet-tick) meet_tick "${2:-1}" ;; # one turn of the rendezvous (tests, and the station's «try now»)
 *)
-	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch" >&2
+	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch|meet-tick" >&2
 	exit 1
 	;;
 esac
