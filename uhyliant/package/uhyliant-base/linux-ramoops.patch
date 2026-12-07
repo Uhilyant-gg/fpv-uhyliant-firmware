@@ -1,0 +1,61 @@
+FPV Uhyliant: SigmaStar's reset-reason driver wired into the build, and 1 MiB of RAM for ramoops (pstore), outside everything Linux and the media heap use.
+Linux RAM starts at 0x20000000; the kernel is loaded at 0x21000000 (2 MiB) and runs from 0x20008000; the media heap
+(mma_heap) and CMA are taken from the top, below 0x2FFE0000. U-Boot relocates itself to the top of RAM.
+0x25000000 is in the middle of what Linux would otherwise hand out: no-map keeps it out of Linux.
+--- a/arch/arm/boot/dts/infinity6e-ssc012b-s01a.dts
++++ b/arch/arm/boot/dts/infinity6e-ssc012b-s01a.dts
+@@ -37,6 +37,22 @@
+         bootargs = "console=ttyS0,38400n8r androidboot.console=ttyS0 root=/dev/mtdblock0 init=/linuxrc LX_MEM=0x3ee0000 mma_heap=mma_heap_name0,miu=0,sz=0x2000000 mma_memblock_remove=1";
+     };
+ 
++    reserved-memory {
++        #address-cells = <1>;
++        #size-cells = <1>;
++        ranges;
++
++        ramoops@25000000 {
++            compatible = "ramoops";
++            reg = <0x25000000 0x100000>;
++            record-size = <0x10000>;
++            console-size = <0x20000>;
++            pmsg-size = <0x40000>;
++            ecc-size = <16>;
++            no-map;
++        };
++    };
++
+     /*!!IMPORTANT!! The reserved memory must be 1MB aligned*/
+     /*
+     reserved-memory {
+--- a/drivers/sstar/Kconfig
++++ b/drivers/sstar/Kconfig
+@@ -40,6 +40,7 @@
+ source "drivers/sstar/padmux/Kconfig"
+ source "drivers/sstar/rtc/Kconfig"
+ source "drivers/sstar/watchdog/Kconfig"
++source "drivers/sstar/rebootstate/Kconfig"
+ source "drivers/sstar/sar/Kconfig"
+ source "drivers/sstar/sar_key/Kconfig"
+ source "drivers/sstar/mma_heap/Kconfig"
+--- a/drivers/sstar/Makefile
++++ b/drivers/sstar/Makefile
+@@ -25,6 +25,7 @@
+ obj-$(CONFIG_MS_GPIO) += gpio/
+ obj-$(CONFIG_MS_PADMUX) += padmux/
+ obj-$(CONFIG_MS_WATCHDOG) += watchdog/
++obj-$(CONFIG_REBOOT_STATE) += rebootstate/
+ obj-$(CONFIG_MS_SAR) += sar/
+ obj-$(CONFIG_MS_SARKEY) += sar_key/
+ obj-$(CONFIG_MS_IRCUT) += ircut/
+--- a/drivers/sstar/rebootstate/reboot_state.c	2026-12-07 15:09:09.457146765 +0000
++++ b/drivers/sstar/rebootstate/reboot_state.c	2026-12-07 15:09:09.464410803 +0000
+@@ -1,3 +1,4 @@
++#include <linux/module.h>
+ #include <linux/irq.h>
+ #include <linux/gfp.h>
+ #include <linux/proc_fs.h>
+@@ -137,3 +138,4 @@
+ 
+ module_init(proc_reboot_state_init);
+ 
++MODULE_LICENSE("GPL");

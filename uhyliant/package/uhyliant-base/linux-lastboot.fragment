@@ -1,0 +1,10 @@
+# FPV Uhyliant: what happened before a reboot survives it (/tmp/uh-lastboot.log, S03uhlastboot). Modules on the
+# rootfs, nothing grows the kernel itself (only the device tree gets the ramoops node, linux-ramoops.patch).
+# pstore/ramoops: a kernel oops/panic, the kernel's last messages and our system log (pmsg) kept in 1 MiB of
+# reserved RAM: they survive a watchdog reset or a reboot, never a power cut, and never touch the flash.
+CONFIG_PSTORE=m
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+CONFIG_PSTORE_RAM=m
+# SigmaStar's reset reason (/proc/reboot_state/type: 1 watchdog, 2 reboot, 3 power on)
+CONFIG_REBOOT_STATE=m
