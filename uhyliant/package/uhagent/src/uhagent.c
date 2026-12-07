@@ -38,9 +38,20 @@
  * With watch=1 the agent also counts the bytes of the video it watches and reports that bitrate when the encoder
  * has no /metrics of its own (Waybeam).
  *
+ * The flight controller's data (protocol v5, owner, 2026-12-07, «запускай»): the station used to read the FC's UART
+ * through an SSH session running `cat` (≈10 % of the camera's CPU in dropbear). Now the agent reads the port named in
+ * its config (the port and speed the station found) while the station's status requests ask for it, and sends the
+ * bytes as they come, in tagged numbered pieces (type 0x84, ≤1200 bytes), to the station's address. It never changes
+ * the port's speed (the station's search set it; a port at another speed is not read: the station falls back to
+ * SSH). It writes to the port only (a) the channels with control=1, as before, and (b) MSP "read" questions the
+ * station asks (type 4: command ids only, each checked against a fixed list of read-only MSP commands; the agent
+ * builds the frame itself, with no payload). MAVLink and CRSF are only read. The port is closed again when the
+ * station stops asking (3 s), so the station's own UART check can use it.
+ *
  * Config, one key=value per line:
  *   key=<32 hex>  udp=5770  control=0|1
- *   port=/dev/ttyS2  baud=115200  protocol=msp|mavlink   (needed only with control=1)
+ *   port=/dev/ttyS2  baud=115200  protocol=msp|mavlink|crsf   (the flight controller: read on request; written
+ *                                                              only with control=1 and the MSP questions above)
  *   failsafe=stop|hold|values  timeout_ms=500  hold_ms=1000  fs=1500,1500,1000,1500,...
  *   metrics=127.0.0.1:80  temp_cmd=ipcinfo --temp      (tests point them elsewhere)
  *   fec=0                     (spares in %, until the station asks otherwise)
@@ -72,7 +83,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION 4
+#define VERSION 5
 #define METRICS_MAX 700 /* bytes of /metrics lines in one status answer */
 #define METRICS_OWN 32  /* room kept at the end for the agent's own line (uh_cpu_busy_pct) */
 #define ENC_PATH_MAX 64  /* bytes of an encoder request's path */
@@ -81,12 +92,17 @@
 #define KEY_LEN 16
 #define MAC_LEN 16
 #define TICK_MS 20
+#define FC_CHUNK 1200   /* bytes of the flight controller's data in one packet */
+#define FC_FLUSH_MS 10  /* the bytes read go out at least this often (fewer, bigger packets) */
+#define FC_IDLE_MS 3000 /* no status request asking for the data this long: the port is let go */
+#define FC_ASK_MAX 8    /* MSP questions in one request */
+#define FC_ASK_PER_S 40 /* MSP questions at most per second */
 
 enum { FS_STOP, FS_HOLD, FS_VALUES };
 enum { ST_IDLE, ST_ACTIVE, ST_HOLD, ST_FAILSAFE };
 
 static char port[128] = "";
-static int baud = 115200, mavlink = 0, udp_port = 5770, failsafe = FS_STOP;
+static int baud = 115200, mavlink = 0, crsf = 0, udp_port = 5770, failsafe = FS_STOP;
 static int timeout_ms = 500, hold_ms = 1000;
 static uint8_t key[KEY_LEN];
 static int have_key = 0;
@@ -164,7 +180,7 @@ static void load_config(const char *path) {
             snprintf(fec_to_host, sizeof fec_to_host, "%s", v);
         }
         else if (!strcmp(line, "baud")) baud = atoi(v);
-        else if (!strcmp(line, "protocol")) mavlink = !strcmp(v, "mavlink");
+        else if (!strcmp(line, "protocol")) { mavlink = !strcmp(v, "mavlink"); crsf = !strcmp(v, "crsf"); }
         else if (!strcmp(line, "udp")) udp_port = atoi(v);
         else if (!strcmp(line, "timeout_ms")) timeout_ms = atoi(v);
         else if (!strcmp(line, "hold_ms")) hold_ms = atoi(v);
@@ -188,6 +204,7 @@ static void load_config(const char *path) {
     if (hold_ms > 5000) hold_ms = 5000;
     if (fec_pct < 0) fec_pct = 0;
     if (fec_pct > 50) fec_pct = 50;
+    if (crsf) control = 0;  /* channels go as MSP or MAVLink only */
     if (!have_key || (control && !port[0])) { fprintf(stderr, "uhagent: config needs a key (and a port for control)\n"); exit(2); }
 }
 
@@ -197,23 +214,32 @@ static speed_t speed_of(int b) {
     case 19200: return B19200;
     case 38400: return B38400;
     case 57600: return B57600;
+    case 115200: return B115200;
     case 230400: return B230400;
     case 460800: return B460800;
     case 921600: return B921600;
-    default: return B115200;
+    default: return B0;  /* 420000 and the like: no termios code to compare with */
     }
 }
 
+/* The flight controller's port, opened for reading and writing. Its SPEED IS NEVER CHANGED here (the camera's UART
+ * driver reprograms its clock, divisor and DMA on a speed change, which hung the owner's SSC30KQ): only the raw
+ * mode, as the station's stty set it. A port at another speed than the config's is marked and never read. */
+static int fc_speed_bad = 0, fc_open_failed = 0;
+
 static int open_port(void) {
-    int fd = open(port, O_WRONLY | O_NOCTTY | O_NONBLOCK);
-    if (fd < 0) return -1;
+    int fd = open(port, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) { fc_open_failed = 1; return -1; }
+    fc_open_failed = 0;
     struct termios t;
     if (tcgetattr(fd, &t) == 0) {  /* a pty or a file in the tests has no line settings to change */
-        cfmakeraw(&t);
-        cfsetispeed(&t, speed_of(baud));
-        cfsetospeed(&t, speed_of(baud));
-        t.c_cflag |= CLOCAL;
+        speed_t want = speed_of(baud);
+        fc_speed_bad = want != B0 && cfgetispeed(&t) != want;
+        cfmakeraw(&t);  /* the speed bits are left as they are */
+        t.c_cflag |= CLOCAL | CREAD;
         tcsetattr(fd, TCSANOW, &t);
+    } else {
+        fc_speed_bad = 0;
     }
     return fd;
 }
@@ -876,6 +902,97 @@ static int fec_start(void) {
     return 0;
 }
 
+/* ---- the flight controller's data for the station (protocol v5) ---------------------------------------- */
+static int fc_fd = -1;                /* the port (also used for the channels with control=1) */
+static int fc_want = 0;               /* the station asks for the data */
+static int64_t fc_want_ms = -1;       /* its last status request asking for it */
+static struct sockaddr_storage fc_to; /* where the data go: the station's address of that request */
+static socklen_t fc_tolen = 0;
+static uint8_t fc_buf[FC_CHUNK];
+static int fc_len = 0;
+static int64_t fc_first_ms = 0;
+static uint32_t fc_seq = 0, fc_bytes = 0, fc_packets = 0, fc_asks = 0, fc_refused = 0;
+static int64_t fc_ask_window_ms = 0;
+static int fc_ask_in_window = 0;
+
+/* MSP v1 commands that only READ the flight controller's state (Betaflight/INAV/MultiWii numbering): nothing else is
+ * ever asked. 1 API_VERSION, 2 FC_VARIANT, 3 FC_VERSION, 4 BOARD_INFO, 5 BUILD_INFO, 10 NAME, 101 STATUS, 102 RAW_IMU,
+ * 103 SERVO, 104 MOTOR, 105 RC, 106 RAW_GPS, 107 COMP_GPS, 108 ATTITUDE, 109 ALTITUDE, 110 ANALOG, 111 RC_TUNING,
+ * 130 BATTERY_STATE, 134 ESC_SENSOR_DATA, 150 STATUS_EX. */
+static const uint8_t MSP_READS[] = {1, 2, 3, 4, 5, 10, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 130, 134, 150};
+
+static int msp_read_ok(int cmd) {
+    for (size_t i = 0; i < sizeof MSP_READS; i++)
+        if (MSP_READS[i] == cmd) return 1;
+    return 0;
+}
+
+static void fc_flush(int sock) {
+    if (!fc_len) return;
+    if (fc_tolen) {
+        /* Data (little endian): "UH" version 0x84 seq(u32, own count of these pieces) len(u16) then len bytes, then
+         * the tag. */
+        uint8_t r[10 + FC_CHUNK + MAC_LEN], tag[32];
+        r[0] = 'U'; r[1] = 'H'; r[2] = VERSION; r[3] = 0x84;
+        fc_seq++;
+        memcpy(r + 4, &fc_seq, 4);
+        r[8] = (uint8_t)(fc_len & 0xff); r[9] = (uint8_t)(fc_len >> 8);
+        memcpy(r + 10, fc_buf, (size_t)fc_len);
+        hmac_sha256(r, 10 + (size_t)fc_len, tag);
+        memcpy(r + 10 + fc_len, tag, MAC_LEN);
+        sendto(sock, r, 10 + (size_t)fc_len + MAC_LEN, 0, (struct sockaddr *)&fc_to, fc_tolen);
+        fc_packets++;
+    }
+    fc_len = 0;
+}
+
+static int fc_reading(int64_t now) {
+    return fc_want && port[0] && fc_want_ms >= 0 && now - fc_want_ms <= FC_IDLE_MS;
+}
+
+/* Opens the port while the station asks for the data (or for the channels); lets it go when neither is wanted. */
+static void fc_keep(int sock, int64_t now) {
+    int want = fc_reading(now);
+    if (want && fc_fd < 0) {
+        fc_fd = open_port();
+        if (fc_fd >= 0) tcflush(fc_fd, TCIFLUSH);  /* old bytes in the kernel's buffer: not news */
+    }
+    if (!want) {
+        fc_flush(sock);
+        if (fc_fd >= 0 && !control) { close(fc_fd); fc_fd = -1; }
+    }
+}
+
+static void fc_read(int sock, int64_t now) {
+    if (fc_fd < 0 || fc_speed_bad) return;
+    while (fc_len < FC_CHUNK) {
+        ssize_t n = read(fc_fd, fc_buf + fc_len, (size_t)(FC_CHUNK - fc_len));
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+        if (n <= 0) { close(fc_fd); fc_fd = -1; break; }  /* gone (or hung up): opened again when wanted */
+        if (!fc_len) fc_first_ms = now;
+        fc_len += (int)n;
+        fc_bytes += (uint32_t)n;
+    }
+    if (fc_len >= FC_CHUNK) fc_flush(sock);
+}
+
+/* The station's MSP questions: each id checked against the read-only list; the frame is built here, no payload. */
+static void fc_ask(const uint8_t *values, int count, int64_t now) {
+    if (now - fc_ask_window_ms >= 1000) { fc_ask_window_ms = now; fc_ask_in_window = 0; }
+    for (int i = 0; i < count && i < FC_ASK_MAX; i++) {
+        int cmd = values[2 * i] | values[2 * i + 1] << 8;
+        if (mavlink || crsf || !port[0] || fc_fd < 0 || fc_speed_bad || !msp_read_ok(cmd) ||
+            fc_ask_in_window >= FC_ASK_PER_S) {
+            fc_refused++;
+            continue;
+        }
+        uint8_t f[6] = {'$', 'M', '<', 0, (uint8_t)cmd, (uint8_t)cmd};
+        if (write(fc_fd, f, sizeof f) == (ssize_t)sizeof f) fc_asks++;
+        else fc_refused++;
+        fc_ask_in_window++;
+    }
+}
+
 static int state_at(int64_t now) {
     if (last_frame_ms < 0) return ST_IDLE;
     int64_t age = now - last_frame_ms;
@@ -884,9 +1001,10 @@ static int state_at(int64_t now) {
     return ST_FAILSAFE;
 }
 
-/* Packet: "UH" version type(1 = channels, 2 = status, 3 = encoder request) seq(u32 LE) count(u8) count*u16 LE, then
- * HMAC-SHA256(key, everything before) cut to 16 bytes. A status request carries one value: the spares for the
- * video in % (0 = none). An encoder request carries its path as bytes (two per value, NUL-padded). */
+/* Packet: "UH" version type(1 = channels, 2 = status, 3 = encoder request, 4 = MSP questions) seq(u32 LE) count(u8)
+ * count*u16 LE, then HMAC-SHA256(key, everything before) cut to 16 bytes. A status request carries the spares for
+ * the video in % (0 = none) and (v5) bit 0 of a second value: send the flight controller's data. An encoder request
+ * carries its path as bytes (two per value, NUL-padded). MSP questions carry the command ids. */
 static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *from, socklen_t fromlen) {
     if (n < 9 + MAC_LEN || b[0] != 'U' || b[1] != 'H' || b[2] != VERSION) { rejected++; return; }
     int count = b[8];
@@ -903,7 +1021,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         rejected++;
         return;
     }
-    if (b[3] != 1 && b[3] != 2 && b[3] != 3) { rejected++; return; }
+    if (b[3] < 1 || b[3] > 4) { rejected++; return; }
     last_seq = seq;
     memcpy(last_tag, b + n - MAC_LEN, MAC_LEN);
     if (b[3] == 3) {
@@ -932,6 +1050,10 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         if (busy) enc_answer(sock, b + 4, 503, "busy", from, fromlen);
         return;
     }
+    if (b[3] == 4) {
+        fc_ask(b + 9, count, now);
+        return;
+    }
     if (b[3] == 1) {
         ch_count = count > MAX_CH ? MAX_CH : count;
         for (int i = 0; i < ch_count; i++) {
@@ -942,11 +1064,20 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         frames++;
     } else if (b[3] == 2) {
         if (count >= 1) fec_set(b[9] | b[10] << 8);
+        int was = fc_reading(now);
+        fc_want = count >= 2 && (b[11] & 1);
+        if (fc_want && !was && fc_fd >= 0) tcflush(fc_fd, TCIFLUSH);  /* only what comes from now on */
+        fc_want_ms = now;
+        if (fc_want) { memcpy(&fc_to, from, sizeof fc_to); fc_tolen = fromlen; }
+        fc_keep(sock, now);
         /* Status (little endian): "UH" version 0x82 seq state frames(u32) rejected(u32) age_ms(u16) failsafe
          * control temp(i16, 0.1 °C) load(u16, ×100) uptime(u32 s) flags(bit 0: /metrics read, bit 1: the video
          * is watched, bit 2: spares go from the video's own port, bit 3: the encoder bridge is there) fec_pct(u8) flows(u8)
-         * fec_data(u32) fec_spares(u32) copies(u32) mlen(u16) then mlen bytes of /metrics lines, then the tag. */
-        uint8_t r[46 + METRICS_MAX + MAC_LEN], tag[32];
+         * fec_data(u32) fec_spares(u32) copies(u32), (v5) fc(u8: bit 0 a port in the config, bit 1 the data go out
+         * now, bit 2 the port is at another speed, bit 3 the port does not open, bit 4 MSP, bit 5 MAVLink, bit 6 CRSF)
+         * fc_bytes(u32) fc_packets(u32) fc_asks(u32) fc_refused(u32), mlen(u16) then mlen bytes of /metrics lines,
+         * then the tag. */
+        uint8_t r[63 + METRICS_MAX + MAC_LEN], tag[32];
         int64_t age = last_frame_ms < 0 ? 0xFFFF : now - last_frame_ms;
         r[0] = 'U'; r[1] = 'H'; r[2] = VERSION; r[3] = 0x82;
         memcpy(r + 4, b + 4, 4);
@@ -961,12 +1092,17 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         r[29] = (uint8_t)((metrics_ok ? 1 : 0) | (fec_sock >= 0 ? 2 : 0) | (fec_raw_ok ? 4 : 0) | (enc_host[0] ? 8 : 0));
         r[30] = (uint8_t)fec_pct; r[31] = (uint8_t)fec_flows_live(now);
         memcpy(r + 32, &fec_data, 4); memcpy(r + 36, &fec_spares, 4); memcpy(r + 40, &copies, 4);
-        r[44] = mlen & 0xff; r[45] = mlen >> 8;
-        memcpy(r + 46, metrics_text, mlen);
+        r[44] = (uint8_t)((port[0] ? 1 : 0) | (fc_reading(now) && fc_fd >= 0 && !fc_speed_bad ? 2 : 0) |
+                          (fc_speed_bad ? 4 : 0) | (fc_open_failed ? 8 : 0) |
+                          (port[0] ? (mavlink ? 32 : crsf ? 64 : 16) : 0));
+        memcpy(r + 45, &fc_bytes, 4); memcpy(r + 49, &fc_packets, 4);
+        memcpy(r + 53, &fc_asks, 4); memcpy(r + 57, &fc_refused, 4);
+        r[61] = mlen & 0xff; r[62] = mlen >> 8;
+        memcpy(r + 63, metrics_text, mlen);
         pthread_mutex_unlock(&health_lock);
-        hmac_sha256(r, 46 + mlen, tag);
-        memcpy(r + 46 + mlen, tag, MAC_LEN);
-        sendto(sock, r, 46 + mlen + MAC_LEN, 0, (struct sockaddr *)from, fromlen);
+        hmac_sha256(r, 63 + mlen, tag);
+        memcpy(r + 63 + mlen, tag, MAC_LEN);
+        sendto(sock, r, 63 + mlen + MAC_LEN, 0, (struct sockaddr *)from, fromlen);
         (void)sent;
     }
 }
@@ -998,11 +1134,11 @@ int main(int argc, char **argv) {
         if (sock < 0 || bind(sock, (struct sockaddr *)&addr4, sizeof addr4) < 0) { perror("uhagent: udp"); return 3; }
     }
     if (fec_start() < 0) { perror("uhagent: fec"); return 3; }
-    int fd = -1;
     int64_t next = now_ms();
     for (;;) {
         int64_t now = now_ms();
         int wait = (int)(next - now);
+        if (fc_len && fc_first_ms + FC_FLUSH_MS - now < wait) wait = (int)(fc_first_ms + FC_FLUSH_MS - now);
         if (wait < 0) wait = 0;
         struct timeval tv = {wait / 1000, (wait % 1000) * 1000};
         fd_set rd;
@@ -1013,6 +1149,11 @@ int main(int argc, char **argv) {
             FD_SET(fec_sock, &rd);
             if (fec_sock > top) top = fec_sock;
         }
+        int fc_in = fc_reading(now) && fc_fd >= 0 && !fc_speed_bad;
+        if (fc_in) {
+            FD_SET(fc_fd, &rd);
+            if (fc_fd > top) top = fc_fd;
+        }
         if (select(top + 1, &rd, NULL, NULL, &tv) > 0) {
             if (FD_ISSET(sock, &rd)) {
                 uint8_t b[128];
@@ -1022,9 +1163,12 @@ int main(int argc, char **argv) {
                 if (n > 0) handle(sock, b, n, &from, fl);
             }
             if (fec_sock >= 0 && FD_ISSET(fec_sock, &rd)) fec_read(now_ms());
+            if (fc_in && fc_fd >= 0 && FD_ISSET(fc_fd, &rd)) fc_read(sock, now_ms());
         }
         now = now_ms();
         fec_tick(now);
+        if (fc_len && now - fc_first_ms >= FC_FLUSH_MS) fc_flush(sock);
+        if (fc_fd >= 0 && !fc_reading(now)) fc_keep(sock, now);
         if (now < next) continue;
         next += TICK_MS;
         if (next < now) next = now + TICK_MS;
@@ -1034,10 +1178,10 @@ int main(int argc, char **argv) {
         if (st == ST_ACTIVE || st == ST_HOLD) { out = ch; n = ch_count; }
         else if (st == ST_FAILSAFE && failsafe == FS_VALUES && fs_count) { out = fs_ch; n = fs_count; }
         if (!control || !out || !n) continue;  /* no control, idle or "stop": nothing to the flight controller */
-        if (fd < 0) fd = open_port();
-        if (fd < 0) continue;
-        int w = mavlink ? write_mavlink(fd, out, n) : write_msp(fd, out, n);
-        if (w < 0 && errno != EAGAIN) { close(fd); fd = -1; }
+        if (fc_fd < 0) fc_fd = open_port();
+        if (fc_fd < 0) continue;
+        int w = mavlink ? write_mavlink(fc_fd, out, n) : write_msp(fc_fd, out, n);
+        if (w < 0 && errno != EAGAIN) { close(fc_fd); fc_fd = -1; }
         else sent++;
     }
 }
