@@ -1,0 +1,147 @@
+/* Host tests for the picture-in-picture core (run by CI's lint job: gcc, no camera). */
+#include "uh_pip_core.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+
+static void test_small_rect(void)
+{
+	UhRect r = uh_pip_small_rect(1280, 720, 30, 640, 480);
+	CHECK(r.w == 384);            /* 30 % of 1280 */
+	CHECK(r.h == 288);            /* 4:3 */
+	CHECK(r.w % UH_PIP_ALIGN_X == 0 && r.x % UH_PIP_ALIGN_X == 0);
+	CHECK(r.h % UH_PIP_ALIGN_Y == 0 && r.y % UH_PIP_ALIGN_Y == 0);
+	CHECK(r.x + r.w <= 1280 && r.x + r.w >= 1280 - 48);  /* the right edge, with a small margin */
+	CHECK(r.y > 0 && r.y < 40);                          /* the top */
+	/* the biggest size never takes more than half the height */
+	r = uh_pip_small_rect(1280, 720, 50, 640, 480);
+	CHECK(r.h <= 360 && r.w % 16 == 0);
+	/* out-of-range size is clamped, unknown source aspect = 4:3 */
+	r = uh_pip_small_rect(1280, 720, 5, 0, 0);
+	CHECK(r.w == 192 && r.h == 144);
+	/* 16:9 main camera into the small window (swap) */
+	r = uh_pip_small_rect(1280, 720, 25, 1280, 720);
+	CHECK(r.w == 320 && r.h == 180);
+}
+
+static void test_fit_rect(void)
+{
+	UhRect r = uh_pip_fit_rect(1280, 720, 640, 480);
+	CHECK(r.h == 720 && r.w == 960 && r.x == 160 && r.y == 0);
+	r = uh_pip_fit_rect(1280, 720, 1920, 1080);
+	CHECK(r.x == 0 && r.y == 0 && r.w == 1280 && r.h == 720);
+}
+
+static void test_query(void)
+{
+	UhPipSettings s;
+	char err[64];
+	uh_pip_defaults(&s);
+	CHECK(s.enabled == 1 && s.swap == 0 && s.size == 30);
+	CHECK(uh_pip_apply_query("", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("size=30", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("enabled=0&size=40", &s, err, sizeof(err)) == 1);
+	CHECK(s.enabled == 0 && s.size == 40);
+	CHECK(uh_pip_apply_query("swap=toggle", &s, err, sizeof(err)) == 1 && s.swap == 1);
+	CHECK(uh_pip_apply_query("swap=toggle", &s, err, sizeof(err)) == 1 && s.swap == 0);
+	CHECK(uh_pip_apply_query("size=99", &s, err, sizeof(err)) == -1 && s.size == 40 && strstr(err, "size"));
+	CHECK(uh_pip_apply_query("enabled=1&bogus=1", &s, err, sizeof(err)) == -1 && s.enabled == 0);
+	CHECK(uh_pip_apply_query("enabled", &s, err, sizeof(err)) == -1);
+	CHECK(uh_pip_apply_query("size=3x", &s, err, sizeof(err)) == -1);
+}
+
+static void test_settings_file(void)
+{
+	const char *path = "/tmp/uhpip-test.conf";
+	UhPipSettings a = {0, 1, 45}, b;
+	CHECK(uh_pip_settings_save(path, &a) == 0);
+	uh_pip_defaults(&b);
+	CHECK(uh_pip_settings_load(path, &b) == 0);
+	CHECK(b.enabled == 0 && b.swap == 1 && b.size == 45);
+	remove(path);
+	uh_pip_defaults(&b);
+	CHECK(uh_pip_settings_load(path, &b) == -1 && b.enabled == 1);
+}
+
+static void test_status_json(void)
+{
+	UhPipStatus st;
+	char buf[600];
+	memset(&st, 0, sizeof(st));
+	uh_pip_defaults(&st.set);
+	st.usb.present = st.usb.supported = 1;
+	strcpy(st.usb.name, "USB \"Cam\"\\x");
+	strcpy(st.usb.format, "YUYV");
+	st.usb.width = 640; st.usb.height = 480; st.usb.fps = 30;
+	st.active = 1; st.fps = 14.96;
+	/* the longest possible answer still fits the agent's bridge */
+	memset(st.usb.name, 'N', sizeof(st.usb.name) - 1);
+	memset(st.error, 'E', sizeof(st.error) - 1);
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
+	CHECK(strlen(buf) < 600);
+	strcpy(st.usb.name, "USB \"Cam\"\\x");
+	st.error[0] = '\0';
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
+	CHECK(strstr(buf, "\"name\":\"USB  Cam  x\""));
+	CHECK(strstr(buf, "\"fps\":15.0,"));
+	CHECK(strstr(buf, "\"present\":true"));
+	CHECK(uh_pip_status_json(buf, 20, &st) == -1);
+}
+
+static void test_pixels(void)
+{
+	/* black, white, pure-ish red in BT.601 */
+	CHECK(uh_pip_yuv_to_argb1555(16, 128, 128) == 0x8000);
+	CHECK(uh_pip_yuv_to_argb1555(235, 128, 128) == 0xFFFF);
+	CHECK((uh_pip_yuv_to_argb1555(81, 90, 240) & 0x7C00) == 0x7C00);
+
+	/* a 4x2 YUYV picture: left half black, right half white, scaled to 8x4 */
+	uint8_t yuyv[2][8] = {
+		{16, 128, 16, 128, 235, 128, 235, 128},
+		{16, 128, 16, 128, 235, 128, 235, 128},
+	};
+	uint16_t out[4][8];
+	memset(out, 0, sizeof(out));
+	uh_pip_yuyv_to_argb1555(&yuyv[0][0], 4, 2, 8, 0, (uint8_t *)out, 16, 8, 4);
+	CHECK(out[0][0] == 0x8000 && out[3][3] == 0x8000);
+	CHECK(out[0][4] == 0xFFFF && out[3][7] == 0xFFFF);
+
+	/* the same in UYVY */
+	uint8_t uyvy[1][8] = {{128, 16, 128, 16, 128, 235, 128, 235}};
+	memset(out, 0, sizeof(out));
+	uh_pip_yuyv_to_argb1555(&uyvy[0][0], 4, 1, 8, 1, (uint8_t *)out, 16, 8, 1);
+	CHECK(out[0][1] == 0x8000 && out[0][6] == 0xFFFF);
+
+	/* NV12 2x2 grey */
+	uint8_t y[4] = {126, 126, 126, 126}, uv[2] = {128, 128};
+	uint16_t o2[2][4];
+	uh_pip_nv12_to_argb1555(y, uv, 2, 2, 2, 2, (uint8_t *)o2, 8, 4, 2);
+	CHECK(o2[0][0] == o2[1][3] && (o2[0][0] & 0x8000));
+
+	/* frame and fill stay inside their rect */
+	uint16_t c[6][6];
+	memset(c, 0, sizeof(c));
+	UhRect r = {1, 1, 4, 4};
+	uh_pip_frame_argb1555((uint8_t *)c, 12, r, 1, UH_PIP_FRAME);
+	CHECK(c[1][1] == UH_PIP_FRAME && c[4][4] == UH_PIP_FRAME && c[2][2] == 0 && c[0][0] == 0 && c[5][5] == 0);
+}
+
+int main(void)
+{
+	test_small_rect();
+	test_fit_rect();
+	test_query();
+	test_settings_file();
+	test_status_json();
+	test_pixels();
+	if (failures) {
+		fprintf(stderr, "%d failure(s)\n", failures);
+		return 1;
+	}
+	printf("uh_pip_core: all passed\n");
+	return 0;
+}

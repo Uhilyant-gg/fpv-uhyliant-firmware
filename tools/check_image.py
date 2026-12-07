@@ -34,6 +34,8 @@ REQUIRED = [
     "etc/init.d/S02uhfirstboot",
     "etc/init.d/S99uhguard",
     "usr/bin/wg",
+    "usr/bin/uhwg",
+    "etc/init.d/S42uhwg",
 ]
 FORBIDDEN = [
     "usr/bin/majestic",
@@ -43,6 +45,7 @@ FORBIDDEN = [
     "etc/init.d/S90zerotier",
     "etc/init.d/S49ntpd",
     "usr/sbin/openipc-claim",
+    "etc/init.d/S98wireguard",
 ]
 PRIVATE_KEY = re.compile(rb"-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----")
 

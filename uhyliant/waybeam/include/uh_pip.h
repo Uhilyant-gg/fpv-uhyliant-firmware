@@ -1,0 +1,25 @@
+#ifndef UH_PIP_H
+#define UH_PIP_H
+
+#include <stdint.h>
+
+/*
+ * FPV Uhyliant picture-in-picture on Star6E (SSC30KQ), inside our Waybeam copy.
+ *
+ * ONE stream, composed on the camera: a USB (UVC) camera's picture is drawn into an MI_RGN overlay on VPE port0
+ * (the port the encoder takes), small in the top-right corner. Swap: the USB picture fills the frame and the main
+ * camera comes small into the corner from VPE port1 (a small NV12 tap). The station drives it through our agent:
+ *
+ *   GET /api/v1/pip                         status (JSON)
+ *   GET /api/v1/pip?enabled=1&swap=0&size=30  change (any subset; swap=toggle flips) and status
+ *
+ * Settings live in /etc/uhpip.conf (default: on, not swapped, 30 %). Nothing happens without a USB camera.
+ * Mutually exclusive with Waybeam's debug OSD (one MI_RGN user per process).
+ */
+
+/* Pipeline bring-up (after the debug OSD block): frame = the encoded frame. rgn_busy = the debug OSD holds MI_RGN. */
+void uh_pip_start(uint32_t frame_w, uint32_t frame_h, int rgn_busy);
+/* Pipeline teardown, before the VPE ports are unbound (closes port1, detaches the overlay). Idempotent. */
+void uh_pip_stop(void);
+
+#endif /* UH_PIP_H */

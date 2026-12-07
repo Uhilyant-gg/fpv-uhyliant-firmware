@@ -3,8 +3,8 @@
 #  - station keys: written by the station into the U-Boot environment when it flashed the camera (uh_keys, ';' between
 #    keys), moved here and deleted from the environment; group stations' keys are added later with `uhkeys add`;
 #  - developer keys: shipped in the image (/usr/share/uhyliant/keys/*.pub), so a new image replaces a lost one.
-# Also takes the station's device id (uh_id) and flash mark (uh_mark) the same way, and makes the camera's own
-# WireGuard key on its first boot (the private key never leaves the camera).
+# Also takes the station's device id (uh_id), flash mark (uh_mark) and group hub (uh_wg) the same way, and makes the
+# camera's own WireGuard key on its first boot (the private key never leaves the camera).
 case "$1" in
 start)
 	mkdir -p /etc/uhyliant
@@ -26,6 +26,14 @@ start)
 	if [ -n "$mark" ]; then
 		echo "$mark" >/etc/uhyliant-flash
 		fw_setenv uh_mark
+	fi
+	# The group's hub (station PC) as the station wrote it before the flash (uh_wg, ';' between lines); checked by
+	# uhwg, started by S42uhwg. Without it the camera waits for the station to set it over SSH.
+	wgconf=$(fw_printenv -n uh_wg 2>/dev/null)
+	if [ -n "$wgconf" ]; then
+		echo "$wgconf" | tr ';' '
+' | uhwg set || logger -t uhfirstboot "uh_wg refused"
+		fw_setenv uh_wg
 	fi
 	if [ ! -s /etc/uhyliant/wg.key ] && command -v wg >/dev/null; then
 		(umask 077 && wg genkey >/etc/uhyliant/wg.key)
