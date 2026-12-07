@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Adds our picture-in-picture (uh_pip) and anti-flicker (uh_flicker) to the pinned Waybeam tree: copies the sources, hooks start/stop into the
-Star6E pipeline and the build. Every anchor must occur exactly once, else the build stops (the pinned Waybeam moved).
+Star6E pipeline and the build. Also our resilience preset «uhyliant» (owner, 2026-12-07: the 1 Hz stutter): intra
+refresh at Waybeam's «balanced» wave (~0.5 s), no SVC-T (OSD-safe), and a GOP so long that a full frame comes only at
+the start and when the station asks for one after a loss (/request/idr); 30 s is only a safety net. Every anchor must occur exactly once, else the build stops (the pinned Waybeam moved).
 
     apply.py <waybeam source dir>
 """
@@ -26,6 +28,17 @@ EDITS = [
         "\tuh_pip_start(state->image_width, state->image_height, state->debug_osd != NULL);\n"
         "\t/* FPV Uhyliant: AE anti-flicker at the mains frequency (50 Hz by default; the IMX335 bin has 60). */\n"
         "\tuh_flicker_start();\n",
+    ),
+    (
+        "src/venc_config.c",
+        '\t\t{ "patrol",     "balanced", 0, 0, 4.0 },\n',
+        '\t\t{ "patrol",     "balanced", 0, 0, 4.0 },\n'
+        '\t\t{ "uhyliant",   "balanced", 0, 0, 30.0 },  /* FPV Uhyliant: intra refresh, IDR on request only */\n',
+    ),
+    (
+        "src/venc_api.c",
+        '"fpv, ltr, ltr:<1-255>";',
+        '"fpv, ltr, ltr:<1-255>, uhyliant";',
     ),
     (
         "src/star6e_pipeline.c",
@@ -58,7 +71,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_flicker: added to Waybeam")
+    print("uh_pip, uh_flicker, resilience «uhyliant»: added to Waybeam")
     return 0
 
 

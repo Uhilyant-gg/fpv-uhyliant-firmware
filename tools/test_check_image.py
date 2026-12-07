@@ -27,7 +27,15 @@ class CheckImage(unittest.TestCase):
             path.write_text("x")
         (self.target / "etc/shadow").write_text("root:*:19477::::::\n")
         (self.target / "etc/init.d/S50dropbear").write_text('DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"\n')
-        (self.target / "etc/waybeam.json").write_text(json.dumps({"outgoing": {"server": ""}, "discovery": {"enabled": False}}))
+        (self.target / "etc/waybeam.json").write_text(
+            json.dumps(
+                {
+                    "outgoing": {"server": ""},
+                    "discovery": {"enabled": False},
+                    "video0": {"resilience": "uhyliant", "qpDelta": 0},
+                }
+            )
+        )
         (self.target / "usr/share/uhyliant/keys").mkdir(parents=True)
         uvc = self.target / "lib/modules/4.9.84/kernel/drivers/media/usb/uvc/uvcvideo.ko"
         uvc.parent.mkdir(parents=True)
@@ -36,7 +44,7 @@ class CheckImage(unittest.TestCase):
             ko = self.target / "lib/modules/4.9.84/kernel" / rel
             ko.parent.mkdir(parents=True, exist_ok=True)
             ko.write_bytes(b"ko")
-        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...")
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...")
 
     def check(self):
         return check_image.check("ssc30kq_uhyliant", self.out, self.target)
@@ -68,6 +76,16 @@ class CheckImage(unittest.TestCase):
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
         self.assertTrue(any("/api/v1/flicker" in e for e in errors), "anti-flicker in our Waybeam too")
+
+    def test_intra_refresh_needed(self):
+        """Owner, 2026-12-07: no full frame every second (the 1 Hz stutter); a full frame only on the station's ask."""
+        (self.target / "etc/waybeam.json").write_text(
+            json.dumps({"outgoing": {"server": ""}, "video0": {"resilience": "off", "qpDelta": -12}})
+        )
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...")
+        _, errors = self.check()
+        self.assertTrue(any("resilience uhyliant" in e for e in errors))
+        self.assertTrue(any("preset «uhyliant»" in e for e in errors))
 
     def test_lastboot_modules_needed(self):
         (self.target / "lib/modules/4.9.84/kernel/fs/pstore/ramoops.ko").unlink()
