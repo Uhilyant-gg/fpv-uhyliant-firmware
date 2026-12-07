@@ -74,6 +74,7 @@
 
 #define VERSION 4
 #define METRICS_MAX 700 /* bytes of /metrics lines in one status answer */
+#define METRICS_OWN 32  /* room kept at the end for the agent's own line (uh_cpu_busy_pct) */
 #define ENC_PATH_MAX 64  /* bytes of an encoder request's path */
 #define ENC_BODY_MAX 600 /* bytes of the encoder's answer passed back */
 #define MAX_CH 16
@@ -341,6 +342,10 @@ static pthread_mutex_t health_lock = PTHREAD_MUTEX_INITIALIZER;
 static int16_t temp_dc = 0x7FFF;      /* chip temperature, 0.1 °C; 0x7FFF = unknown */
 static uint16_t load_c = 0xFFFF;      /* 1-minute load average × 100; 0xFFFF = unknown */
 static uint32_t uptime_s = 0;
+/* CPU busy %, from /proc/stat over the last second; -1 = unknown. The load average is no measure of it: on the
+ * SigmaStar chip the vendor's kernel threads (vif0_P0_MAIN, IspDriverThread…) sit in D state and keep it at 12–13
+ * with ~40 % of the CPU idle. Sent as a line «uh_cpu_busy_pct N» after the /metrics lines (old stations skip it). */
+static int cpu_busy = -1;
 static int metrics_ok = 0;
 static char metrics_text[METRICS_MAX + 1] = "";
 
@@ -367,7 +372,28 @@ static void read_proc(void) {
     if (f) { if (fscanf(f, "%lf", &load) != 1) load = -1; fclose(f); }
     f = fopen("/proc/uptime", "r");
     if (f) { if (fscanf(f, "%lf", &up) != 1) up = -1; fclose(f); }
+    /* cpu  user nice system idle iowait irq softirq steal: idle + iowait = not busy */
+    static unsigned long long last_total = 0, last_idle = 0;
+    unsigned long long v[8] = {0}, total = 0, idle;
+    int busy = -1, got = 0;
+    f = fopen("/proc/stat", "r");
+    if (f) {
+        got = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+                     &v[6], &v[7]);
+        fclose(f);
+    }
+    if (got >= 4) {
+        for (int i = 0; i < 8; i++) total += v[i];
+        idle = v[3] + v[4];
+        if (last_total && total > last_total && idle >= last_idle) {
+            unsigned long long dt = total - last_total, di = idle - last_idle;
+            busy = di >= dt ? 0 : (int)((dt - di) * 100 / dt);
+        }
+        last_total = total;
+        last_idle = idle;
+    }
     pthread_mutex_lock(&health_lock);
+    cpu_busy = busy;
     load_c = load < 0 ? 0xFFFF : load * 100 > 65000 ? 65000 : (uint16_t)(load * 100 + 0.5);
     uptime_s = up < 0 ? 0 : (uint32_t)up;
     pthread_mutex_unlock(&health_lock);
@@ -437,7 +463,7 @@ static void read_metrics(void) {
         char *save = NULL;
         for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
             size_t len = strcspn(line, "\r");
-            if (line[0] == '#' || !strstr(line, "venc") || used + len + 1 > METRICS_MAX) continue;
+            if (line[0] == '#' || !strstr(line, "venc") || used + len + 1 > METRICS_MAX - METRICS_OWN) continue;
             memcpy(kept + used, line, len);
             used += len;
             kept[used++] = '\n';
@@ -451,6 +477,7 @@ static void read_metrics(void) {
         ok = 1;
     }
     pthread_mutex_lock(&health_lock);
+    if (cpu_busy >= 0) used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_cpu_busy_pct %d\n", cpu_busy);
     metrics_ok = ok;
     memcpy(metrics_text, kept, used + 1);
     pthread_mutex_unlock(&health_lock);
