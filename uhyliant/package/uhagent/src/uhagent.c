@@ -98,6 +98,9 @@ static char temp_cmd[128] = "ipcinfo --temp";
 static int fec_pct = 0, fec_test_port = 0;
 static char enc_host[64] = "";
 static int enc_port = 80, watch_always = 0;
+/* Our own firmware: the IR-cut filter's two GPIO pins (config ircut=P1,P2; the station reads them from the official
+ * firmware's majestic.yaml before flashing ours). -1 = unknown: «night on/off» answers 404. */
+static int ircut_pin1 = -1, ircut_pin2 = -1;
 static char fec_to_host[64] = "";
 static int fec_to_port = 0;
 
@@ -141,6 +144,13 @@ static void load_config(const char *path) {
         }
         else if (!strcmp(line, "fec")) fec_pct = atoi(v);
         else if (!strcmp(line, "watch")) watch_always = atoi(v) == 1;
+        else if (!strcmp(line, "ircut")) {
+            int a = -1, b = -1;
+            if (sscanf(v, "%d,%d", &a, &b) == 2 && a >= 0 && a < 512 && b >= 0 && b < 512 && a != b) {
+                ircut_pin1 = a;
+                ircut_pin2 = b;
+            }
+        }
         else if (!strcmp(line, "encoder")) {
             char *colon = strrchr(v, ':');
             if (colon) { *colon = 0; enc_port = atoi(colon + 1); }
@@ -506,6 +516,44 @@ static int enc_path_ok(const char *p) {
     return 1;
 }
 
+/* IR-cut filter («шторка», day/night): a short pulse on its two pins, like majestic does (day: pin1, night: pin2),
+ * then both low so the coil is not left powered. In its own thread: the 50 Hz control loop never waits. */
+static void gpio_write(int pin, const char *file, const char *value) {
+    char path[64];
+    snprintf(path, sizeof path, "/sys/class/gpio/gpio%d/%s", pin, file);
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(value, f); fclose(f); }
+}
+
+static void gpio_out(int pin, int value) {
+    char path[64];
+    snprintf(path, sizeof path, "/sys/class/gpio/gpio%d", pin);
+    if (access(path, F_OK)) {
+        FILE *f = fopen("/sys/class/gpio/export", "w");
+        if (f) { fprintf(f, "%d", pin); fclose(f); }
+    }
+    gpio_write(pin, "direction", "out");
+    gpio_write(pin, "value", value ? "1" : "0");
+}
+
+static void *ircut_pulse(void *arg) {
+    int night = arg != NULL;
+    gpio_out(ircut_pin1, !night);
+    gpio_out(ircut_pin2, night);
+    usleep(150 * 1000);
+    gpio_out(ircut_pin1, 0);
+    gpio_out(ircut_pin2, 0);
+    return NULL;
+}
+
+static int ircut(int night) {
+    if (ircut_pin1 < 0 || ircut_pin2 < 0) return 404;
+    pthread_t t;
+    if (pthread_create(&t, NULL, ircut_pulse, night ? (void *)1 : NULL)) return 503;
+    pthread_detach(t);
+    return 200;
+}
+
 static void *health_loop(void *unused) {
     (void)unused;
     for (int i = 0;; i++) {
@@ -836,6 +884,11 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         size_t len = (size_t)count * 2 > ENC_PATH_MAX ? ENC_PATH_MAX : (size_t)count * 2;
         memcpy(path, b + 9, len);
         path[len] = 0;
+        if (!strcmp(path, "/night/on") || !strcmp(path, "/night/off")) {
+            int status = ircut(!strcmp(path, "/night/on"));
+            enc_answer(sock, b + 4, status, status == 200 ? "ok" : "no ircut", from, fromlen);
+            return;
+        }
         if (!enc_host[0] || !enc_path_ok(path)) { enc_answer(sock, b + 4, 400, "refused", from, fromlen); return; }
         pthread_mutex_lock(&enc_lock);
         int busy = enc_pending;
