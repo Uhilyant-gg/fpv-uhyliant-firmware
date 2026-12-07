@@ -118,8 +118,11 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         for rel in LASTBOOT_MODULES:
             if not list(target.glob(f"lib/modules/*/kernel/{rel}")):
                 errors.append(f"missing {rel.rsplit('/', 1)[1]} (the last log across a reset)")
-        if b"/api/v1/pip" not in (target / "usr/bin/waybeam").read_bytes():
+        waybeam_bin = (target / "usr/bin/waybeam").read_bytes()
+        if b"/api/v1/pip" not in waybeam_bin:
             errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
+        if b"/api/v1/flicker" not in waybeam_bin:
+            errors.append("waybeam has no anti-flicker (/api/v1/flicker)")
         info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))
     return info, errors
 

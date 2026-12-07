@@ -36,7 +36,7 @@ class CheckImage(unittest.TestCase):
             ko = self.target / "lib/modules/4.9.84/kernel" / rel
             ko.parent.mkdir(parents=True, exist_ok=True)
             ko.write_bytes(b"ko")
-        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip...")
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...")
 
     def check(self):
         return check_image.check("ssc30kq_uhyliant", self.out, self.target)
@@ -67,6 +67,7 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
+        self.assertTrue(any("/api/v1/flicker" in e for e in errors), "anti-flicker in our Waybeam too")
 
     def test_lastboot_modules_needed(self):
         (self.target / "lib/modules/4.9.84/kernel/fs/pstore/ramoops.ko").unlink()
