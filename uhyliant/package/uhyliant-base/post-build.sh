@@ -15,6 +15,9 @@ sed -i '\#^/usr/sbin/openipc-claim$#d' "$T/etc/shells" 2>/dev/null || true
 grep -q '^BUILD_OPTION=uhyliant$' "$T/usr/lib/os-release"
 # Waybeam: nothing sent anywhere until the station asks (the agent sets the address), no mDNS, FPV defaults.
 # (No shutter limit here: Waybeam's IMX335 driver keeps the shutter at most 1/fps by itself.)
+# Intra refresh instead of a full frame every second (owner, 2026-12-07: the 1 Hz stutter): resilience «uhyliant»
+# (our preset, waybeam/apply.py; it owns the GOP), and qpDelta 0: Waybeam's −12 starves the full frame (2,2 KB
+# against 8,9 KB on the owner's camera), so the one the station asks for after a loss came out blurred.
 python3 - "$T/etc/waybeam.json" <<'PY'
 import json, sys
 path = sys.argv[1]
@@ -29,7 +32,9 @@ want = {
     ("video0", "size"): "1280x720",
     ("video0", "fps"): 60,
     ("video0", "bitrate"): 4096,
-    ("video0", "gopSize"): 1.0,
+    ("video0", "gopSize"): 30.0,
+    ("video0", "resilience"): "uhyliant",
+    ("video0", "qpDelta"): 0,
     ("system", "webPort"): 80,
 }
 missing = []

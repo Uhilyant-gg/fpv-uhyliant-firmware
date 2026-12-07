@@ -108,6 +108,9 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         waybeam = json.loads((target / "etc/waybeam.json").read_text())
         if waybeam.get("outgoing", {}).get("server") or waybeam.get("discovery", {}).get("enabled"):
             errors.append("waybeam.json must send nowhere and announce nothing by default")
+        video0 = waybeam.get("video0", {})
+        if video0.get("resilience") != "uhyliant" or video0.get("qpDelta") != 0:
+            errors.append("waybeam.json must run intra refresh (resilience uhyliant, qpDelta 0): no 1 Hz stutter")
         for path in target.rglob("*"):
             if path.is_file() and not path.is_symlink() and path.stat().st_size < 64 * KIB:
                 if PRIVATE_KEY.search(path.read_bytes()):
@@ -123,6 +126,8 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
             errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
         if b"/api/v1/flicker" not in waybeam_bin:
             errors.append("waybeam has no anti-flicker (/api/v1/flicker)")
+        if b"uhyliant" not in waybeam_bin:
+            errors.append("waybeam has no resilience preset «uhyliant» (intra refresh)")
         info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))
     return info, errors
 
