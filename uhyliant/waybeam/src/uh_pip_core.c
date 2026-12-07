@@ -1,0 +1,314 @@
+/*
+ * FPV Uhyliant picture-in-picture: geometry, settings, status and pixel conversion (no hardware here).
+ */
+#include "uh_pip_core.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void uh_pip_defaults(UhPipSettings *s)
+{
+	s->enabled = 1;
+	s->swap = 0;
+	s->size = UH_PIP_SIZE_DEFAULT;
+}
+
+void uh_pip_sanitize(UhPipSettings *s)
+{
+	s->enabled = s->enabled ? 1 : 0;
+	s->swap = s->swap ? 1 : 0;
+	if (s->size < UH_PIP_SIZE_MIN)
+		s->size = UH_PIP_SIZE_MIN;
+	if (s->size > UH_PIP_SIZE_MAX)
+		s->size = UH_PIP_SIZE_MAX;
+}
+
+static uint32_t align_down(uint32_t v, uint32_t a)
+{
+	return v - v % a;
+}
+
+UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h)
+{
+	UhRect r = {0, 0, 0, 0};
+	uint32_t margin_x, margin_y;
+
+	if (!frame_w || !frame_h)
+		return r;
+	if (!src_w || !src_h) {
+		src_w = 4;
+		src_h = 3;
+	}
+	if (size_pct < UH_PIP_SIZE_MIN)
+		size_pct = UH_PIP_SIZE_MIN;
+	if (size_pct > UH_PIP_SIZE_MAX)
+		size_pct = UH_PIP_SIZE_MAX;
+	r.w = align_down(frame_w * size_pct / 100, UH_PIP_ALIGN_X);
+	if (r.w < 64)
+		r.w = frame_w < 64 ? align_down(frame_w, UH_PIP_ALIGN_X) : 64;
+	r.h = align_down((uint32_t)((uint64_t)r.w * src_h / src_w), UH_PIP_ALIGN_Y);
+	if (r.h > frame_h / 2) {
+		r.h = align_down(frame_h / 2, UH_PIP_ALIGN_Y);
+		r.w = align_down((uint32_t)((uint64_t)r.h * src_w / src_h), UH_PIP_ALIGN_X);
+	}
+	margin_x = align_down(frame_w * 2 / 100, UH_PIP_ALIGN_X);
+	if (margin_x < UH_PIP_ALIGN_X)
+		margin_x = UH_PIP_ALIGN_X;
+	margin_y = align_down(frame_h * 3 / 100, UH_PIP_ALIGN_Y);
+	r.x = frame_w > r.w + margin_x ? align_down(frame_w - r.w - margin_x, UH_PIP_ALIGN_X) : 0;
+	r.y = margin_y;
+	return r;
+}
+
+UhRect uh_pip_fit_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint32_t src_h)
+{
+	UhRect r = {0, 0, frame_w, frame_h};
+
+	if (!src_w || !src_h || !frame_w || !frame_h)
+		return r;
+	if ((uint64_t)frame_w * src_h > (uint64_t)frame_h * src_w) {
+		/* the frame is wider: bars left and right */
+		r.w = align_down((uint32_t)((uint64_t)frame_h * src_w / src_h), UH_PIP_ALIGN_X);
+		r.x = align_down((frame_w - r.w) / 2, UH_PIP_ALIGN_X);
+	} else {
+		r.h = align_down((uint32_t)((uint64_t)frame_w * src_h / src_w), UH_PIP_ALIGN_Y);
+		r.y = align_down((frame_h - r.h) / 2, UH_PIP_ALIGN_Y);
+	}
+	return r;
+}
+
+static int parse_flag(const char *v, int *out)
+{
+	if (!strcmp(v, "1") || !strcmp(v, "true") || !strcmp(v, "on")) {
+		*out = 1;
+		return 0;
+	}
+	if (!strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "off")) {
+		*out = 0;
+		return 0;
+	}
+	return -1;
+}
+
+int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t errlen)
+{
+	UhPipSettings next = *s;
+	char buf[256];
+	char *save = NULL, *item;
+
+	if (err && errlen)
+		err[0] = '\0';
+	if (!query || !*query)
+		return 0;
+	if (strlen(query) >= sizeof(buf)) {
+		snprintf(err, errlen, "query too long");
+		return -1;
+	}
+	strcpy(buf, query);
+	for (item = strtok_r(buf, "&", &save); item; item = strtok_r(NULL, "&", &save)) {
+		char *eq = strchr(item, '=');
+		const char *key = item, *val;
+		if (!eq) {
+			snprintf(err, errlen, "no value for %.20s", key);
+			return -1;
+		}
+		*eq = '\0';
+		val = eq + 1;
+		if (!strcmp(key, "enabled")) {
+			if (parse_flag(val, &next.enabled)) {
+				snprintf(err, errlen, "enabled must be 0 or 1");
+				return -1;
+			}
+		} else if (!strcmp(key, "swap")) {
+			if (!strcmp(val, "toggle"))
+				next.swap = !next.swap;
+			else if (parse_flag(val, &next.swap)) {
+				snprintf(err, errlen, "swap must be 0, 1 or toggle");
+				return -1;
+			}
+		} else if (!strcmp(key, "size")) {
+			char *end = NULL;
+			long v = strtol(val, &end, 10);
+			if (!*val || *end || v < UH_PIP_SIZE_MIN || v > UH_PIP_SIZE_MAX) {
+				snprintf(err, errlen, "size must be %d..%d", UH_PIP_SIZE_MIN, UH_PIP_SIZE_MAX);
+				return -1;
+			}
+			next.size = (int)v;
+		} else {
+			snprintf(err, errlen, "unknown key %.20s", key);
+			return -1;
+		}
+	}
+	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size)
+		return 0;
+	*s = next;
+	return 1;
+}
+
+int uh_pip_settings_load(const char *path, UhPipSettings *s)
+{
+	FILE *f = fopen(path, "r");
+	char line[64];
+
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		char *nl = strchr(line, '\n');
+		char err[8];
+		if (nl)
+			*nl = '\0';
+		if (line[0] && line[0] != '#')
+			(void)uh_pip_apply_query(line, s, err, sizeof(err));
+	}
+	fclose(f);
+	uh_pip_sanitize(s);
+	return 0;
+}
+
+int uh_pip_settings_save(const char *path, const UhPipSettings *s)
+{
+	char tmp[256];
+	FILE *f;
+
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	f = fopen(tmp, "w");
+	if (!f)
+		return -1;
+	fprintf(f, "enabled=%d\nswap=%d\nsize=%d\n", s->enabled, s->swap, s->size);
+	if (fclose(f) != 0)
+		return -1;
+	return rename(tmp, path);
+}
+
+/* A device name into JSON: printable ASCII only, no quotes or backslashes (names come from USB descriptors). */
+static void json_safe(char *out, size_t n, const char *in)
+{
+	size_t j = 0;
+	for (size_t i = 0; in[i] && j + 1 < n; i++) {
+		unsigned char c = (unsigned char)in[i];
+		out[j++] = (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') ? (char)c : ' ';
+	}
+	out[j] = '\0';
+}
+
+int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
+{
+	char name[sizeof(st->usb.name)], fmt[sizeof(st->usb.format)], error[sizeof(st->error)];
+	int len;
+
+	json_safe(name, sizeof(name), st->usb.name);
+	json_safe(fmt, sizeof(fmt), st->usb.format);
+	json_safe(error, sizeof(error), st->error);
+	len = snprintf(buf, n,
+		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,"
+		"\"usb\":{\"present\":%s,\"supported\":%s,\"name\":\"%s\",\"format\":\"%s\","
+		"\"width\":%u,\"height\":%u,\"fps\":%u},"
+		"\"active\":%s,\"fps\":%.1f,\"error\":\"%s\"}",
+		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
+		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
+		st->usb.width, st->usb.height, st->usb.fps,
+		st->active ? "true" : "false", st->fps, error);
+	if (len < 0 || (size_t)len >= n)
+		return -1;
+	return len;
+}
+
+static int clamp255(int v)
+{
+	return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+/* BT.601 limited range, integer. */
+uint16_t uh_pip_yuv_to_argb1555(int y, int u, int v)
+{
+	int c = y - 16, d = u - 128, e = v - 128;
+	int r, g, b;
+
+	if (c < 0)
+		c = 0;
+	r = clamp255((298 * c + 409 * e + 128) >> 8);
+	g = clamp255((298 * c - 100 * d - 208 * e + 128) >> 8);
+	b = clamp255((298 * c + 516 * d + 128) >> 8);
+	return (uint16_t)(0x8000u | ((unsigned)(r >> 3) << 10) | ((unsigned)(g >> 3) << 5) | (unsigned)(b >> 3));
+}
+
+/* Nearest-neighbour source coordinates for each destination column / row (fixed 16.16 step). */
+static void make_map(uint32_t *map, uint32_t dn, uint32_t sn)
+{
+	uint32_t step = (uint32_t)(((uint64_t)sn << 16) / (dn ? dn : 1));
+	uint32_t pos = step / 2;
+	for (uint32_t i = 0; i < dn; i++, pos += step) {
+		uint32_t s = pos >> 16;
+		map[i] = s < sn ? s : sn - 1;
+	}
+}
+
+#define UH_PIP_MAX_DIM 4096
+
+void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint32_t sstride, int uyvy,
+	uint8_t *dst, uint32_t dstride, uint32_t dw, uint32_t dh)
+{
+	static uint32_t xmap[UH_PIP_MAX_DIM], ymap[UH_PIP_MAX_DIM];
+	int yo = uyvy ? 1 : 0, uo = uyvy ? 0 : 1, vo = uyvy ? 2 : 3;
+
+	if (!src || !dst || !sw || !sh || !dw || !dh || dw > UH_PIP_MAX_DIM || dh > UH_PIP_MAX_DIM)
+		return;
+	make_map(xmap, dw, sw);
+	make_map(ymap, dh, sh);
+	for (uint32_t j = 0; j < dh; j++) {
+		const uint8_t *row = src + (size_t)ymap[j] * sstride;
+		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		for (uint32_t i = 0; i < dw; i++) {
+			uint32_t sx = xmap[i];
+			const uint8_t *pair = row + (sx & ~1u) * 2;
+			out[i] = uh_pip_yuv_to_argb1555(pair[(sx & 1u) ? yo + 2 : yo], pair[uo], pair[vo]);
+		}
+	}
+}
+
+void uh_pip_nv12_to_argb1555(const uint8_t *y, const uint8_t *uv, uint32_t sw, uint32_t sh, uint32_t ystride,
+	uint32_t uvstride, uint8_t *dst, uint32_t dstride, uint32_t dw, uint32_t dh)
+{
+	static uint32_t xmap[UH_PIP_MAX_DIM], ymap[UH_PIP_MAX_DIM];
+
+	if (!y || !uv || !dst || !sw || !sh || !dw || !dh || dw > UH_PIP_MAX_DIM || dh > UH_PIP_MAX_DIM)
+		return;
+	make_map(xmap, dw, sw);
+	make_map(ymap, dh, sh);
+	for (uint32_t j = 0; j < dh; j++) {
+		const uint8_t *yrow = y + (size_t)ymap[j] * ystride;
+		const uint8_t *uvrow = uv + (size_t)(ymap[j] / 2) * uvstride;
+		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		for (uint32_t i = 0; i < dw; i++) {
+			uint32_t sx = xmap[i];
+			const uint8_t *c = uvrow + (sx & ~1u);
+			out[i] = uh_pip_yuv_to_argb1555(yrow[sx], c[0], c[1]);
+		}
+	}
+}
+
+void uh_pip_fill_argb1555(uint8_t *dst, uint32_t dstride, UhRect r, uint16_t colour)
+{
+	for (uint32_t j = r.y; j < r.y + r.h; j++) {
+		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		for (uint32_t i = r.x; i < r.x + r.w; i++)
+			out[i] = colour;
+	}
+}
+
+void uh_pip_frame_argb1555(uint8_t *dst, uint32_t dstride, UhRect r, uint32_t px, uint16_t colour)
+{
+	UhRect e;
+
+	if (r.w < 2 * px || r.h < 2 * px)
+		return;
+	e = (UhRect){r.x, r.y, r.w, px};
+	uh_pip_fill_argb1555(dst, dstride, e, colour);
+	e = (UhRect){r.x, r.y + r.h - px, r.w, px};
+	uh_pip_fill_argb1555(dst, dstride, e, colour);
+	e = (UhRect){r.x, r.y, px, r.h};
+	uh_pip_fill_argb1555(dst, dstride, e, colour);
+	e = (UhRect){r.x + r.w - px, r.y, px, r.h};
+	uh_pip_fill_argb1555(dst, dstride, e, colour);
+}

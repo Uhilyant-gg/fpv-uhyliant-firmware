@@ -24,6 +24,10 @@ jobs:
           done
       - name: Tools
         run: python3 -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Picture-in-picture core (host tests)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_core             uhyliant/waybeam/tests/test_uh_pip_core.c uhyliant/waybeam/src/uh_pip_core.c
+          /tmp/test_uh_pip_core
       - name: Agent source matches the station's pinned commit
         run: |
           . ./openipc.lock
