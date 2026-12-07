@@ -23,8 +23,10 @@ BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
 BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://github.com/openipc/linux/archive/@LINUX_COMMIT@.tar.gz"
 BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
 BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/infinity6e-ssc012b.config"
-# USB cameras (UVC) as modules for the picture-in-picture (kernel stays under 2048 KB)
-BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-uvc.fragment"
+# USB cameras (UVC) as modules for the picture-in-picture (kernel stays under 2048 KB); pstore/ramoops and the reset
+# reason as modules + 1 MiB of RAM for them in the device tree (the last log survives a reset: S03uhlastboot)
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-uvc.fragment $(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-lastboot.fragment"
+BR2_LINUX_KERNEL_PATCH="$(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-ramoops.patch"
 BR2_LINUX_KERNEL_UIMAGE=y
 BR2_LINUX_KERNEL_XZ=y
 

@@ -37,7 +37,11 @@ REQUIRED = [
     "usr/bin/uhwg",
     "etc/init.d/S42uhwg",
     "etc/init.d/S60uhuvc",
+    "usr/bin/uhlastlog",
+    "etc/init.d/S03uhlastboot",
 ]
+# The last log across a reset (S03uhlastboot): pstore/ramoops and SigmaStar's reset reason, modules on the rootfs.
+LASTBOOT_MODULES = ["fs/pstore/pstore.ko", "fs/pstore/ramoops.ko", "drivers/sstar/rebootstate/reboot_state.ko"]
 FORBIDDEN = [
     "usr/bin/majestic",
     "etc/init.d/S95majestic",
@@ -111,6 +115,9 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         # Picture-in-picture: the USB camera driver (modules on the rootfs) and our part in Waybeam.
         if not list(target.glob("lib/modules/*/kernel/drivers/media/usb/uvc/uvcvideo.ko")):
             errors.append("missing uvcvideo.ko (USB cameras for the picture-in-picture)")
+        for rel in LASTBOOT_MODULES:
+            if not list(target.glob(f"lib/modules/*/kernel/{rel}")):
+                errors.append(f"missing {rel.rsplit('/', 1)[1]} (the last log across a reset)")
         if b"/api/v1/pip" not in (target / "usr/bin/waybeam").read_bytes():
             errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
         info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))

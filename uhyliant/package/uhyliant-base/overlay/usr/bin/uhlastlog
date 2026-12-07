@@ -1,0 +1,43 @@
+#!/bin/sh
+# FPV Uhyliant: keeps the camera's last log lines across a reboot and pets the hardware watchdog.
+#  - every system log line goes to /dev/pmsg0 at once (pstore in reserved RAM: survives a reset, not a power cut);
+#  - once a minute, only when the log changed, its last lines go to the flash (overlay) for the power-cut case:
+#    ≤ 16 KB a write, ≤ 60 writes an hour (a few erase cycles a day spread over the 9 MB data partition). The
+#    camera forgets its operator at power-off (S01uhforget): addresses and key prints never reach the flash copy;
+#  - /dev/watchdog: armed with a 15 s timeout, petted every 3 s. A hung camera (no ping, no SSH) restarts by
+#    itself instead of staying dead until the power is pulled. NOWAYOUT kernel: once open it cannot be turned off;
+#    sysupgrade's own keeper takes it over while flashing (it looks for whoever holds the device).
+FLASH=/etc/uhyliant/lastlog.txt
+WDT_TIMEOUT=15
+WDT_PET=3
+SAVE_EVERY=60
+
+# The watchdog first, at a higher priority than the video, so a busy camera never resets for nothing.
+if [ -c /dev/watchdog ] && ! pidof watchdog >/dev/null; then
+	nice -n -15 watchdog -T "$WDT_TIMEOUT" -t "$WDT_PET" /dev/watchdog ||
+		logger -t uhlastlog "watchdog not armed"
+fi
+
+# Every line into reserved RAM as it comes (busybox logread -f flushes each batch).
+if [ -c /dev/pmsg0 ]; then
+	(logread -f >/dev/pmsg0 2>/dev/null) &
+fi
+
+mkdir -p "${FLASH%/*}"
+last=""
+while true; do
+	sleep "$SAVE_EVERY"
+	now=$(logread 2>/dev/null | tail -n 200 | sed -E \
+		-e 's/[0-9]{1,3}([.][0-9]{1,3}){3}/x.x.x.x/g' \
+		-e 's/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*/x::x/g' \
+		-e 's/([0-9A-Fa-f]{1,4}:){4,7}[0-9A-Fa-f]{1,4}/x:x/g' \
+		-e 's/(SHA256|MD5):[^ ]+/\1:x/g' | tail -c 16384)
+	[ -n "$now" ] || continue
+	sum=$(printf '%s' "$now" | md5sum | cut -d' ' -f1)
+	[ "$sum" = "$last" ] && continue
+	last=$sum
+	{
+		echo "# uptime $(cut -d' ' -f1 /proc/uptime) s"
+		printf '%s\n' "$now"
+	} >"$FLASH.new" && mv "$FLASH.new" "$FLASH"
+done

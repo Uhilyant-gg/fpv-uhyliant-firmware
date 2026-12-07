@@ -32,6 +32,10 @@ class CheckImage(unittest.TestCase):
         uvc = self.target / "lib/modules/4.9.84/kernel/drivers/media/usb/uvc/uvcvideo.ko"
         uvc.parent.mkdir(parents=True)
         uvc.write_bytes(b"ko")
+        for rel in check_image.LASTBOOT_MODULES:
+            ko = self.target / "lib/modules/4.9.84/kernel" / rel
+            ko.parent.mkdir(parents=True, exist_ok=True)
+            ko.write_bytes(b"ko")
         (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip...")
 
     def check(self):
@@ -63,6 +67,11 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
+
+    def test_lastboot_modules_needed(self):
+        (self.target / "lib/modules/4.9.84/kernel/fs/pstore/ramoops.ko").unlink()
+        _, errors = self.check()
+        self.assertTrue(any("ramoops.ko" in e for e in errors))
 
     def test_too_big_for_a_slot(self):
         (self.out / "firmware.bin").write_bytes(uimage(b"k") + b"r" * (7 * 1024 * 1024))

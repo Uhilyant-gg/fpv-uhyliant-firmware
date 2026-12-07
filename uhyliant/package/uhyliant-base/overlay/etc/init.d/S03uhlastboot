@@ -1,0 +1,74 @@
+#!/bin/sh
+# FPV Uhyliant: what happened before this boot, for the station (it reads /tmp/uh-lastboot.log when the camera
+# answers again after it vanished).
+#  - why the chip restarted (SigmaStar's reset reason: watchdog / reboot / power on);
+#  - from reserved RAM (pstore/ramoops; kept across a reset, lost at a power cut): a kernel oops/panic, the kernel's
+#    last messages, our system log up to the last second (uhlastlog copies it to /dev/pmsg0 as it comes);
+#  - after a power cut only the flash copy uhlastlog keeps (at most once a minute, only when the log changed).
+# Then the hardware watchdog is armed (uhlastlog pets it): a hung camera restarts by itself instead of staying dead
+# until someone pulls the power.
+OUT=/tmp/uh-lastboot.log
+FLASH=/etc/uhyliant/lastlog.txt
+PSTORE=/sys/fs/pstore
+
+section() {
+	# $1 title, $2 file, $3 lines kept (the newest)
+	[ -s "$2" ] || return 0
+	echo "== $1 =="
+	tail -n "$3" "$2"
+	echo
+}
+
+collect() {
+	reason=unknown
+	case "$(cat /proc/reboot_state/type 2>/dev/null)" in
+	1) reason=watchdog ;;
+	2) reason=reboot ;;
+	3) reason=power-on ;;
+	esac
+	ram=0
+	for f in "$PSTORE"/dmesg-ramoops-* "$PSTORE"/console-ramoops* "$PSTORE"/pmsg-ramoops*; do
+		[ -s "$f" ] && ram=1
+	done
+	crash=0
+	ls "$PSTORE"/dmesg-ramoops-* >/dev/null 2>&1 && crash=1
+	echo "format=1"
+	echo "reason=$reason"
+	echo "crash=$crash"
+	echo "ram=$ram"
+	echo "flash=$([ -s "$FLASH" ] && echo 1 || echo 0)"
+	echo "---"
+	for f in "$PSTORE"/dmesg-ramoops-*; do
+		section "Збій ядра (${f##*/})" "$f" 120
+	done
+	section "Ядро перед перезапуском" "$PSTORE/console-ramoops-0" 120
+	[ -s "$PSTORE/console-ramoops" ] && section "Ядро перед перезапуском" "$PSTORE/console-ramoops" 120
+	section "Журнал перед перезапуском" "$PSTORE/pmsg-ramoops-0" 200
+	# The flash copy only when RAM had nothing (a power cut): else it is older than what RAM kept.
+	[ $ram = 0 ] && section "Журнал перед вимкненням (копія на флеші)" "$FLASH" 200
+}
+
+case "$1" in
+start)
+	modprobe reboot_state 2>/dev/null
+	modprobe ramoops 2>/dev/null
+	if grep -q pstore /proc/filesystems; then
+		mkdir -p "$PSTORE"
+		mountpoint -q "$PSTORE" 2>/dev/null || mount -t pstore pstore "$PSTORE"
+	fi
+	collect >"$OUT.new" 2>/dev/null
+	mv "$OUT.new" "$OUT"
+	# A kernel crash record is reported once (the console and pmsg ones start afresh at every boot by themselves).
+	rm -f "$PSTORE"/dmesg-ramoops-* 2>/dev/null
+	start-stop-daemon -S -b -q -x /usr/bin/uhlastlog
+	;;
+stop)
+	# A planned stop (reboot from the station, sysupgrade): uhlastlog closes the watchdog properly.
+	killall uhlastlog 2>/dev/null
+	;;
+restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac
