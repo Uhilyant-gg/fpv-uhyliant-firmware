@@ -5,9 +5,11 @@ set -eu
 T=$1
 chmod 600 "$T/etc/shadow"
 chmod 755 "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
-	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S60uhuvc" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys"
+	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S42uhwg" "$T/etc/init.d/S60uhuvc" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys" "$T/usr/bin/uhwg"
 # No NTP (the station sets the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
 rm -f "$T/etc/init.d/S49ntpd" "$T/usr/sbin/openipc-claim"
+# OpenIPC's own WireGuard start (wg_privkey etc. in the environment) is not ours: uhwg + S42uhwg replace it.
+rm -f "$T/etc/init.d/S98wireguard" "$T/usr/sbin/wireguard" "$T/etc/wireguard.conf"
 sed -i '\#^/usr/sbin/openipc-claim$#d' "$T/etc/shells" 2>/dev/null || true
 # The mark the station reads (firmware_pin.release_ok): BUILD_OPTION is the variant (uhyliant).
 grep -q '^BUILD_OPTION=uhyliant$' "$T/usr/lib/os-release"

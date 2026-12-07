@@ -1,0 +1,18 @@
+#!/bin/sh
+# FPV Uhyliant: the WireGuard link to the group's hub (uhwg), right after the network. The watcher tries the hub's
+# next address when the current one gets no handshake.
+case "$1" in
+start)
+	/usr/bin/uhwg up
+	start-stop-daemon -S -b -q -m -p /var/run/uhwg-watch.pid -x /bin/sh -- /usr/bin/uhwg watch
+	;;
+stop)
+	start-stop-daemon -K -q -p /var/run/uhwg-watch.pid 2>/dev/null
+	rm -f /var/run/uhwg-watch.pid
+	/usr/bin/uhwg down
+	;;
+restart)
+	"$0" stop
+	"$0" start
+	;;
+esac

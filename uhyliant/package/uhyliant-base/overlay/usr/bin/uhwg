@@ -1,0 +1,139 @@
+#!/bin/sh
+# FPV Uhyliant: the camera's WireGuard link to its group's hub (the station PC that made the group).
+# There is no ZeroTier in our image (owner, 2026-12-06, 10Б). The camera always dials out to the hub itself, so it
+# works behind any CGNAT (SIM, Starlink); the hub must be reachable (the station checks that and says so).
+#
+# The camera's own key /etc/uhyliant/wg.key is made on its first boot (S02uhfirstboot) and never leaves it; the
+# station reads the public half (`uhwg pubkey`) and adds it to the hub. What the hub is comes from the station:
+# over SSH (`uhwg set` + `uhwg restart`) or, at a flash, from the U-Boot environment (uh_wg, S02uhfirstboot).
+#
+#   uhwg pubkey            the camera's public key
+#   uhwg set               read the config from stdin, check it, keep it in /etc/uhyliant/wg.conf (nothing else)
+#   uhwg restart | up | down
+#   uhwg clear             forget the hub (config removed, link down)
+#   uhwg status            key=value lines for the station: address, endpoint, handshake age (s, -1 never), rx, tx
+#   uhwg watch             (S42uhwg) tries the hub's next address when the current one gets no handshake
+#
+# Config (one key=value per line, nothing else is accepted):
+#   address=10.47.1.5/16   the camera's address in the group's network
+#   allowed=10.47.0.0/16   what goes through the hub
+#   hub_key=<base64>       the hub's public key
+#   endpoint=host:port     the hub's addresses, tried in order (public IPv4, [IPv6], LAN, a name); one or more
+#   keepalive=15           seconds (optional)
+CONF=/etc/uhyliant/wg.conf
+KEY=/etc/uhyliant/wg.key
+DEV=wg0
+INDEX=/var/run/uhwg.index
+TRY_S=20       # a new address gets this long for its first handshake
+STALE_S=150    # WireGuard shakes hands every 2 minutes while the link lives (keepalive keeps it alive)
+
+value() { sed -n "s/^$1=//p" "$CONF" | head -n 1; }
+endpoints() { sed -n 's/^endpoint=//p' "$CONF"; }
+
+check() {
+	# $1 = file; every line must be one of the known keys with a safe value.
+	awk '
+	/^address=([0-9]{1,3}\.){3}[0-9]{1,3}\/[0-9]{1,2}$/ { a++; next }
+	/^allowed=([0-9]{1,3}\.){3}[0-9]{1,3}\/[0-9]{1,2}$/ { w++; next }
+	/^hub_key=[A-Za-z0-9+\/]{43}=$/ { k++; next }
+	/^endpoint=(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9][A-Za-z0-9.-]*):[0-9]{1,5}$/ { e++; next }
+	/^keepalive=[0-9]{1,3}$/ { next }
+	/^$/ { next }
+	{ bad++ }
+	END { exit !(a == 1 && w == 1 && k == 1 && e >= 1 && !bad) }' "$1"
+}
+
+endpoint_at() {
+	# the n-th address (0-based, wrapping)
+	n=$(endpoints | wc -l)
+	[ "$n" -gt 0 ] || return 1
+	endpoints | sed -n "$(($1 % n + 1))p"
+}
+
+up() {
+	[ -s "$CONF" ] && [ -s "$KEY" ] || return 0
+	check "$CONF" || { logger -t uhwg "bad config, link not started"; return 1; }
+	modprobe wireguard 2>/dev/null
+	ip link del dev "$DEV" 2>/dev/null
+	ip link add dev "$DEV" type wireguard || return 1
+	ka=$(value keepalive)
+	wg set "$DEV" private-key "$KEY" peer "$(value hub_key)" allowed-ips "$(value allowed)" \
+		persistent-keepalive "${ka:-15}" || return 1
+	ip address add "$(value address)" dev "$DEV"
+	ip link set up dev "$DEV"
+	use 0
+	logger -t uhwg "link up as $(value address)"
+}
+
+use() {
+	# point the hub peer at address number $1 (a name is resolved now; a failure just waits for the next turn)
+	e=$(endpoint_at "$1") || return 1
+	echo "$1 $(cut -d. -f1 /proc/uptime)" >"$INDEX"
+	wg set "$DEV" peer "$(value hub_key)" endpoint "$e" 2>/dev/null
+}
+
+handshake_age() {
+	at=$(wg show "$DEV" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+	if [ -z "$at" ] || [ "$at" = 0 ]; then echo -1; return; fi
+	age=$(($(date +%s) - at))
+	[ $age -lt 0 ] && age=0
+	echo $age
+}
+
+watch() {
+	while true; do
+		sleep 5
+		[ -d "/sys/class/net/$DEV" ] && [ -s "$CONF" ] || continue
+		set -- $(cat "$INDEX" 2>/dev/null)
+		i=${1:-0}
+		since=${2:-0}
+		now=$(cut -d. -f1 /proc/uptime)
+		age=$(handshake_age)
+		if [ "$age" -ge 0 ] && [ "$age" -lt $STALE_S ]; then continue; fi
+		[ $((now - since)) -ge $TRY_S ] || continue
+		use $((i + 1))
+	done
+}
+
+status() {
+	echo "pub=$(wg pubkey <"$KEY" 2>/dev/null)"
+	[ -s "$CONF" ] || { echo "state=none"; return; }
+	echo "address=$(value address)"
+	if [ ! -d "/sys/class/net/$DEV" ]; then echo "state=down"; return; fi
+	echo "state=up"
+	echo "endpoint=$(wg show "$DEV" endpoints 2>/dev/null | awk '{print $2; exit}')"
+	echo "handshake=$(handshake_age)"
+	wg show "$DEV" transfer 2>/dev/null | awk '{print "rx=" $2; print "tx=" $3; exit}'
+}
+
+case "$1" in
+pubkey) wg pubkey <"$KEY" ;;
+set)
+	mkdir -p /etc/uhyliant
+	chmod 700 /etc/uhyliant
+	cat >"$CONF.new"
+	if ! check "$CONF.new"; then
+		rm -f "$CONF.new"
+		echo "bad config" >&2
+		exit 2
+	fi
+	chmod 600 "$CONF.new"
+	mv "$CONF.new" "$CONF"
+	;;
+up) up ;;
+down) ip link del dev "$DEV" 2>/dev/null; true ;;
+restart)
+	if [ -x /etc/init.d/S42uhwg ]; then /etc/init.d/S42uhwg restart; else ip link del dev "$DEV" 2>/dev/null; up; fi
+	;;
+clear)
+	rm -f "$CONF"
+	ip link del dev "$DEV" 2>/dev/null
+	true
+	;;
+status) status ;;
+watch) watch ;;
+*)
+	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch" >&2
+	exit 1
+	;;
+esac
