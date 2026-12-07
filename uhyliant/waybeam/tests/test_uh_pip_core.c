@@ -74,7 +74,6 @@ static void test_status_json(void)
 	memset(&st, 0, sizeof(st));
 	uh_pip_defaults(&st.set);
 	st.usb.present = st.usb.supported = 1;
-	strcpy(st.usb.name, "USB \"Cam\"\\x");
 	strcpy(st.usb.format, "YUYV");
 	st.usb.width = 640; st.usb.height = 480; st.usb.fps = 30;
 	st.active = 1; st.fps = 14.96;
@@ -86,9 +85,9 @@ static void test_status_json(void)
 	strcpy(st.usb.name, "USB \"Cam\"\\x");
 	st.error[0] = '\0';
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
-	CHECK(strstr(buf, "\"name\":\"USB  Cam  x\""));
-	CHECK(strstr(buf, "\"fps\":15.0,"));
-	CHECK(strstr(buf, "\"present\":true"));
+	CHECK(strstr(buf, "\"name\":\"USB  Cam  x\"") != NULL);
+	CHECK(strstr(buf, "\"fps\":15.0,") != NULL);
+	CHECK(strstr(buf, "\"present\":true") != NULL);
 	CHECK(uh_pip_status_json(buf, 20, &st) == -1);
 }
 

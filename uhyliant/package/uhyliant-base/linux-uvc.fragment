@@ -1,6 +1,6 @@
 # FPV Uhyliant: USB cameras (UVC) for the picture-in-picture, as modules on the rootfs (the kernel partition is
 # nearly full: nothing here may grow the kernel itself). Any UVC camera, incl. an analog one through a UVC USB
-# capture card. Loaded at boot by /etc/init.d/S60uhuvc.
+# capture card. Loaded at boot by /etc/init.d/S60uhuvc. Built in: only +5 KB (frame vector, dma-buf).
 CONFIG_MEDIA_SUPPORT=m
 CONFIG_MEDIA_CAMERA_SUPPORT=y
 # CONFIG_MEDIA_ANALOG_TV_SUPPORT is not set

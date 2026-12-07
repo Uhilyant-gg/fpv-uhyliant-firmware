@@ -1,0 +1,13 @@
+#!/bin/sh
+# FPV Uhyliant: USB cameras (UVC, incl. analog through a UVC capture card) for the picture-in-picture. The driver is
+# modules on the rootfs (the kernel partition is nearly full); Waybeam (S95) finds the camera by itself.
+case "$1" in
+start)
+	modprobe uvcvideo 2>/dev/null || echo "S60uhuvc: no USB camera driver" >&2
+	;;
+stop | restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac

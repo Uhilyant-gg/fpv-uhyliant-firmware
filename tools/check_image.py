@@ -36,6 +36,7 @@ REQUIRED = [
     "usr/bin/wg",
     "usr/bin/uhwg",
     "etc/init.d/S42uhwg",
+    "etc/init.d/S60uhuvc",
 ]
 FORBIDDEN = [
     "usr/bin/majestic",
@@ -107,6 +108,11 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
             if path.is_file() and not path.is_symlink() and path.stat().st_size < 64 * KIB:
                 if PRIVATE_KEY.search(path.read_bytes()):
                     errors.append(f"private key in the image: {path.relative_to(target)}")
+        # Picture-in-picture: the USB camera driver (modules on the rootfs) and our part in Waybeam.
+        if not list(target.glob("lib/modules/*/kernel/drivers/media/usb/uvc/uvcvideo.ko")):
+            errors.append("missing uvcvideo.ko (USB cameras for the picture-in-picture)")
+        if b"/api/v1/pip" not in (target / "usr/bin/waybeam").read_bytes():
+            errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
         info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))
     return info, errors
 

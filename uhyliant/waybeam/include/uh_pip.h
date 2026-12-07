@@ -10,7 +10,7 @@
  * (the port the encoder takes), small in the top-right corner. Swap: the USB picture fills the frame and the main
  * camera comes small into the corner from VPE port1 (a small NV12 tap). The station drives it through our agent:
  *
- *   GET /api/v1/pip                         status (JSON)
+ *   GET /api/v1/pip                           status (JSON)
  *   GET /api/v1/pip?enabled=1&swap=0&size=30  change (any subset; swap=toggle flips) and status
  *
  * Settings live in /etc/uhpip.conf (default: on, not swapped, 30 %). Nothing happens without a USB camera.

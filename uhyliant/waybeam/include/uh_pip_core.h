@@ -30,9 +30,9 @@ typedef struct {
 
 typedef struct {
 	int present;     /* a V4L2 capture device is there */
-	int supported;   /* it gives a format we compose (YUYV / UYVY) */
+	int supported;   /* it gives a format we compose (YUYV / UYVY / NV12) */
 	char name[33];   /* the device's own name (VIDIOC_QUERYCAP card) */
-	char format[5];  /* "YUYV", "UYVY", "MJPG", ... */
+	char format[5];  /* "YUYV", "UYVY", "NV12", "MJPG", ... */
 	uint32_t width, height, fps;
 } UhPipUsb;
 
