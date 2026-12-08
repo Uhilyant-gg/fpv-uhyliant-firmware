@@ -15,6 +15,9 @@ sed -i '\#^/usr/sbin/openipc-claim$#d' "$T/etc/shells" 2>/dev/null || true
 # The mark the station reads (firmware_pin.release_ok): BUILD_OPTION is the variant (uhyliant).
 grep -q '^BUILD_OPTION=uhyliant$' "$T/usr/lib/os-release"
 # Waybeam: nothing sent anywhere until the station asks (the agent sets the address), no mDNS, FPV defaults.
+# Snapshot on (owner, 2026-12-09): when the video is lost the station asks /api/v1/snapshot.jpg (127.0.0.1, over its
+# key login) for a JPEG in place of the last video frame. The MJPEG channel is bound to the video's VPE port but
+# encodes only while a request waits (StartRecvPic), so the live video pays nothing between requests.
 # (No shutter limit here: Waybeam's IMX335 driver keeps the shutter at most 1/fps by itself.)
 # Intra refresh instead of a full frame every second (owner, 2026-12-07: the 1 Hz stutter): resilience «uhyliant»
 # (our preset, waybeam/apply.py; it owns the GOP), and qpDelta 0: Waybeam's −12 starves the full frame (2,2 KB
@@ -28,7 +31,8 @@ want = {
     ("outgoing", "enabled"): False,
     ("outgoing", "server"): "",
     ("discovery", "enabled"): False,
-    ("snapshot", "enabled"): False,
+    ("snapshot", "enabled"): True,
+    ("snapshot", "quality"): 90,
     ("record", "enabled"): False,
     ("video0", "size"): "1280x720",
     ("video0", "fps"): 60,
