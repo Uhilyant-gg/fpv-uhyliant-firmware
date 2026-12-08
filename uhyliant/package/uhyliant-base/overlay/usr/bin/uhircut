@@ -4,9 +4,14 @@
 # the station set one for this camera, else this board's own (SSC30KQ: 23 and 24, OpenIPC's GPIO table and Majestic's
 # defaults for the chip). The camera's agent pulses them (/night/on|off, config ircut=P1,P2 from the station).
 #
-#   uhircut              the two pins, one per line (pin1 = day, pin2 = night)
+# Night mode is manual only (owner, 2026-12-09): the station's switch. IR LEDs: only when their pin was set for this
+# camera (uh_irled; boards differ, and a guessed pin could drive something else), then on at night and off by day.
+#
+#   uhircut              the two pins, one per line (pin1 = day, pin2 = night), then led=N when IR LEDs are set
 #   uhircut set P1,P2    keep other pins for this camera (U-Boot environment, survives a flash and a reset)
 #   uhircut set          back to the board's own
+#   uhircut led N        this camera's IR LEDs are on pin N
+#   uhircut led          no IR LEDs
 BOARD_PINS="23,24"  # ssc30kq_uhyliant (the only board this image is built for)
 
 valid() {
@@ -14,11 +19,17 @@ valid() {
 	echo "$1" | awk -F, 'NF == 2 && $1 ~ /^[0-9]{1,3}$/ && $2 ~ /^[0-9]{1,3}$/ && $1 < 512 && $2 < 512 && $1 + 0 != $2 + 0 { ok = 1 } END { exit !ok }'
 }
 
+one_pin() {
+	echo "$1" | awk '$0 ~ /^[0-9]{1,3}$/ && $0 < 512 { ok = 1 } END { exit !ok }'
+}
+
 case "$1" in
 "")
 	pins=$(fw_printenv -n uh_ircut 2>/dev/null)
 	valid "$pins" || pins=$BOARD_PINS
 	echo "$pins" | tr ',' '\n'
+	led=$(fw_printenv -n uh_irled 2>/dev/null)
+	if one_pin "$led"; then echo "led=$led"; fi
 	;;
 set)
 	if [ -z "$2" ]; then
@@ -28,8 +39,16 @@ set)
 		fw_setenv uh_ircut "$2"
 	fi
 	;;
+led)
+	if [ -z "$2" ]; then
+		fw_setenv uh_irled
+	else
+		one_pin "$2" || { echo "pin: a number below 512" >&2; exit 2; }
+		fw_setenv uh_irled "$2"
+	fi
+	;;
 *)
-	echo "usage: uhircut [set [P1,P2]]" >&2
+	echo "usage: uhircut [set [P1,P2] | led [N]]" >&2
 	exit 1
 	;;
 esac

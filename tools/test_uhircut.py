@@ -51,6 +51,19 @@ class UhircutTest(unittest.TestCase):
         self.assertEqual(self.run_it("set").returncode, 0)
         self.assertEqual(self.run_it().stdout.split(), ["23", "24"])
 
+    def test_ir_leds_only_when_their_pin_was_set(self):
+        self.assertNotIn("led=", self.run_it().stdout, "no guessed pin")
+        self.assertEqual(self.run_it("led", "60").returncode, 0)
+        self.assertEqual(self.run_it().stdout.split(), ["23", "24", "led=60"])
+        for bad in ("600", "a", "6;reboot", "-1", ""):
+            if bad:
+                self.assertEqual(self.run_it("led", bad).returncode, 2, bad)
+        (self.root / "env/uh_irled").write_text("$(reboot)\n")
+        self.assertEqual(self.run_it().stdout.split(), ["23", "24"])
+        self.run_it("led", "60")
+        self.assertEqual(self.run_it("led").returncode, 0)
+        self.assertEqual(self.run_it().stdout.split(), ["23", "24"])
+
     def test_bad_pins_are_refused_and_a_bad_setting_is_ignored(self):
         for bad in ("78", "78,78", "1,600", "a,b", "1,2,3", "1;reboot,2", "-1,2"):
             self.assertEqual(self.run_it("set", bad).returncode, 2, bad)
