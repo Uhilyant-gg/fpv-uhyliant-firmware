@@ -362,6 +362,19 @@ class UhwgTest(unittest.TestCase):
         self.run_uhwg("dhcp", "bound", env_extra={"interface": "wlan0", "ip": "10.9.9.9"})
         self.assertFalse((self.root / "var/run/uhwg.kick").exists())
 
+    def test_quick_replug_new_address_is_published_at_the_next_turn(self):
+        # The cable out for under 3 s: the tunnel is not taken for lost, yet the address changed.
+        self.cable()
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 6)
+        before = self.meet.puts.count(CAMERA_ID)
+        self.run_uhwg("dhcp", "bound", env_extra={"interface": "eth0", "ip": "192.168.100.23"})
+        self.put("rx", "7000")
+        self.run_uhwg("watch-turn", clock=106)  # 106 % 5 != 0: not the usual look
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), before + 1)
+
     def test_static_address_is_never_touched(self):
         self.cable(dhcp=False)
         self.put("route", "default via 192.168.1.1 dev eth0")  # a gateway that does not answer

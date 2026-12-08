@@ -268,6 +268,7 @@ lost_now() {
 }
 
 turn() {
+	KICKED=
 	link_turn
 	if [ -e "$KICK" ]; then
 		rm -f "$KICK"
@@ -279,7 +280,8 @@ turn() {
 	since=${2:-0}
 	if ! lost_now; then
 		hub_silent 0
-		[ $(($(uptime_s) % 5)) = 0 ] && meet_tick 0 # the camera's own record: looked at every 5 s
+		# the camera's own record: looked at every 5 s, and at once after the network changed
+		{ [ -n "$KICKED" ] || [ $(($(uptime_s) % 5)) = 0 ]; } && meet_tick 0
 		return 0
 	fi
 	hub_silent 1
@@ -374,6 +376,7 @@ kick() {
 	# the network under the camera changed: publish where it is now (not after PUT_STALE_S), ask for the hub at
 	# the fast pace again, and wake the tunnel (a keepalive now: the hub learns the new address from it)
 	[ -s "$CONF" ] || return 0
+	KICKED=1
 	rm -f "$MEET_STATE"
 	set -- $(cat "$RX" 2>/dev/null)
 	[ -n "${4:-}" ] && [ "$4" != 0 ] && echo "$1 $2 $3 $(uptime_s)" >"$RX"
