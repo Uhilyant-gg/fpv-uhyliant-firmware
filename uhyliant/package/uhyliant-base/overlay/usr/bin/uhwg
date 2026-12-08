@@ -19,8 +19,16 @@
 #   uhwg restart | up | down
 #   uhwg clear             forget the hub (config removed, link down)
 #   uhwg status            key=value lines for the station: address, endpoint, handshake age (s, -1 never), rx, tx
-#   uhwg watch             (S42uhwg) tries the hub's next address when the current one gets no handshake, and talks
-#                          to the rendezvous
+#   uhwg watch             (S42uhwg) every second: when the hub is lost, asks the rendezvous where it is now and
+#                          tries its addresses; talks to the rendezvous
+#   uhwg watch-turn        one turn of watch (tests)
+#
+# Fast return after the hub PC changed network (owner, 2026-12-08: video back in under 10 s). A handshake happens
+# only every 2 minutes, so its age says too late that the hub is gone. The station sends a small packet through the
+# tunnel every second (wireguard_hub heartbeat), so the bytes received grow every second while the hub is there: a
+# link that was getting them and goes quiet for LOST_S is lost now. Then the rendezvous is asked every FAST_GET_S and
+# each address gets FAST_TRY_S, for FAST_S; after that the old slow pace. A link that never got the heartbeat (an
+# older station) is judged by the handshake only, as before: an idle tunnel is never taken for a lost one.
 #
 # Config (one key=value per line, nothing else is accepted):
 #   address=10.47.1.5/16   the camera's address in the group's network
@@ -44,12 +52,17 @@ MEET_EP=$RUN/uhwg.meet # the hub's addresses from the rendezvous (tried before t
 MEET_STATE=$RUN/uhwg.meetstate
 TRY_S=20       # a new address gets this long for its first handshake
 STALE_S=150    # WireGuard shakes hands every 2 minutes while the link lives (keepalive keeps it alive)
+RX=$RUN/uhwg.rx # <bytes received> <when they last grew> <when they grew before that> <lost since, 0 = not lost>
+LOST_S=3       # a link getting the station's heartbeat (every 1 s) that is quiet this long is lost
+FAST_S=60      # how long after a loss the fast pace lasts
+FAST_GET_S=2   # … the rendezvous asked this often
+FAST_TRY_S=3   # … each address tried this long
 PUT_S=300      # the camera's own record: sent this often (the rendezvous writes it only when it changed, or 6 h)
 PUT_STALE_S=60 # … while the link is down (the camera's public address may just have changed)
 GET_S=30       # the hub's record: asked this often while the link is down
 
 value() { sed -n "s/^$1=//p" "$CONF" | head -n 1; }
-uptime_s() { cut -d. -f1 /proc/uptime; }
+uptime_s() { if [ -n "$UHWG_CLOCK" ]; then cat "$UHWG_CLOCK"; else cut -d. -f1 /proc/uptime; fi; } # tests: a clock file
 
 check() {
 	# $1 = file; every line must be one of the known keys with a safe value.
@@ -88,6 +101,7 @@ up() {
 	modprobe wireguard 2>/dev/null
 	ip link del dev "$DEV" 2>/dev/null
 	ip link add dev "$DEV" type wireguard || return 1
+	rm -f "$RX"
 	ka=$(value keepalive)
 	lp=$(value listen)
 	wg set "$DEV" ${lp:+listen-port "$lp"} private-key "$KEY" peer "$(value hub_key)" allowed-ips "$(value allowed)" \
@@ -130,10 +144,10 @@ meet_get() {
 	# reading only (a forged answer can only point at a wrong address: WireGuard refuses anyone but the hub).
 	url="$(value meet)$1"
 	if [ -s "$CA" ]; then
-		curl -fsS -m 10 --cacert "$CA" "$url" 2>/dev/null && return 0
+		curl -fsS -m "${GET_WAIT:-10}" --cacert "$CA" "$url" 2>/dev/null && return 0
 		case $? in 35 | 51 | 58 | 60 | 77 | 83 | 90 | 91) ;; *) return 1 ;; esac
 	fi
-	curl -fsS -m 10 -k "$url" 2>/dev/null
+	curl -fsS -m "${GET_WAIT:-10}" -k "$url" 2>/dev/null
 }
 
 meet_put() {
@@ -199,7 +213,7 @@ meet_tick() {
 			put=$((now - every + 30)) # try again in 30 s
 		fi
 	fi
-	if [ "$stale" = 1 ] && [ $((now - got)) -ge $GET_S ]; then
+	if [ "$stale" = 1 ] && [ $((now - got)) -ge "${GET_EVERY:-$GET_S}" ]; then
 		got=$now
 		found=$(hub_endpoints)
 		if [ -n "$found" ] && [ "$found" != "$(cat "$MEET_EP" 2>/dev/null)" ]; then
@@ -211,22 +225,55 @@ meet_tick() {
 	echo "$put $got $sent" >"$MEET_STATE"
 }
 
+rx_bytes() { wg show "$DEV" transfer 2>/dev/null | awk '{print $2; exit}'; }
+
+lost_now() {
+	# 0 (true) when the hub is lost; keeps $RX. LOST_AT = since when (uptime s). Lost stays lost until bytes come.
+	now=$(uptime_s)
+	rx=$(rx_bytes)
+	set -- $(cat "$RX" 2>/dev/null)
+	last=${1:-${rx:-0}} grew=${2:-$now} before=${3:--100} lost=${4:-0} # first look: nothing grew yet
+	if [ "${rx:-0}" != "$last" ]; then
+		before=$grew grew=$now lost=0
+	elif [ "$lost" = 0 ] && [ $((grew - before)) -le 2 ] && [ $((now - grew)) -ge $LOST_S ]; then
+		lost=$now # the heartbeat was there (two growths within 2 s) and is gone now
+	fi
+	age=$(handshake_age)
+	if [ "$lost" = 0 ] && { [ "$age" -lt 0 ] || [ "$age" -ge $STALE_S ]; }; then
+		LOST_AT=$((now - FAST_S)) # judged by the handshake (no heartbeat seen): the old slow pace
+		echo "${rx:-0} $grew $before 0" >"$RX"
+		return 0
+	fi
+	echo "${rx:-0} $grew $before $lost" >"$RX"
+	LOST_AT=$lost
+	[ "$lost" != 0 ]
+}
+
+turn() {
+	[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || return 0
+	set -- $(cat "$INDEX" 2>/dev/null)
+	i=${1:-0}
+	since=${2:-0}
+	if ! lost_now; then
+		[ $(($(uptime_s) % 5)) = 0 ] && meet_tick 0 # the camera's own record: looked at every 5 s
+		return 0
+	fi
+	try=$TRY_S
+	if [ $(($(uptime_s) - LOST_AT)) -lt $FAST_S ]; then
+		GET_EVERY=$FAST_GET_S GET_WAIT=3 meet_tick 1
+		try=$FAST_TRY_S
+	else
+		meet_tick 1
+	fi
+	[ "$(cat "$INDEX" 2>/dev/null)" = "$i $since" ] || return 0 # the rendezvous just pointed it somewhere new
+	[ $(($(uptime_s) - since)) -ge $try ] || return 0
+	use $((i + 1))
+}
+
 watch() {
 	while true; do
-		sleep 5
-		[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || continue
-		set -- $(cat "$INDEX" 2>/dev/null)
-		i=${1:-0}
-		since=${2:-0}
-		age=$(handshake_age)
-		if [ "$age" -ge 0 ] && [ "$age" -lt $STALE_S ]; then
-			meet_tick 0
-			continue
-		fi
-		meet_tick 1
-		[ "$(cat "$INDEX" 2>/dev/null)" = "$i $since" ] || continue # the rendezvous just pointed it somewhere new
-		[ $(($(uptime_s) - since)) -ge $TRY_S ] || continue
-		use $((i + 1))
+		sleep 1
+		turn
 	done
 }
 
@@ -268,15 +315,16 @@ restart)
 	fi
 	;;
 clear)
-	rm -f "$CONF" "$MEET_EP" "$MEET_STATE"
+	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX"
 	ip link del dev "$DEV" 2>/dev/null
 	true
 	;;
 status) status ;;
 watch) watch ;;
+watch-turn) turn ;;
 meet-tick) meet_tick "${2:-1}" ;; # one turn of the rendezvous (tests, and the station's «try now»)
 *)
-	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch|meet-tick" >&2
+	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch|watch-turn|meet-tick" >&2
 	exit 1
 	;;
 esac

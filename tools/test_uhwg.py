@@ -44,10 +44,11 @@ show)
 	ep=$(cat "$S/endpoint" 2>/dev/null)
 	case "$3" in
 	latest-handshakes)
-		if [ -n "$ep" ] && [ "$ep" = "$(cat "$UHWG_ROOT/hub_at" 2>/dev/null)" ]; then t=$(date +%s); else t=0; fi
-		echo "$(cat "$S/peer") $t" ;;
+		# like the kernel: the time of the last handshake stays after the hub is gone
+		if [ -n "$ep" ] && [ "$ep" = "$(cat "$UHWG_ROOT/hub_at" 2>/dev/null)" ]; then date +%s >"$S/hs"; fi
+		echo "$(cat "$S/peer") $(cat "$S/hs" 2>/dev/null || echo 0)" ;;
 	endpoints) echo "$(cat "$S/peer") $ep" ;;
-	transfer) echo "$(cat "$S/peer") 10 20" ;;
+	transfer) echo "$(cat "$S/peer") $(cat "$UHWG_ROOT/rx" 2>/dev/null || echo 10) 20" ;;
 	esac ;;
 esac
 """
@@ -65,7 +66,7 @@ class Meet:
     """The rendezvous (tools/meet_worker/worker.js in the station's repository): id -> record, first token wins."""
 
     def __init__(self):
-        self.records, self.tokens, self.puts = {}, {}, []
+        self.records, self.tokens, self.puts, self.gets = {}, {}, [], []
         self.public = {CAMERA_ID: "198.51.100.20", HUB_ID: "203.0.113.5"}
         meet = self
 
@@ -83,6 +84,7 @@ class Meet:
 
             def do_GET(self):
                 key = self.path.rsplit("/", 1)[-1]
+                meet.gets.append(key)
                 if key not in meet.records:
                     return self._send(404, {"error": "unknown"})
                 return self._send(200, {"rec": meet.records[key], "ip": meet.public.get(key, ""), "at": 1, "you": ""})
@@ -123,8 +125,11 @@ class UhwgTest(unittest.TestCase):
         self.addCleanup(self.meet.close)
         self.addCleanup(shutil.rmtree, self.root, True)
 
-    def run_uhwg(self, *args, stdin=""):
+    def run_uhwg(self, *args, stdin="", clock=None):
         env = dict(os.environ, UHWG_ROOT=str(self.root), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+        if clock is not None:
+            (self.root / "clock").write_text(f"{clock}\n")
+            env["UHWG_CLOCK"] = str(self.root / "clock")
         return subprocess.run([*os.environ.get("UHWG_SH", "sh").split(), str(UHWG), *args], input=stdin, capture_output=True, text=True, env=env, timeout=60)
 
     def config(self, meet=True, extra=""):
@@ -199,6 +204,60 @@ class UhwgTest(unittest.TestCase):
         self.run_uhwg("up")
         self.run_uhwg("meet-tick", "1")
         self.assertNotIn(CAMERA_ID, self.meet.records)
+
+
+    # --- fast return (owner, 2026-12-08: video back in under 10 s after the hub PC changed network) -----------------
+    def put(self, name, text):
+        (self.root / name).write_text(text + "\n")
+
+    def heartbeat(self, start, seconds):
+        """The station's heartbeat through the tunnel: the bytes received grow every second."""
+        for t in range(start, start + seconds):
+            self.put("rx", str(1000 + t))
+            self.run_uhwg("watch-turn", clock=t)
+
+    def test_hub_moved_is_found_3_seconds_after_its_heartbeat_stopped(self):
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 4)
+        self.assertEqual(self.meet.gets, [], "a live link never asks the rendezvous")
+        # The PC moved (another provider): its heartbeat stops, its new place is in the rendezvous.
+        self.meet.records[HUB_ID] = {"v": 1, "port": 51847}
+        self.put("hub_at", "203.0.113.5:51847")
+        self.run_uhwg("watch-turn", clock=104)
+        self.run_uhwg("watch-turn", clock=105)
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847", "2 s of quiet: not lost yet")
+        self.run_uhwg("watch-turn", clock=106)
+        self.assertEqual(self.state("endpoint"), "203.0.113.5:51847", "3 s of quiet: the new place at once")
+        self.assertEqual(self.meet.gets, [HUB_ID])
+
+    def test_lost_hub_is_asked_for_every_2_s_and_each_address_gets_3_s(self):
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config(extra="endpoint=198.51.100.9:51847\n"))
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.put("hub_at", "203.0.113.5:51847")  # not published yet
+        for t in range(103, 112):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.meet.gets.count(HUB_ID), 4, "at 105, 107, 109, 111")
+        self.assertNotEqual(self.state("endpoint"), "192.0.2.1:51847", "the other address was tried")
+        self.meet.records[HUB_ID] = {"v": 1, "port": 51847}
+        self.run_uhwg("watch-turn", clock=113)
+        self.assertEqual(self.state("endpoint"), "203.0.113.5:51847")
+        self.put("rx", "5000")  # bytes again: found
+        self.run_uhwg("watch-turn", clock=114)
+        self.assertEqual(self.state("endpoint"), "203.0.113.5:51847")
+
+    def test_an_idle_tunnel_without_heartbeat_is_never_taken_for_a_lost_one(self):
+        # An older station sends nothing through the tunnel: only the handshake says the link lives (as before).
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        for t in range(100, 130):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+        self.assertEqual(self.meet.gets, [])
 
 
 if __name__ == "__main__":
