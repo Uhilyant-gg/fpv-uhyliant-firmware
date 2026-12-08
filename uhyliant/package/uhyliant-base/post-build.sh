@@ -49,5 +49,11 @@ with open(path, "w") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
 PY
+# The name the camera shows (owner, 2026-12-08: our firmware is «Uhiles»): NAME/PRETTY_NAME only. The marks the
+# station reads stay as they were (BUILD_OPTION=uhyliant, UHYLIANT_VERSION): a camera on an older image keeps being
+# recognised as ours and updated by «Оновити».
+sed -i -e 's/^NAME=.*/NAME=Uhiles/' \
+	-e"s/^PRETTY_NAME=.*/PRETTY_NAME=\"Uhiles ${UHYLIANT_VERSION:-dev}\"/" "$T/usr/lib/os-release"
+grep -q '^NAME=Uhiles$' "$T/usr/lib/os-release"
 # Our version, written last: build.sh takes its presence as «this hook ran to the end».
 echo "UHYLIANT_VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"

@@ -100,6 +100,12 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
                 errors.append(f"must not be in the image: {rel}")
         if release.get("BUILD_OPTION") != "uhyliant" or not release.get("UHYLIANT_VERSION"):
             errors.append("os-release has no BUILD_OPTION=uhyliant / UHYLIANT_VERSION")
+        if release.get("NAME") != "Uhiles" or not release.get("PRETTY_NAME", "").startswith("Uhiles "):
+            errors.append("os-release must name the firmware Uhiles (NAME, PRETTY_NAME)")
+        if not (target / "etc/openipc_banner").exists() or b"OpenIPC" not in (target / "etc/openipc_banner").read_bytes():
+            errors.append("missing our login banner (/etc/openipc_banner)")
+        if any(p.name.startswith("openipc.") for p in out.glob("*.tgz")):
+            errors.append("packages must be named uhiles.<soc>-nor-split.tgz")
         shadow = (target / "etc/shadow").read_text().splitlines()
         root = next((line for line in shadow if line.startswith("root:")), "")
         if root.split(":")[1:2] != ["*"]:

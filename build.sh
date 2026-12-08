@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the FPV Uhyliant camera firmware from the pinned OpenIPC tree (openipc.lock) and our additions (uhyliant/).
+# Builds Uhiles, the FPV Uhyliant camera firmware, from the pinned OpenIPC tree (openipc.lock) and our additions (uhyliant/).
 #
 #   ./build.sh                  ssc30kq_uhyliant (our image: Waybeam, no Majestic)
 #   BOARD=ssc30kq_lite ./build.sh   the official lite image from the same pinned tree (reference)
@@ -71,9 +71,10 @@ cat "$ROOT/uhyliant/waybeam-pip.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 # 4. Build. Reproducible: fixed timestamps for every file in the image.
 export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)
 export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)
-export GIT_BRANCH=uhyliant
+# GITHUB_VERSION («uhiles+<hash>», under the login banner); BUILD_ID/BUILD_OPTION stay «uhyliant» (the station reads them).
+export GIT_BRANCH=uhiles
 export BUILD_ID="uhyliant-$GIT_HASH"
-export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.2.4-$GIT_HASH}
+export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.2.5-$GIT_HASH}
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
@@ -88,7 +89,12 @@ esac
 # 5. Collect the result.
 rm -rf "$OUT"
 mkdir -p "$OUT"
-cp "$SRC"/output/images/firmware.bin "$SRC"/output/images/*.tgz "$OUT"/
+cp "$SRC"/output/images/firmware.bin "$OUT"/
+# The packages under our firmware's name (owner, 2026-12-08: «Uhiles»): openipc.<soc>-nor-uhyliant-split.tgz →
+# uhiles.<soc>-nor-split.tgz. Only the file's name: the camera's sysupgrade reads what is inside.
+for f in "$SRC"/output/images/*.tgz; do
+	cp "$f" "$OUT/$(basename "$f" | sed 's/^openipc\.\(.*\)-nor-uhyliant/uhiles.\1-nor/')"
+done
 cp "$SRC"/output/target/usr/lib/os-release "$OUT"/os-release
 python3 "$ROOT/tools/check_image.py" --board "$BOARD" --out "$OUT" --target "$SRC/output/target"
 say "done: $OUT"
