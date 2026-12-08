@@ -47,7 +47,12 @@ class CheckImage(unittest.TestCase):
             ko = self.target / "lib/modules/4.9.84/kernel" / rel
             ko.parent.mkdir(parents=True, exist_ok=True)
             ko.write_bytes(b"ko")
-        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...")
+        ipv6 = self.target / "lib/modules/4.9.84/kernel/net/ipv6/ipv6.ko"
+        ipv6.parent.mkdir(parents=True)
+        ipv6.write_bytes(b"ko")
+        (self.target / "usr/bin/waybeam").write_bytes(
+            b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...invalid IP address..."
+        )
         (self.target / "etc/openipc_banner").write_text("Uhiles ... built on OpenIPC\n")
 
     def check(self):
@@ -89,6 +94,14 @@ class CheckImage(unittest.TestCase):
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
         self.assertTrue(any("/api/v1/flicker" in e for e in errors), "anti-flicker in our Waybeam too")
+
+    def test_ipv6_needed(self):
+        """Owner, 2026-12-08: «Увімкни ipv6» — the kernel module and Waybeam sending to an IPv6 address."""
+        (self.target / "lib/modules/4.9.84/kernel/net/ipv6/ipv6.ko").unlink()
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...")
+        _, errors = self.check()
+        self.assertTrue(any("ipv6.ko" in e for e in errors))
+        self.assertTrue(any("IPv6 address" in e for e in errors))
 
     def test_intra_refresh_needed(self):
         """Owner, 2026-12-07: no full frame every second (the 1 Hz stutter); a full frame only on the station's ask."""
