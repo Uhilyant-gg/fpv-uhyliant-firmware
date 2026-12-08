@@ -73,7 +73,7 @@ export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)
 export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)
 export GIT_BRANCH=uhyliant
 export BUILD_ID="uhyliant-$GIT_HASH"
-export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.2.4-$GIT_HASH}
+export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.2.5-$GIT_HASH}
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
