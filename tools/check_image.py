@@ -41,6 +41,7 @@ REQUIRED = [
     "etc/init.d/S60uhuvc",
     "usr/bin/uhlastlog",
     "etc/init.d/S03uhlastboot",
+    "etc/init.d/S04uhipv6",
 ]
 # The last log across a reset (S03uhlastboot): pstore/ramoops and SigmaStar's reset reason, modules on the rootfs.
 LASTBOOT_MODULES = ["fs/pstore/pstore.ko", "fs/pstore/ramoops.ko", "drivers/sstar/rebootstate/reboot_state.ko"]
@@ -129,11 +130,16 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         for rel in LASTBOOT_MODULES:
             if not list(target.glob(f"lib/modules/*/kernel/{rel}")):
                 errors.append(f"missing {rel.rsplit('/', 1)[1]} (the last log across a reset)")
+        # IPv6 (owner, 2026-12-08): a module on the rootfs, and Waybeam sends to an IPv6 address.
+        if not list(target.glob("lib/modules/*/kernel/net/ipv6/ipv6.ko")):
+            errors.append("missing ipv6.ko (IPv6)")
         waybeam_bin = (target / "usr/bin/waybeam").read_bytes()
         if b"/api/v1/pip" not in waybeam_bin:
             errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
         if b"/api/v1/flicker" not in waybeam_bin:
             errors.append("waybeam has no anti-flicker (/api/v1/flicker)")
+        if b"invalid IP address" not in waybeam_bin:
+            errors.append("waybeam cannot send to an IPv6 address (waybeam-ipv6.patch)")
         if b"uhyliant" not in waybeam_bin:
             errors.append("waybeam has no resilience preset «uhyliant» (intra refresh)")
         info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))

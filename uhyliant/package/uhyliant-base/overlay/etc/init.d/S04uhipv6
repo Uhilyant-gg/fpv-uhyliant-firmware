@@ -1,0 +1,15 @@
+#!/bin/sh
+# FPV Uhyliant: IPv6 (owner, 2026-12-08). The kernel's IPv6 is a module on the rootfs (the kernel partition is nearly
+# full); loaded before the network (S40) so eth0 takes its addresses by SLAAC, and before WireGuard (S42).
+case "$1" in
+start)
+	modprobe ipv6 2>/dev/null || echo "S04uhipv6: no IPv6 in this kernel" >&2
+	# Router advertisements give the addresses; never a router ourselves.
+	[ -d /proc/sys/net/ipv6 ] && echo 0 >/proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null
+	;;
+stop | restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac

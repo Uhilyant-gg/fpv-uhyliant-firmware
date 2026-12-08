@@ -67,6 +67,9 @@ cat "$ROOT/uhyliant/waybeam-loopback.mk" >>"$SRC/general/package/waybeam/waybeam
 # Picture-in-picture with a USB camera: our module in the Waybeam tree (uhyliant/waybeam/apply.py, after patching).
 cp -r "$ROOT/uhyliant/waybeam" "$SRC/general/package/waybeam/uhyliant"
 cat "$ROOT/uhyliant/waybeam-pip.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
+# Video to an IPv6 address (owner, 2026-12-08): our patch to Waybeam's output socket.
+cp "$ROOT/uhyliant/waybeam-ipv6.patch" "$SRC/general/package/waybeam/uhyliant/"
+cat "$ROOT/uhyliant/waybeam-ipv6.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 
 # 4. Build. Reproducible: fixed timestamps for every file in the image.
 export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)
