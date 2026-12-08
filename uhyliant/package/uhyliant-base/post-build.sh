@@ -14,7 +14,8 @@ rm -f "$T/etc/init.d/S98wireguard" "$T/usr/sbin/wireguard" "$T/etc/wireguard.con
 sed -i '\#^/usr/sbin/openipc-claim$#d' "$T/etc/shells" 2>/dev/null || true
 # The mark the station reads (firmware_pin.release_ok): BUILD_OPTION is the variant (uhyliant).
 grep -q '^BUILD_OPTION=uhyliant$' "$T/usr/lib/os-release"
-# Waybeam: nothing sent anywhere until the station asks (the agent sets the address), no mDNS, FPV defaults.
+# Waybeam: nothing sent anywhere until the station asks (the agent sets the address), no mDNS, FPV defaults, the
+# microphone's sound beside the video.
 # Snapshot on (owner, 2026-12-09): when the video is lost the station asks /api/v1/snapshot.jpg (127.0.0.1, over its
 # key login) for a JPEG in place of the last video frame. The MJPEG channel is bound to the video's VPE port but
 # encodes only while a request waits (StartRecvPic), so the live video pays nothing between requests.
@@ -41,6 +42,15 @@ want = {
     ("video0", "resilience"): "uhyliant",
     ("video0", "qpDelta"): 0,
     ("system", "webPort"): 80,
+    # Sound from the camera's microphone (owner, 2026-12-09: mandatory): Opus (≈24 kbit/s, waybeam/apply.py) in the
+    # video's own stream to the station (audioPort 0: the same socket, address and port as the video, so IPv6,
+    # WireGuard, firewalls and NAT behave exactly as for the video; the station tells it apart by RTP type 98).
+    ("audio", "enabled"): True,
+    ("audio", "codec"): "opus",
+    ("audio", "sampleRate"): 48000,
+    ("audio", "channels"): 1,
+    ("audio", "mute"): False,
+    ("outgoing", "audioPort"): 0,
 }
 missing = []
 for (section, key), value in want.items():
