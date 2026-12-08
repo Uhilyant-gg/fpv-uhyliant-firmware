@@ -49,9 +49,9 @@
  * station stops asking (3 s), so the station's own UART check can use it.
  *
  * Config, one key=value per line:
- *   key=<32 hex>  udp=5770  control=0|1
+ *   key=<32 hex>  udp=5770  control=0|1|2   (2: off until the station's status request switches it on)
  *   port=/dev/ttyS2  baud=115200  protocol=msp|mavlink|crsf   (the flight controller: read on request; written
- *                                                              only with control=1 and the MSP questions above)
+ *                                                              only with control on and the MSP questions above)
  *   failsafe=stop|hold|values  timeout_ms=500  hold_ms=1000  fs=1500,1500,1000,1500,...
  *   metrics=127.0.0.1:80  temp_cmd=ipcinfo --temp      (tests point them elsewhere)
  *   fec=0                     (spares in %, until the station asks otherwise)
@@ -109,14 +109,19 @@ static int have_key = 0;
 static uint16_t fs_ch[MAX_CH];
 static int fs_count = 0;
 static int control = 0;
+/* control=2 in the config: the station switches the controls on and off by a bit of its signed status request, the
+ * agent and the flight controller's port stay as they are (real camera 2026-12-08: every restart to switch control
+ * touched the UART while Betaflight streamed and the SSC30KQ hung). Starts off: nothing is written until it is on. */
+static int control_cap = 0;
 static char metrics_host[64] = "127.0.0.1";
 static int metrics_port = 80;
 static char temp_cmd[128] = "ipcinfo --temp";
 static int fec_pct = 0, fec_test_port = 0;
 static char enc_host[64] = "";
 static int enc_port = 80, watch_always = 0;
-/* Our own firmware: the IR-cut filter's two GPIO pins (config ircut=P1,P2; the station reads them from the official
- * firmware's majestic.yaml before flashing ours). -1 = unknown: «night on/off» answers 404. */
+/* Our own firmware: the IR-cut filter's two GPIO pins (config ircut=P1,P2, from the station). None given: the camera's
+ * own (`uhircut`, firmware v0.2.8: U-Boot uh_ircut or the board's pins), asked at the first «night on/off».
+ * -1 = still unknown: «night on/off» answers 404. */
 static int ircut_pin1 = -1, ircut_pin2 = -1;
 static char fec_to_host[64] = "";
 static int fec_to_port = 0;
@@ -152,7 +157,7 @@ static void load_config(const char *path) {
         *v++ = 0;
         v[strcspn(v, "\r\n")] = 0;
         if (!strcmp(line, "port")) snprintf(port, sizeof port, "%s", v);
-        else if (!strcmp(line, "control")) control = atoi(v) == 1;
+        else if (!strcmp(line, "control")) { control = atoi(v) == 1; control_cap = atoi(v) == 2; }
         else if (!strcmp(line, "temp_cmd")) snprintf(temp_cmd, sizeof temp_cmd, "%s", v);
         else if (!strcmp(line, "metrics")) {
             char *colon = strrchr(v, ':');
@@ -204,7 +209,8 @@ static void load_config(const char *path) {
     if (hold_ms > 5000) hold_ms = 5000;
     if (fec_pct < 0) fec_pct = 0;
     if (fec_pct > 50) fec_pct = 50;
-    if (crsf) control = 0;  /* channels go as MSP or MAVLink only */
+    if (crsf) control = control_cap = 0;  /* channels go as MSP or MAVLink only */
+    if (!port[0]) control_cap = 0;
     if (!have_key || (control && !port[0])) { fprintf(stderr, "uhagent: config needs a key (and a port for control)\n"); exit(2); }
 }
 
@@ -599,7 +605,22 @@ static void *ircut_pulse(void *arg) {
     return NULL;
 }
 
+static void ircut_from_camera(void) {
+    static int asked = 0;
+    if (asked || ircut_pin1 >= 0) return;
+    asked = 1;
+    FILE *p = popen("uhircut 2>/dev/null", "r");
+    if (!p) return;
+    int a = -1, b = -1;
+    if (fscanf(p, "%d %d", &a, &b) == 2 && a >= 0 && a < 512 && b >= 0 && b < 512 && a != b) {
+        ircut_pin1 = a;
+        ircut_pin2 = b;
+    }
+    pclose(p);
+}
+
 static int ircut(int night) {
+    ircut_from_camera();
     if (ircut_pin1 < 0 || ircut_pin2 < 0) return 404;
     pthread_t t;
     if (pthread_create(&t, NULL, ircut_pulse, night ? (void *)1 : NULL)) return 503;
@@ -957,10 +978,9 @@ static void fc_keep(int sock, int64_t now) {
         fc_fd = open_port();
         if (fc_fd >= 0) tcflush(fc_fd, TCIFLUSH);  /* old bytes in the kernel's buffer: not news */
     }
-    if (!want) {
-        fc_flush(sock);
-        if (fc_fd >= 0 && !control) { close(fc_fd); fc_fd = -1; }
-    }
+    /* Not wanted: the data stop going out, but the port stays OPEN (each open sets the line up again in the camera's
+     * UART driver; real camera 2026-12-08). Closed only when reading it fails. */
+    if (!want) fc_flush(sock);
 }
 
 static void fc_read(int sock, int64_t now) {
@@ -981,7 +1001,7 @@ static void fc_ask(const uint8_t *values, int count, int64_t now) {
     if (now - fc_ask_window_ms >= 1000) { fc_ask_window_ms = now; fc_ask_in_window = 0; }
     for (int i = 0; i < count && i < FC_ASK_MAX; i++) {
         int cmd = values[2 * i] | values[2 * i + 1] << 8;
-        if (mavlink || crsf || !port[0] || fc_fd < 0 || fc_speed_bad || !msp_read_ok(cmd) ||
+        if (mavlink || crsf || !port[0] || fc_fd < 0 || !fc_reading(now) || fc_speed_bad || !msp_read_ok(cmd) ||
             fc_ask_in_window >= FC_ASK_PER_S) {
             fc_refused++;
             continue;
@@ -1055,6 +1075,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         return;
     }
     if (b[3] == 1) {
+        if (control_cap && !control) return;  /* switched off (control=2): not taken, nothing goes to the FC */
         ch_count = count > MAX_CH ? MAX_CH : count;
         for (int i = 0; i < ch_count; i++) {
             uint16_t v = b[9 + 2 * i] | b[10 + 2 * i] << 8;
@@ -1069,10 +1090,17 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         if (fc_want && !was && fc_fd >= 0) tcflush(fc_fd, TCIFLUSH);  /* only what comes from now on */
         fc_want_ms = now;
         if (fc_want) { memcpy(&fc_to, from, sizeof fc_to); fc_tolen = fromlen; }
+        if (control_cap) {
+            /* (v5, control=2) bit 1 of the second value: the controls on. A change starts from idle: no old
+             * channels, no failsafe positions, nothing written until the station's next channels. */
+            int on = count >= 2 && (b[11] & 2);
+            if (on != control) { control = on; last_frame_ms = -1; ch_count = 0; }
+        }
         fc_keep(sock, now);
         /* Status (little endian): "UH" version 0x82 seq state frames(u32) rejected(u32) age_ms(u16) failsafe
          * control temp(i16, 0.1 °C) load(u16, ×100) uptime(u32 s) flags(bit 0: /metrics read, bit 1: the video
-         * is watched, bit 2: spares go from the video's own port, bit 3: the encoder bridge is there) fec_pct(u8) flows(u8)
+         * is watched, bit 2: spares go from the video's own port, bit 3: the encoder bridge is there, bit 4: control=2, the
+         * controls are switched by the status request) fec_pct(u8) flows(u8)
          * fec_data(u32) fec_spares(u32) copies(u32), (v5) fc(u8: bit 0 a port in the config, bit 1 the data go out
          * now, bit 2 the port is at another speed, bit 3 the port does not open, bit 4 MSP, bit 5 MAVLink, bit 6 CRSF)
          * fc_bytes(u32) fc_packets(u32) fc_asks(u32) fc_refused(u32), mlen(u16) then mlen bytes of /metrics lines,
@@ -1089,7 +1117,8 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         uint16_t t = (uint16_t)temp_dc, mlen = (uint16_t)strlen(metrics_text);
         r[21] = t & 0xff; r[22] = t >> 8; r[23] = load_c & 0xff; r[24] = load_c >> 8;
         memcpy(r + 25, &uptime_s, 4);
-        r[29] = (uint8_t)((metrics_ok ? 1 : 0) | (fec_sock >= 0 ? 2 : 0) | (fec_raw_ok ? 4 : 0) | (enc_host[0] ? 8 : 0));
+        r[29] = (uint8_t)((metrics_ok ? 1 : 0) | (fec_sock >= 0 ? 2 : 0) | (fec_raw_ok ? 4 : 0) | (enc_host[0] ? 8 : 0) |
+                          (control_cap ? 16 : 0));
         r[30] = (uint8_t)fec_pct; r[31] = (uint8_t)fec_flows_live(now);
         memcpy(r + 32, &fec_data, 4); memcpy(r + 36, &fec_spares, 4); memcpy(r + 40, &copies, 4);
         r[44] = (uint8_t)((port[0] ? 1 : 0) | (fc_reading(now) && fc_fd >= 0 && !fc_speed_bad ? 2 : 0) |
