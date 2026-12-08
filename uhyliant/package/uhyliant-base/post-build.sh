@@ -5,7 +5,8 @@ set -eu
 T=$1
 chmod 600 "$T/etc/shadow"
 chmod 755 "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
-	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S42uhwg" "$T/etc/init.d/S60uhuvc" "$T/etc/init.d/S03uhlastboot" "$T/etc/init.d/S04uhipv6" "$T/usr/bin/uhlastlog" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys" "$T/usr/bin/uhwg"
+	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S42uhwg" "$T/etc/init.d/S60uhuvc" "$T/etc/init.d/S03uhlastboot" "$T/etc/init.d/S04uhipv6" "$T/usr/bin/uhlastlog" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys" "$T/usr/bin/uhwg" \
+	"$T/usr/share/udhcpc/default.script.d/uhwg"
 # No NTP (the station sets the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
 rm -f "$T/etc/init.d/S49ntpd" "$T/usr/sbin/openipc-claim"
 # OpenIPC's own WireGuard start (wg_privkey etc. in the environment) is not ours: uhwg + S42uhwg replace it.

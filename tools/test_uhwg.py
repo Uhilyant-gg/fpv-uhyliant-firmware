@@ -12,8 +12,10 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -34,7 +36,8 @@ set)
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		listen-port) echo "$2" >"$S/listen"; shift 2 ;;
-		private-key | allowed-ips | persistent-keepalive) shift 2 ;;
+		persistent-keepalive) echo "$2" >>"$S/keepalive"; shift 2 ;;
+		private-key | allowed-ips) shift 2 ;;
 		peer) echo "$2" >"$S/peer"; shift 2 ;;
 		endpoint) echo "$2" >"$S/endpoint"; shift 2 ;;
 		*) shift ;;
@@ -57,8 +60,30 @@ IP_STUB = r"""#!/bin/sh
 case "$*" in
 "link add dev wg0 type wireguard") mkdir -p "$UHWG_ROOT/sys/class/net/wg0" ;;
 "link del dev wg0") rmdir "$UHWG_ROOT/sys/class/net/wg0" 2>/dev/null || exit 1 ;;
+"-4 route show dev eth0") cat "$UHWG_ROOT/route" 2>/dev/null ;;
 esac
 exit 0
+"""
+
+
+# the gateway answers ARP only when the test says so; a new DHCP client only notes how it was started
+ARPING_STUB = '#!/bin/sh\n[ -e "$UHWG_ROOT/gw_answers" ]\n'
+UDHCPC_STUB = '#!/bin/sh\necho "$*" >>"$UHWG_ROOT/udhcpc.started"\n'
+
+# eth0's running DHCP client: notes the signals it gets (USR2 = give the lease back, USR1 = ask for one)
+FAKE_UDHCPC = """
+import signal, sys, time
+log = sys.argv[1]
+def note(name):
+    def h(*_):
+        with open(log, "a") as f:
+            f.write(name + "\\n")
+    return h
+signal.signal(signal.SIGUSR1, note("USR1"))
+signal.signal(signal.SIGUSR2, note("USR2"))
+open(log, "a").close()
+while True:
+    time.sleep(0.1)
 """
 
 
@@ -116,7 +141,9 @@ class UhwgTest(unittest.TestCase):
         self.bin = self.root / "bin"
         for d in ("etc/uhyliant", "var/run", "sys/class/net", "bin"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
-        for name, text in (("wg", WG_STUB), ("ip", IP_STUB), ("logger", "#!/bin/sh\n"), ("modprobe", "#!/bin/sh\n")):
+        stubs = (("wg", WG_STUB), ("ip", IP_STUB), ("logger", "#!/bin/sh\n"), ("modprobe", "#!/bin/sh\n"),
+                 ("arping", ARPING_STUB), ("udhcpc", UDHCPC_STUB))
+        for name, text in stubs:
             path = self.bin / name
             path.write_text(text, newline="\n")
             path.chmod(0o755)
@@ -125,8 +152,9 @@ class UhwgTest(unittest.TestCase):
         self.addCleanup(self.meet.close)
         self.addCleanup(shutil.rmtree, self.root, True)
 
-    def run_uhwg(self, *args, stdin="", clock=None):
+    def run_uhwg(self, *args, stdin="", clock=None, env_extra=None):
         env = dict(os.environ, UHWG_ROOT=str(self.root), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+        env.update(env_extra or {})
         if clock is not None:
             (self.root / "clock").write_text(f"{clock}\n")
             env["UHWG_CLOCK"] = str(self.root / "clock")
@@ -258,6 +286,164 @@ class UhwgTest(unittest.TestCase):
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
         self.assertEqual(self.meet.gets, [])
+
+
+    # --- the cable (owner, 2026-12-08: moved from the home router to Starlink without a power cycle) ---------------
+    def cable(self, dhcp=True, carrier=1, client=True):
+        """eth0 with OpenIPC's stanza (DHCP or static) and, for DHCP, a running udhcpc."""
+        (self.root / "etc/network/interfaces.d").mkdir(parents=True, exist_ok=True)
+        (self.root / "etc/network/interfaces").write_text("iface lo inet loopback\n\nsource-dir /etc/network/interfaces.d\n")
+        stanza = "iface eth0 inet dhcp\n" if dhcp else "iface eth0 inet static\n    address 192.168.1.50\n"
+        (self.root / "etc/network/interfaces.d/eth0").write_text(stanza)
+        (self.root / "sys/class/net/eth0").mkdir(parents=True, exist_ok=True)
+        self.carrier(carrier)
+        self.signals = self.root / "udhcpc.signals"
+        if dhcp and client:
+            proc = subprocess.Popen([sys.executable, "-c", FAKE_UDHCPC, str(self.signals)])
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            (self.root / "var/run/udhcpc.eth0.pid").write_text(f"{proc.pid}\n")
+            (self.root / f"proc/{proc.pid}").mkdir(parents=True)
+            (self.root / f"proc/{proc.pid}/comm").write_text("udhcpc\n")
+            for _ in range(50):
+                if self.signals.exists():
+                    break
+                time.sleep(0.1)
+
+    def carrier(self, on):
+        (self.root / "sys/class/net/eth0/carrier").write_text(f"{on}\n")
+
+    def got(self, want):
+        """The signals the DHCP client got (they arrive a moment after uhwg sent them)."""
+        for _ in range(30):
+            got = self.signals.read_text().split() if self.signals.exists() else []
+            if len(got) >= len(want):
+                break
+            time.sleep(0.1)
+        return got
+
+    def started(self):
+        for _ in range(20):
+            path = self.root / "udhcpc.started"
+            if path.exists():
+                return path.read_text().splitlines()
+            time.sleep(0.1)
+        return []
+
+    def test_cable_moved_to_another_router_new_lease_and_published_at_once(self):
+        self.cable()
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.run_uhwg("dhcp", "bound", env_extra={"interface": "eth0", "ip": "192.168.1.50"})
+        self.heartbeat(100, 6)
+        puts = self.meet.puts.count(CAMERA_ID)
+        self.assertGreaterEqual(puts, 1, "published at the start")
+        self.assertEqual(self.got([]), [], "a live link: DHCP left alone")
+        # The cable out of the home router…
+        self.carrier(0)
+        for t in range(106, 116):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.got([]), [], "no cable: nothing to ask")
+        # … and into the Starlink one: the lease is given back and a new one asked for, the tunnel woken.
+        self.carrier(1)
+        self.run_uhwg("watch-turn", clock=116)
+        self.assertEqual(self.got(["USR2", "USR1"]), ["USR2", "USR1"])
+        self.assertEqual(self.state("keepalive").split()[-2:], ["0", "15"], "a keepalive at once")
+        # udhcpc got the Starlink address: the camera publishes itself at the next turn (not after PUT_STALE_S).
+        before = self.meet.puts.count(CAMERA_ID)
+        self.run_uhwg("dhcp", "bound", env_extra={"interface": "eth0", "ip": "192.168.100.23"})
+        self.run_uhwg("watch-turn", clock=117)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), before + 1)
+        self.assertIn(HUB_ID, self.meet.gets, "and asks where the hub is")
+        # The same address renewed later is no news.
+        self.run_uhwg("dhcp", "renew", env_extra={"interface": "eth0", "ip": "192.168.100.23"})
+        self.assertFalse((self.root / "var/run/uhwg.kick").exists())
+        self.run_uhwg("dhcp", "bound", env_extra={"interface": "wlan0", "ip": "10.9.9.9"})
+        self.assertFalse((self.root / "var/run/uhwg.kick").exists())
+
+    def test_quick_replug_new_address_is_published_at_the_next_turn(self):
+        # The cable out for under 3 s: the tunnel is not taken for lost, yet the address changed.
+        self.cable()
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 6)
+        before = self.meet.puts.count(CAMERA_ID)
+        self.run_uhwg("dhcp", "bound", env_extra={"interface": "eth0", "ip": "192.168.100.23"})
+        self.put("rx", "7000")
+        self.run_uhwg("watch-turn", clock=106)  # 106 % 5 != 0: not the usual look
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), before + 1)
+
+    def test_static_address_is_never_touched(self):
+        self.cable(dhcp=False)
+        self.put("route", "default via 192.168.1.1 dev eth0")  # a gateway that does not answer
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.put("hub_at", "203.0.113.99:51847")  # the hub silent from here on
+        self.carrier(0)
+        self.run_uhwg("watch-turn", clock=103)
+        self.carrier(1)
+        for t in range(104, 300, 3):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.started(), [])
+        self.assertFalse(self.signals.exists())
+
+    def test_hub_silent_30_s_with_no_gateway_asks_dhcp_then_every_2_min(self):
+        self.cable()
+        self.put("route", "192.168.1.0/24 dev eth0 scope link\ndefault via 192.168.1.1 dev eth0")  # the home router's, not there any more
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.put("hub_at", "203.0.113.99:51847")
+        for t in range(103, 135):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.got([]), [], "silent under 30 s: not yet")
+        self.run_uhwg("watch-turn", clock=135)
+        self.assertEqual(self.got(["USR2", "USR1"]), ["USR2", "USR1"])
+        for t in range(136, 254, 4):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(len(self.got([])), 2, "not again before 2 min")
+        self.run_uhwg("watch-turn", clock=255)
+        self.assertEqual(self.got(["USR2", "USR1"] * 2), ["USR2", "USR1"] * 2)
+
+    def test_hub_silent_but_the_gateway_answers_the_network_is_left_alone(self):
+        self.cable()
+        self.put("route", "default via 192.168.1.1 dev eth0")
+        self.put("gw_answers", "")
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.put("hub_at", "203.0.113.99:51847")  # the hub PC is off; the camera's network is fine
+        for t in range(103, 400, 5):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.got([]), [])
+
+    def test_no_dhcp_client_left_a_new_one_is_started_in_the_background(self):
+        # No server answered at boot: ifup's udhcpc (-n) gave up and left the rescue address.
+        self.cable(client=False)
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.carrier(0)
+        self.run_uhwg("watch-turn", clock=100)
+        self.carrier(1)
+        self.run_uhwg("watch-turn", clock=101)
+        self.assertEqual(self.started(), [f"-R -b -p {self.root}/var/run/udhcpc.eth0.pid -i eth0"])
+
+    def test_a_live_link_and_cable_are_never_touched(self):
+        self.cable()
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 60)
+        self.assertEqual(self.got([]), [])
+        self.assertEqual(self.started(), [])
+        self.assertEqual(self.state("keepalive").split(), ["15"])
 
 
 if __name__ == "__main__":

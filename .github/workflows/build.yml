@@ -19,7 +19,8 @@ jobs:
         run: |
           for f in build.sh uhyliant/package/uhyliant-base/post-build.sh \
                    uhyliant/package/uhyliant-base/overlay/etc/init.d/* \
-                   uhyliant/package/uhyliant-base/overlay/usr/bin/*; do
+                   uhyliant/package/uhyliant-base/overlay/usr/bin/* \
+                   uhyliant/package/uhyliant-base/overlay/usr/share/udhcpc/default.script.d/*; do
             sh -n "$f" || exit 1
           done
       - name: Tools
