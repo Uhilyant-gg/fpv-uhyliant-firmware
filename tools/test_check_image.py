@@ -94,6 +94,7 @@ class CheckImage(unittest.TestCase):
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
         self.assertTrue(any("/api/v1/flicker" in e for e in errors), "anti-flicker in our Waybeam too")
+        self.assertTrue(any("/api/v1/picture" in e for e in errors), "picture settings in our Waybeam too")
 
     def test_ipv6_needed(self):
         """Owner, 2026-12-08: «Увімкни ipv6» — the kernel module and Waybeam sending to an IPv6 address."""
