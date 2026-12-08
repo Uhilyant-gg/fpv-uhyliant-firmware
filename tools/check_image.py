@@ -35,6 +35,7 @@ REQUIRED = [
     "etc/init.d/S99uhguard",
     "usr/bin/wg",
     "usr/bin/uhwg",
+    "usr/bin/uhircut",
     "etc/init.d/S42uhwg",
     "usr/share/udhcpc/default.script.d/uhwg",
     "usr/share/udhcpc/default.script",
