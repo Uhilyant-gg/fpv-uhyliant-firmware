@@ -20,7 +20,10 @@ class CheckImage(unittest.TestCase):
         self.target = self.tmp / "target"
         self.out.mkdir()
         (self.out / "firmware.bin").write_bytes(uimage(b"k" * 1000) + b"r" * 5000)
-        (self.out / "os-release").write_text("BUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n")
+        (self.out / "os-release").write_text(
+            'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
+        )
+        (self.out / "uhiles.ssc30kq-nor-split.tgz").write_bytes(b"tgz")
         for rel in check_image.REQUIRED:
             path = self.target / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -44,7 +47,13 @@ class CheckImage(unittest.TestCase):
             ko = self.target / "lib/modules/4.9.84/kernel" / rel
             ko.parent.mkdir(parents=True, exist_ok=True)
             ko.write_bytes(b"ko")
-        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...")
+        ipv6 = self.target / "lib/modules/4.9.84/kernel/net/ipv6/ipv6.ko"
+        ipv6.parent.mkdir(parents=True)
+        ipv6.write_bytes(b"ko")
+        (self.target / "usr/bin/waybeam").write_bytes(
+            b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...invalid IP address..."
+        )
+        (self.target / "etc/openipc_banner").write_text("Uhiles ... built on OpenIPC\n")
 
     def check(self):
         return check_image.check("ssc30kq_uhyliant", self.out, self.target)
@@ -53,6 +62,15 @@ class CheckImage(unittest.TestCase):
         info, errors = self.check()
         self.assertEqual(errors, [])
         self.assertEqual(info["kernel_size"], 64 + 1000)
+
+    def test_named_uhiles(self):
+        (self.out / "os-release").write_text("NAME=Buildroot\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n")
+        (self.out / "openipc.ssc30kq-nor-uhyliant-split.tgz").write_bytes(b"tgz")
+        (self.target / "etc/openipc_banner").unlink()
+        _, errors = self.check()
+        self.assertTrue(any("Uhiles (NAME" in e for e in errors))
+        self.assertTrue(any("login banner" in e for e in errors))
+        self.assertTrue(any("uhiles.<soc>" in e for e in errors))
 
     def test_password_or_blank_login_refused(self):
         (self.target / "etc/shadow").write_text("root::19477::::::\n")
@@ -76,6 +94,14 @@ class CheckImage(unittest.TestCase):
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
         self.assertTrue(any("/api/v1/flicker" in e for e in errors), "anti-flicker in our Waybeam too")
+
+    def test_ipv6_needed(self):
+        """Owner, 2026-12-08: «Увімкни ipv6» — the kernel module and Waybeam sending to an IPv6 address."""
+        (self.target / "lib/modules/4.9.84/kernel/net/ipv6/ipv6.ko").unlink()
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...")
+        _, errors = self.check()
+        self.assertTrue(any("ipv6.ko" in e for e in errors))
+        self.assertTrue(any("IPv6 address" in e for e in errors))
 
     def test_intra_refresh_needed(self):
         """Owner, 2026-12-07: no full frame every second (the 1 Hz stutter); a full frame only on the station's ask."""

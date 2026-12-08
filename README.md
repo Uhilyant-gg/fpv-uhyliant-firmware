@@ -1,12 +1,16 @@
-# FPV Uhyliant — прошивка камери
+# Uhiles — прошивка камери FPV Uhyliant
 
-Наша прошивка для камери дрона на SigmaStar SSC30KQ + IMX335 (16 МБ). Основа — OpenIPC на закріпленому коміті
+Uhiles — наша прошивка для камери дрона на SigmaStar SSC30KQ + IMX335 (16 МБ). Основа — OpenIPC на закріпленому коміті
 (`openipc.lock`), відео — відкритий FPV-енкодер Waybeam (без Majestic), усе наше вже всередині.
 
 План і рішення власника: `docs/OWN_FIRMWARE_PLAN_UA.md` у репозиторії станції
 (`Uhilyant-gg/fpv-uhyliant-updates`).
 
 ## Що в образі
+
+- Назва: `NAME=Uhiles`, `PRETTY_NAME="Uhiles <версія>"` в `/etc/os-release`, банер при вході по SSH; пакет
+  `uhiles.<чип>-nor-split.tgz`. Службові позначки, за якими станція впізнає наш образ, лишилися: `BUILD_OPTION=uhyliant`,
+  `UHYLIANT_VERSION`, `/etc/uhyliant*`, ключі U-Boot `uh_*`.
 
 - Waybeam (HTTP API лише на `127.0.0.1`, станція говорить з ним через агента).
 - `uhagent` — агент станції (статус, керування по IP, захист від втрат); джерело — `src/agent/uhagent.c` станції.

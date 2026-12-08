@@ -107,6 +107,6 @@ jobs:
           sha256sum firmware.bin *.tgz > SHA256SUMS
           cat SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
-            --title "$TAG (тестова, на камері не перевірена)" \
-            --notes "Тестовий образ для SSC30KQ + IMX335 (16 МБ). На справжній камері ще не перевірений. SHA-256 — у SHA256SUMS." \
+            --title "Uhiles $TAG (тестова, на камері не перевірена)" \
+            --notes "Uhiles — тестовий образ для SSC30KQ + IMX335 (16 МБ). На справжній камері ще не перевірений. SHA-256 — у SHA256SUMS." \
             firmware.bin *.tgz manifest.json os-release SHA256SUMS

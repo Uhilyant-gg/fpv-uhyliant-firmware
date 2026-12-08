@@ -1,0 +1,101 @@
+diff --git a/src/output_socket.c b/src/output_socket.c
+index 404b9a3..64f2860 100644
+--- a/src/output_socket.c
++++ b/src/output_socket.c
+@@ -63,7 +63,7 @@ static int fill_unix_destination(const char *name,
+ #define OUTPUT_SOCKET_UNIX_SNDTIMEO_MS 2
+ 
+ static int open_socket(int *socket_handle, VencOutputUriType type,
+-	int allow_unix_encoder_stall)
++	int family, int allow_unix_encoder_stall)
+ {
+ 	int domain;
+ 	int sndbuf;
+@@ -73,7 +73,8 @@ static int open_socket(int *socket_handle, VencOutputUriType type,
+ 
+ 	switch (type) {
+ 	case VENC_OUTPUT_URI_UDP:
+-		domain = AF_INET;
++		/* FPV Uhyliant: an IPv6 destination gets an IPv6 socket. */
++		domain = family == AF_INET6 ? AF_INET6 : AF_INET;
+ 		break;
+ 	case VENC_OUTPUT_URI_UNIX:
+ 		domain = AF_UNIX;
+@@ -127,6 +128,18 @@ static void close_socket_if_open(int *socket_handle)
+ 	*socket_handle = -1;
+ }
+ 
++/* FPV Uhyliant: the address family of an open socket (IPv4 <-> IPv6 needs a new socket). */
++static int socket_family(int socket_handle)
++{
++	struct sockaddr_storage local;
++	socklen_t len = sizeof(local);
++
++	memset(&local, 0, sizeof(local));
++	if (getsockname(socket_handle, (struct sockaddr *)&local, &len) != 0)
++		return AF_UNSPEC;
++	return local.ss_family;
++}
++
+ static void disconnect_udp_socket(int socket_handle)
+ {
+ 	struct sockaddr addr;
+@@ -143,6 +156,9 @@ int output_socket_fill_udp_destination(const char *host, uint16_t port,
+ 	struct sockaddr_storage *dst, socklen_t *dst_len)
+ {
+ 	struct sockaddr_in *addr;
++	struct sockaddr_in6 *addr6;
++	char bare[INET6_ADDRSTRLEN + 2];
++	size_t len;
+ 
+ 	if (!host || !host[0] || port == 0 || !dst || !dst_len)
+ 		return -1;
+@@ -151,11 +167,31 @@ int output_socket_fill_udp_destination(const char *host, uint16_t port,
+ 	addr = (struct sockaddr_in *)dst;
+ 	addr->sin_family = AF_INET;
+ 	addr->sin_port = htons(port);
+-	if (inet_pton(AF_INET, host, &addr->sin_addr) != 1) {
+-		fprintf(stderr, "[output_socket] invalid IPv4 address '%s'\n", host);
++	if (inet_pton(AF_INET, host, &addr->sin_addr) == 1) {
++		*dst_len = sizeof(*addr);
++		return 0;
++	}
++	/* FPV Uhyliant: an IPv6 address, written udp://[2001:db8::1]:5600 (brackets optional). */
++	len = strlen(host);
++	if (host[0] == '[' && len >= 2 && host[len - 1] == ']') {
++		host++;
++		len -= 2;
++	}
++	if (len >= sizeof(bare)) {
++		fprintf(stderr, "[output_socket] invalid IP address '%s'\n", host);
++		return -1;
++	}
++	memcpy(bare, host, len);
++	bare[len] = '\0';
++	memset(dst, 0, sizeof(*dst));
++	addr6 = (struct sockaddr_in6 *)dst;
++	addr6->sin6_family = AF_INET6;
++	addr6->sin6_port = htons(port);
++	if (inet_pton(AF_INET6, bare, &addr6->sin6_addr) != 1) {
++		fprintf(stderr, "[output_socket] invalid IP address '%s'\n", bare);
+ 		return -1;
+ 	}
+-	*dst_len = sizeof(*addr);
++	*dst_len = sizeof(*addr6);
+ 	return 0;
+ }
+ 
+@@ -222,9 +258,11 @@ int output_socket_configure(int *socket_handle, struct sockaddr_storage *dst,
+ 	if (output_socket_fill_destination(uri, &new_dst, &new_len) != 0)
+ 		return -1;
+ 
+-	if (*socket_handle < 0 || *transport != uri->type) {
++	if (*socket_handle < 0 || *transport != uri->type ||
++	    (uri->type == VENC_OUTPUT_URI_UDP &&
++	     socket_family(*socket_handle) != new_dst.ss_family)) {
+ 		close_socket_if_open(socket_handle);
+-		if (open_socket(socket_handle, uri->type,
++		if (open_socket(socket_handle, uri->type, new_dst.ss_family,
+ 		    allow_unix_encoder_stall) != 0)
+ 			return -1;
+ 		*transport = uri->type;
