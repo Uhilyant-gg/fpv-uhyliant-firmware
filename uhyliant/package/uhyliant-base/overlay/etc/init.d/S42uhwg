@@ -1,6 +1,6 @@
 #!/bin/sh
 # FPV Uhyliant: the WireGuard link to the group's hub (uhwg), right after the network. The watcher tries the hub's
-# next address when the current one gets no handshake.
+# next address when the current one gets no handshake, and watches the cable (a new network: DHCP again).
 case "$1" in
 start)
 	/usr/bin/uhwg up

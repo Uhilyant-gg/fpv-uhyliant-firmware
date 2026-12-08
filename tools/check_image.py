@@ -36,6 +36,8 @@ REQUIRED = [
     "usr/bin/wg",
     "usr/bin/uhwg",
     "etc/init.d/S42uhwg",
+    "usr/share/udhcpc/default.script.d/uhwg",
+    "usr/share/udhcpc/default.script",
     "usr/share/uhyliant/meet-ca.pem",
     "usr/bin/curl",
     "etc/init.d/S60uhuvc",

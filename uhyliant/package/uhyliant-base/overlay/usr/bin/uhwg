@@ -22,6 +22,7 @@
 #   uhwg watch             (S42uhwg) every second: when the hub is lost, asks the rendezvous where it is now and
 #                          tries its addresses; talks to the rendezvous
 #   uhwg watch-turn        one turn of watch (tests)
+#   uhwg dhcp <event>      from udhcpc's hook (default.script.d/uhwg): a new address on the cable
 #
 # Fast return after the hub PC changed network (owner, 2026-12-08: video back in under 10 s). A handshake happens
 # only every 2 minutes, so its age says too late that the hub is gone. The station sends a small packet through the
@@ -29,6 +30,16 @@
 # link that was getting them and goes quiet for LOST_S is lost now. Then the rendezvous is asked every FAST_GET_S and
 # each address gets FAST_TRY_S, for FAST_S; after that the old slow pace. A link that never got the heartbeat (an
 # older station) is judged by the handshake only, as before: an idle tunnel is never taken for a lost one.
+#
+# The cable (owner, 2026-12-08: the cable moved from the home router to a Starlink one without a power cycle; the
+# camera kept its old lease, had no internet, never published itself and the tunnel never came back). Nothing in the
+# image watches eth0's carrier on a cable-only camera, and udhcpc keeps a lease until it runs out. So watch, every
+# second, also looks at the carrier: when the cable comes back, the DHCP client gives the lease back and asks for a new
+# one (none running: a new one is started the way ifup does, but in the background). A new address (udhcpc's hook)
+# makes the camera publish itself at once and wake the tunnel. The cable in but the hub silent for SILENT_S, with
+# a gateway that does not answer (or none), is the same thing seen late: DHCP is asked again, then every
+# DHCP_AGAIN_S. Only when eth0 is DHCP (OpenIPC's stanza): a static address is never touched, and neither is a link
+# whose gateway answers. On a dual-mode camera (cable + Wi-Fi) OpenIPC's own watcher does the DHCP part.
 #
 # Config (one key=value per line, nothing else is accepted):
 #   address=10.47.1.5/16   the camera's address in the group's network
@@ -60,6 +71,13 @@ FAST_TRY_S=3   # … each address tried this long
 PUT_S=300      # the camera's own record: sent this often (the rendezvous writes it only when it changed, or 6 h)
 PUT_STALE_S=60 # … while the link is down (the camera's public address may just have changed)
 GET_S=30       # the hub's record: asked this often while the link is down
+ETH=eth0
+LINK=$RUN/uhwg.link      # <carrier at the last look> <hub silent since, 0 = not> <DHCP not asked again before>
+KICK=$RUN/uhwg.kick      # udhcpc's hook: the camera's address changed (watch takes it at its next turn)
+LEASE=$RUN/uhwg.ip       # … the last address it saw
+DHCP_PID=$RUN/udhcpc.$ETH.pid # ifup's name for eth0's client
+SILENT_S=30      # the cable in and the hub silent this long: DHCP asked again
+DHCP_AGAIN_S=120 # … then at most this often
 
 value() { sed -n "s/^$1=//p" "$CONF" | head -n 1; }
 uptime_s() { if [ -n "$UHWG_CLOCK" ]; then cat "$UHWG_CLOCK"; else cut -d. -f1 /proc/uptime; fi; } # tests: a clock file
@@ -250,14 +268,21 @@ lost_now() {
 }
 
 turn() {
+	link_turn
+	if [ -e "$KICK" ]; then
+		rm -f "$KICK"
+		kick
+	fi
 	[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || return 0
 	set -- $(cat "$INDEX" 2>/dev/null)
 	i=${1:-0}
 	since=${2:-0}
 	if ! lost_now; then
+		hub_silent 0
 		[ $(($(uptime_s) % 5)) = 0 ] && meet_tick 0 # the camera's own record: looked at every 5 s
 		return 0
 	fi
+	hub_silent 1
 	try=$TRY_S
 	if [ $(($(uptime_s) - LOST_AT)) -lt $FAST_S ]; then
 		GET_EVERY=$FAST_GET_S GET_WAIT=3 meet_tick 1
@@ -268,6 +293,104 @@ turn() {
 	[ "$(cat "$INDEX" 2>/dev/null)" = "$i $since" ] || return 0 # the rendezvous just pointed it somewhere new
 	[ $(($(uptime_s) - since)) -ge $try ] || return 0
 	use $((i + 1))
+}
+
+# --- the cable ---------------------------------------------------------------------------------------------------
+dhcp_eth() {
+	# 0 (true) when eth0 takes its address from DHCP and nobody else looks after its lease
+	cat "$R/etc/network/interfaces" "$R"/etc/network/interfaces.d/* 2>/dev/null |
+		grep -qE "^[[:space:]]*iface[[:space:]]+$ETH[[:space:]]+inet[[:space:]]+dhcp" || return 1
+	[ ! -e "$RUN/network-watch.pid" ] # OpenIPC's dual-mode watcher (cable + Wi-Fi) renews eth0 itself
+}
+
+dhcp_client() {
+	# eth0's udhcpc, and only a udhcpc (a pid in a file can have been reused) → $pid
+	pid=$(cat "$DHCP_PID" 2>/dev/null)
+	[ -n "$pid" ] && [ "$(cat "$R/proc/$pid/comm" 2>/dev/null)" = udhcpc ]
+}
+
+dhcp_again() {
+	# $1 = why. The lease given back (the address goes) and a new one asked for; no client → a new one, in the
+	# background (ifup's gives up for good when no server answers at boot).
+	if dhcp_client; then
+		logger -t uhwg "$1: DHCP again"
+		kill -USR2 "$pid" 2>/dev/null
+		sleep 1
+		kill -USR1 "$pid" 2>/dev/null
+	else
+		logger -t uhwg "$1: DHCP client started"
+		udhcpc -R -b -p "$DHCP_PID" -i "$ETH" </dev/null >/dev/null 2>&1 &
+	fi
+}
+
+gateway_answers() {
+	# 0 when eth0's default gateway answers ARP; 1 when it does not or there is none; 2 when there is none but a
+	# DHCP client is already looking for a lease
+	gw=$(ip -4 route show dev "$ETH" 2>/dev/null |
+		awk '$1 == "default" { for (i = 2; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
+	if [ -z "$gw" ]; then
+		dhcp_client && return 2
+		return 1
+	fi
+	command -v arping >/dev/null || return 1
+	arping -q -c 1 -w 2 -I "$ETH" "$gw" >/dev/null 2>&1 || return 1
+}
+
+link_turn() {
+	# every second: the cable back (carrier 0 → 1) = maybe another network
+	[ -e "$NET/$ETH" ] || return 0
+	c=$(cat "$NET/$ETH/carrier" 2>/dev/null) # nothing while eth0 is down by hand
+	set -- $(cat "$LINK" 2>/dev/null)
+	was=${1:--} silent=${2:-0} next=${3:-0}
+	if [ "$was" = 0 ] && [ "$c" = 1 ]; then
+		logger -t uhwg "cable back"
+		dhcp_eth && dhcp_again "cable back"
+		next=$(($(uptime_s) + SILENT_S))
+		kick
+	fi
+	echo "${c:-$was} $silent $next" >"$LINK"
+}
+
+hub_silent() {
+	# $1 = 1 while the hub is lost. The cable in and the hub silent SILENT_S with no gateway → DHCP again.
+	set -- "$1" $(cat "$LINK" 2>/dev/null)
+	now=$(uptime_s)
+	c=${2:--} silent=${3:-0} next=${4:-0}
+	if [ "$1" = 0 ]; then
+		[ "$silent" = 0 ] && [ "$next" = 0 ] && return 0
+		silent=0 next=0
+	else
+		[ "$silent" = 0 ] && silent=$now
+		if [ "$c" = 1 ] && [ $((now - silent)) -ge $SILENT_S ] && [ "$now" -ge "$next" ] && dhcp_eth; then
+			next=$((now + DHCP_AGAIN_S))
+			gateway_answers
+			[ $? = 1 ] && dhcp_again "hub silent $((now - silent)) s, no gateway"
+		fi
+	fi
+	echo "$c $silent $next" >"$LINK"
+}
+
+kick() {
+	# the network under the camera changed: publish where it is now (not after PUT_STALE_S), ask for the hub at
+	# the fast pace again, and wake the tunnel (a keepalive now: the hub learns the new address from it)
+	[ -s "$CONF" ] || return 0
+	rm -f "$MEET_STATE"
+	set -- $(cat "$RX" 2>/dev/null)
+	[ -n "${4:-}" ] && [ "$4" != 0 ] && echo "$1 $2 $3 $(uptime_s)" >"$RX"
+	[ -d "$NET/$DEV" ] || return 0
+	logger -t uhwg "network changed: publishing, waking the tunnel"
+	wg set "$DEV" peer "$(value hub_key)" persistent-keepalive 0 2>/dev/null
+	ka=$(value keepalive)
+	wg set "$DEV" peer "$(value hub_key)" persistent-keepalive "${ka:-15}" 2>/dev/null
+}
+
+dhcp_event() {
+	# udhcpc's hook ($1 = its event; interface, ip from its environment): only a new address on eth0 counts
+	case "$1" in bound | renew) ;; *) return 0 ;; esac
+	[ "${interface:-}" = "$ETH" ] && [ -n "${ip:-}" ] || return 0
+	[ "$ip" = "$(cat "$LEASE" 2>/dev/null)" ] && return 0
+	echo "$ip" >"$LEASE"
+	: >"$KICK"
 }
 
 watch() {
@@ -315,16 +438,17 @@ restart)
 	fi
 	;;
 clear)
-	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX"
+	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX" "$KICK"
 	ip link del dev "$DEV" 2>/dev/null
 	true
 	;;
 status) status ;;
 watch) watch ;;
 watch-turn) turn ;;
+dhcp) dhcp_event "$2" ;;
 meet-tick) meet_tick "${2:-1}" ;; # one turn of the rendezvous (tests, and the station's «try now»)
 *)
-	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch|watch-turn|meet-tick" >&2
+	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch|watch-turn|dhcp|meet-tick" >&2
 	exit 1
 	;;
 esac

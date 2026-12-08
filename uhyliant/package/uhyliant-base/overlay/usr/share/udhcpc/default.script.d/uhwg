@@ -1,0 +1,5 @@
+#!/bin/sh
+# FPV Uhyliant: OpenIPC's udhcpc script runs this after each event ($1; interface, ip in the environment). A new
+# address on the cable makes uhwg's watch publish the camera at once and wake the tunnel (uhwg, «The cable»).
+[ -x /usr/bin/uhwg ] && /usr/bin/uhwg dhcp "$1" >/dev/null 2>&1
+exit 0
