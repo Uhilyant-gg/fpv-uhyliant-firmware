@@ -51,7 +51,7 @@ class CheckImage(unittest.TestCase):
         ipv6.parent.mkdir(parents=True)
         ipv6.write_bytes(b"ko")
         (self.target / "usr/bin/waybeam").write_bytes(
-            b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...invalid IP address..."
+            b"ELF.../api/v1/pip.../api/v1/flicker.../api/v1/picture...uhyliant...invalid IP address..."
         )
         (self.target / "etc/openipc_banner").write_text("Uhiles ... built on OpenIPC\n")
 
