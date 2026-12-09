@@ -51,7 +51,7 @@ class CheckImage(unittest.TestCase):
         ipv6.parent.mkdir(parents=True)
         ipv6.write_bytes(b"ko")
         (self.target / "usr/bin/waybeam").write_bytes(
-            b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...invalid IP address..."
+            b"ELF.../api/v1/pip.../api/v1/flicker.../api/v1/picture...uhyliant...invalid IP address..."
         )
         (self.target / "etc/openipc_banner").write_text("Uhiles ... built on OpenIPC\n")
 
@@ -94,6 +94,7 @@ class CheckImage(unittest.TestCase):
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
         self.assertTrue(any("/api/v1/flicker" in e for e in errors), "anti-flicker in our Waybeam too")
+        self.assertTrue(any("/api/v1/picture" in e for e in errors), "picture settings in our Waybeam too")
 
     def test_ipv6_needed(self):
         """Owner, 2026-12-08: «Увімкни ipv6» — the kernel module and Waybeam sending to an IPv6 address."""
