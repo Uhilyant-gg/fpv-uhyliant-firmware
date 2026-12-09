@@ -45,6 +45,7 @@ class CheckImage(unittest.TestCase):
             "# comment\n.discovery.enabled false\n.snapshot.enabled true\n.video0.resilience \"uhyliant\"\n"
             ".video0.qpDelta 0\n.audio.enabled true\n.audio.codec \"opus\"\n"
         )
+        (self.target / "usr/share/uhyliant/venc-min-kbps").write_text("256\n")
         (self.target / "usr/share/uhyliant/keys").mkdir(parents=True)
         uvc = self.target / "lib/modules/4.9.84/kernel/drivers/media/usb/uvc/uvcvideo.ko"
         uvc.parent.mkdir(parents=True)
@@ -57,7 +58,7 @@ class CheckImage(unittest.TestCase):
         ipv6.parent.mkdir(parents=True)
         ipv6.write_bytes(b"ko")
         (self.target / "usr/bin/waybeam").write_bytes(
-            b"ELF.../api/v1/pip.../api/v1/flicker.../api/v1/picture...uhyliant...invalid IP address..."
+            b"ELF.../api/v1/pip.../api/v1/flicker.../api/v1/picture...uhyliant...invalid IP address.../tmp/uhvenc-floor..."
         )
         (self.target / "etc/openipc_banner").write_text("Uhiles ... built on OpenIPC\n")
 
@@ -144,6 +145,14 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("resilience uhyliant" in e for e in errors))
         self.assertTrue(any("preset «uhyliant»" in e for e in errors))
+
+    def test_lowered_bitrate_floor_needed(self):
+        """Owner, 2026-12-09: «0,5 Мбіт/с» must really be 0.5: Waybeam's 1000 kbit/s floor lowered and published."""
+        (self.target / "usr/share/uhyliant/venc-min-kbps").write_text("1000\n")
+        (self.target / "usr/bin/waybeam").write_bytes(b"ELF.../api/v1/pip.../api/v1/flicker...uhyliant...")
+        _, errors = self.check()
+        self.assertTrue(any("venc-min-kbps" in e for e in errors))
+        self.assertTrue(any("uh_venc_floor.h" in e for e in errors))
 
     def test_lastboot_modules_needed(self):
         (self.target / "lib/modules/4.9.84/kernel/fs/pstore/ramoops.ko").unlink()

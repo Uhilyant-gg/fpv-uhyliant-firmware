@@ -2,7 +2,9 @@
 """Adds our picture-in-picture (uh_pip), anti-flicker (uh_flicker) and picture settings (uh_picture) to the pinned Waybeam tree: copies the sources, hooks start/stop into the
 Star6E pipeline and the build. Also our resilience preset «uhyliant» (owner, 2026-12-07: the 1 Hz stutter): intra
 refresh at Waybeam's «balanced» wave (~0.5 s), no SVC-T (OSD-safe), and a GOP so long that a full frame comes only at
-the start and when the station asks for one after a loss (/request/idr); 30 s is only a safety net. Every anchor must occur exactly once, else the build stops (the pinned Waybeam moved).
+the start and when the station asks for one after a loss (/request/idr); 30 s is only a safety net. And a lower bitrate
+floor (owner, 2026-12-09: «0,5 Мбіт/с» sent 1.0-1.2): 256 kbit/s instead of 1000, see include/uh_venc_floor.h. Every
+anchor must occur exactly once, else the build stops (the pinned Waybeam moved).
 
     apply.py <waybeam source dir>
 """
@@ -19,7 +21,7 @@ EDITS = [
         "STAR6E_ONLY_SRC := src/star6e_output.c",
         "STAR6E_ONLY_SRC := src/uh_pip.c src/uh_pip_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/star6e_output.c",
     ),
-    ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n'),
+    ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n#include "uh_venc_floor.h"\n'),
     (
         "src/star6e_pipeline.c",
         '\t\t\tfprintf(stderr, "WARNING: debug OSD requested but MI_RGN unavailable\\n");\n\t\t}\n\t}\n',
@@ -41,6 +43,41 @@ EDITS = [
         "src/venc_api.c",
         '"fpv, ltr, ltr:<1-255>";',
         '"fpv, ltr, ltr:<1-255>, uhyliant";',
+    ),
+    (
+        # Lower bitrate floor (owner, 2026-12-09): Waybeam's 1000 kbit/s rail exists for its SVC-T pyramid, which our
+        # preset «uhyliant» does not use; a SIM / Starlink link needs 0.5 Mbit/s and less. uh_venc_floor.h.
+        "include/venc_config.h",
+        "#define VENC_BITRATE_MIN_KBPS 1000\n",
+        "/* FPV Uhyliant: 256 on our image, no SVC-T there (uh_venc_floor.h; published in\n"
+        " * /usr/share/uhyliant/venc-min-kbps for the camera's agent). */\n"
+        "#define VENC_BITRATE_MIN_KBPS 256\n",
+    ),
+    ("src/star6e_controls.c", '#include "venc_jpeg.h"\n', '#include "venc_jpeg.h"\n#include "uh_venc_floor.h"\n'),
+    (
+        # Should the SDK refuse a rate under the old floor live, run at the old floor and say so (/tmp/uhvenc-floor).
+        "src/star6e_controls.c",
+        "static int apply_bitrate(uint32_t kbps)\n{\n",
+        "static int uh_apply_bitrate_once(uint32_t kbps);\n\n"
+        "/* FPV Uhyliant: under Waybeam's old floor the SDK might refuse the rate: then the old floor (uh_venc_floor.h). */\n"
+        "static int apply_bitrate(uint32_t kbps)\n{\n"
+        "\tif (uh_apply_bitrate_once(kbps) == 0)\n\t\treturn 0;\n"
+        "\tif (kbps >= UH_VENC_OLD_FLOOR_KBPS || uh_apply_bitrate_once(UH_VENC_OLD_FLOOR_KBPS) != 0)\n\t\treturn -1;\n"
+        "\tuh_venc_floor_note(UH_VENC_OLD_FLOOR_KBPS);\n\treturn 0;\n}\n\n"
+        "static int uh_apply_bitrate_once(uint32_t kbps)\n{\n",
+    ),
+    (
+        # The same at start-up: a channel the SDK refused at a low rate is created again at the old floor.
+        "src/star6e_pipeline.c",
+        "\tret = MI_VENC_CreateChn(*chn, &attr);\n\tif (ret != 0) {\n",
+        "\tret = MI_VENC_CreateChn(*chn, &attr);\n"
+        "\tif (ret != 0 && bitrate < UH_VENC_OLD_FLOOR_KBPS) {\n"
+        "\t\t/* FPV Uhyliant: the SDK refused a rate under Waybeam's old floor (uh_venc_floor.h). */\n"
+        "\t\tret = star6e_pipeline_start_venc(width, height, UH_VENC_OLD_FLOOR_KBPS, framerate, gop, codec,\n"
+        "\t\t\trc_mode, vcfg, chn);\n"
+        "\t\tif (ret == 0)\n\t\t\tuh_venc_floor_note(UH_VENC_OLD_FLOOR_KBPS);\n"
+        "\t\treturn ret;\n\t}\n"
+        "\tif (ret != 0) {\n",
     ),
     (
         # Sound from the camera's microphone (owner, 2026-12-09: mandatory). Waybeam leaves libopus on its defaults
@@ -88,6 +125,7 @@ def main(argv):
         "src/uh_picture_core.c",
         "include/uh_picture.h",
         "include/uh_picture_core.h",
+        "include/uh_venc_floor.h",
     ):
         shutil.copyfile(HERE / name, root / name)
     for rel, old, new in EDITS:
@@ -97,7 +135,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning: added to Waybeam")
+    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning, bitrate floor 256: added to Waybeam")
     return 0
 
 
