@@ -45,7 +45,7 @@ class CheckImage(unittest.TestCase):
             "# comment\n.discovery.enabled false\n.snapshot.enabled true\n.video0.resilience \"uhyliant\"\n"
             ".video0.qpDelta 0\n.audio.enabled true\n.audio.codec \"opus\"\n"
         )
-        (self.target / "usr/share/uhyliant/venc-min-kbps").write_text("256\n")
+        (self.target / "usr/share/uhyliant/venc-min-kbps").write_text("64\n")
         (self.target / "usr/share/uhyliant/keys").mkdir(parents=True)
         uvc = self.target / "lib/modules/4.9.84/kernel/drivers/media/usb/uvc/uvcvideo.ko"
         uvc.parent.mkdir(parents=True)

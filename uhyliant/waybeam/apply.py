@@ -3,8 +3,8 @@
 Star6E pipeline and the build. Also our resilience preset «uhyliant» (owner, 2026-12-07: the 1 Hz stutter): intra
 refresh at Waybeam's «balanced» wave (~0.5 s), no SVC-T (OSD-safe), and a GOP so long that a full frame comes only at
 the start and when the station asks for one after a loss (/request/idr); 30 s is only a safety net. And a lower bitrate
-floor (owner, 2026-12-09: «0,5 Мбіт/с» sent 1.0-1.2): 256 kbit/s instead of 1000, see include/uh_venc_floor.h. Every
-anchor must occur exactly once, else the build stops (the pinned Waybeam moved).
+floor (owner, 2026-12-09: «0,5 Мбіт/с» sent 1.0-1.2): 64 kbit/s instead of 1000 (the station goes down to
+100, and «Захист від втрат» takes its share out of that), see include/uh_venc_floor.h. Every anchor must occur exactly once, else the build stops (the pinned Waybeam moved).
 
     apply.py <waybeam source dir>
 """
@@ -49,9 +49,9 @@ EDITS = [
         # preset «uhyliant» does not use; a SIM / Starlink link needs 0.5 Mbit/s and less. uh_venc_floor.h.
         "include/venc_config.h",
         "#define VENC_BITRATE_MIN_KBPS 1000\n",
-        "/* FPV Uhyliant: 256 on our image, no SVC-T there (uh_venc_floor.h; published in\n"
+        "/* FPV Uhyliant: 64 on our image, no SVC-T there (uh_venc_floor.h; published in\n"
         " * /usr/share/uhyliant/venc-min-kbps for the camera's agent). */\n"
-        "#define VENC_BITRATE_MIN_KBPS 256\n",
+        "#define VENC_BITRATE_MIN_KBPS 64\n",
     ),
     ("src/star6e_controls.c", '#include "venc_jpeg.h"\n', '#include "venc_jpeg.h"\n#include "uh_venc_floor.h"\n'),
     (
@@ -135,7 +135,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning, bitrate floor 256: added to Waybeam")
+    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning, bitrate floor 64: added to Waybeam")
     return 0
 
 

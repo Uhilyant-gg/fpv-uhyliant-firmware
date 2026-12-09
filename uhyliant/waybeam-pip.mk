@@ -5,7 +5,7 @@ define WAYBEAM_UHYLIANT_PIP
 endef
 WAYBEAM_POST_PATCH_HOOKS += WAYBEAM_UHYLIANT_PIP
 
-# The lowest bitrate this Waybeam really encodes (VENC_BITRATE_MIN_KBPS after apply.py: 256), read from the patched
+# The lowest bitrate this Waybeam really encodes (VENC_BITRATE_MIN_KBPS after apply.py: 64), read from the patched
 # header so the two never differ. The camera's agent asks no less and tells the station what the encoder really runs
 # at; an image without this file is Waybeam's old 1000.
 define WAYBEAM_UHYLIANT_FLOOR
