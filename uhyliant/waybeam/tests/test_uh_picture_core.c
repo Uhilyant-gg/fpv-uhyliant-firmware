@@ -78,6 +78,23 @@ int main(void)
 	assert(u32_at(buf, 0) == 1 && buf[4] == 7 && uh_pic_matches(nr, buf, 1) && !uh_pic_matches(nr, buf, 0));
 	uh_pic_write(nr, buf, UH_PIC_AUTO, 0);
 	assert(u32_at(buf, 0) == 0 && buf[4] == 7 && !uh_pic_is_auto(nr, buf));
+	/* Night mode's black and white: on/off of the colour-to-grey struct (bEnable alone), kept in the file. */
+	assert(uh_pic_find("mono") == UH_PIC_MONO && !uh_pic_desc[UH_PIC_MONO].level);
+	assert(!strcmp(uh_pic_desc[UH_PIC_MONO].set_sym, "MI_ISP_IQ_SetColorToGray"));
+	uh_pic_defaults(&s);
+	assert(uh_pic_apply_query("mono=on", &s, err, sizeof(err)) == (1 << UH_PIC_MONO) && s.v[UH_PIC_MONO] == 1);
+	assert(uh_pic_apply_query("mono=2", &s, err, sizeof(err)) == -1 && s.v[UH_PIC_MONO] == 1);
+	assert(uh_pic_save(path, &s) == 0);
+	uh_pic_defaults(&t);
+	assert(uh_pic_load(path, &t) == 0 && t.v[UH_PIC_MONO] == 1 && t.v[b] == UH_PIC_AUTO);
+	remove(path);
+	memset(buf, 0, sizeof(buf));
+	assert(!uh_pic_matches(UH_PIC_MONO, buf, 1));
+	uh_pic_write(UH_PIC_MONO, buf, 1, 0);
+	assert(u32_at(buf, 0) == 1 && u32_at(buf, 4) == 0 && uh_pic_matches(UH_PIC_MONO, buf, 1));
+	assert(uh_pic_apply_query("mono=off", &s, err, sizeof(err)) == (1 << UH_PIC_MONO) && s.v[UH_PIC_MONO] == 0);
+	uh_pic_write(UH_PIC_MONO, buf, 0, 0);
+	assert(u32_at(buf, 0) == 0 && uh_pic_matches(UH_PIC_MONO, buf, 0));
 	puts("uh_picture_core: ok");
 	return 0;
 }

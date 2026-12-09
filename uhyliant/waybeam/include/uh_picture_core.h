@@ -11,9 +11,14 @@
  * structs (mi_isp_iq_datatype.h, offsets as in Waybeam's src/star6e_iq.c) start with bEnable (u32 @0) and, for the
  * auto/manual ones, enOpType (u32 @4: 0 auto, 1 manual); the manual value sits at a fixed offset after the 16-ISO auto
  * table. «auto» = enOpType 0 again and bEnable as the bin had it.
+ *
+ * «mono» (owner, 2026-12-10: «Ніч» left the picture in colour) is the ISP's colour-to-grey
+ * (MI_ISP_IQ_COLORTOGRAY_TYPE_t: bEnable only): the station's night mode turns it on with the IR-cut filter out, day
+ * turns it off. Kept in /etc/uhpicture.conf like the rest: the filter is latched too, so after a restart the picture
+ * still matches it.
  */
 
-enum { UH_PIC_BRIGHTNESS, UH_PIC_CONTRAST, UH_PIC_SATURATION, UH_PIC_NR3D, UH_PIC_WDR, UH_PIC_COUNT };
+enum { UH_PIC_BRIGHTNESS, UH_PIC_CONTRAST, UH_PIC_SATURATION, UH_PIC_NR3D, UH_PIC_WDR, UH_PIC_MONO, UH_PIC_COUNT };
 
 #define UH_PIC_AUTO (-1)
 #define UH_PIC_BAD (-2)
