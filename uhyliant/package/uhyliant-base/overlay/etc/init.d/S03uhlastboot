@@ -74,6 +74,9 @@ start)
 	mv -f "$KEEP.2" "$KEEP.3" 2>/dev/null
 	mv -f "$KEEP.1" "$KEEP.2" 2>/dev/null
 	{ echo "# boot $(date -u +%Y-%m-%dT%H:%M:%SZ) (camera clock)"; cat "$OUT"; } >"$KEEP.1" 2>/dev/null
+	# The flash copy belongs to the boot just collected: never shown again for a later boot that died before its
+	# own first copy (2026-12-09: a boot hung at ~60 s showed the boot before's log as its own).
+	rm -f "$FLASH"
 	# A kernel crash record is reported once (the console and pmsg ones start afresh at every boot by themselves).
 	rm -f "$PSTORE"/dmesg-ramoops-* 2>/dev/null
 	start-stop-daemon -S -b -q -x /usr/bin/uhlastlog
