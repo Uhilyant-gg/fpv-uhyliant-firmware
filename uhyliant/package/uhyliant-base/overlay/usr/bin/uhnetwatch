@@ -27,6 +27,7 @@ GRACE_S=${UHNW_GRACE_S:-120}
 BOUNCE_S=60
 LIMIT_S=120
 QUIET_S=600
+SETTLE_S=20 # the link may stay down this long after our own bounce (autonegotiation)
 WAIT_RESET_S=20
 
 STATE=$RUN/uhnetwatch.state
@@ -81,14 +82,21 @@ restart_camera() {
 }
 
 tick() {
-	dead=0 rx=-1 bounced=0 fine=0
+	dead=0 rx=-1 bounced=0 fine=0 settle=0
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
-	dead=$(num "$dead") bounced=$(num "$bounced") fine=$(num "$fine")
+	dead=$(num "$dead") bounced=$(num "$bounced") fine=$(num "$fine") settle=$(num "$settle")
 	now_rx=$(num "$(cat "$SYS/$IF/statistics/rx_packets" 2>/dev/null)")
 	carrier=$(cat "$SYS/$IF/carrier" 2>/dev/null)
-	if [ "$(uptime_s)" -lt "$GRACE_S" ] || updating || [ "$carrier" != 1 ]; then
+	if [ "$(uptime_s)" -lt "$GRACE_S" ] || updating; then
+		dead=0 bounced=0 settle=0
+	elif [ "$carrier" != 1 ] && [ $settle -gt 0 ]; then
+		# Our own bounce takes the link down for a few seconds: still dead, not «cable out».
+		settle=$((settle - STEP))
+		dead=$((dead + STEP))
+	elif [ "$carrier" != 1 ]; then
 		dead=0 bounced=0
 	else
+		settle=0
 		gw=$(gateway)
 		alive=0
 		if [ -n "$gw" ]; then
@@ -105,7 +113,7 @@ tick() {
 	fi
 	count=$(num "$(cat "$COUNT" 2>/dev/null)")
 	if [ $dead = 0 ]; then
-		fine=$((fine + STEP))
+		[ $fine -lt $QUIET_S ] && fine=$((fine + STEP))
 		if [ $count -gt 0 ] && [ $fine -ge $QUIET_S ]; then
 			rm -f "$COUNT"
 			count=0
@@ -114,7 +122,7 @@ tick() {
 		fine=0
 	fi
 	if [ $dead -ge $BOUNCE_S ] && [ $bounced = 0 ]; then
-		bounced=1
+		bounced=1 settle=$SETTLE_S
 		say "network dead ${dead} s with the cable in: eth0 down and up, DHCP again"
 		ip link set "$IF" down 2>/dev/null
 		sleep 1
@@ -125,7 +133,7 @@ tick() {
 	shift_by=$count
 	[ $shift_by -gt 3 ] && shift_by=3
 	limit=$((LIMIT_S << shift_by))
-	printf 'dead=%s\nrx=%s\nbounced=%s\nfine=%s\n' "$dead" "$now_rx" "$bounced" "$fine" >"$STATE"
+	printf 'dead=%s\nrx=%s\nbounced=%s\nfine=%s\nsettle=%s\n' "$dead" "$now_rx" "$bounced" "$fine" "$settle" >"$STATE"
 	if [ $dead -ge $limit ]; then
 		if armed; then
 			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone was armed: no restart"

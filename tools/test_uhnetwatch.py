@@ -163,6 +163,23 @@ class UhnetwatchTest(Base):
         self.ticks(120)
         self.assertFalse((self.root / "etc/netwatch.count").exists())
 
+    def test_the_link_down_after_our_own_bounce_still_counts_as_dead(self):
+        self.ticks(12)  # 60 s: bounced
+        self.set_link(carrier=0)
+        self.ticks(3)  # autonegotiation: 15 s without carrier
+        self.set_link(carrier=1)
+        self.ticks(9)  # 120 s since the network died
+        self.assertTrue(self.restarted())
+        self.assertEqual(self.calls().count("ip link set eth0 down"), 1)
+
+    def test_cable_out_long_after_the_bounce_is_not_dead(self):
+        self.ticks(12)
+        self.set_link(carrier=0)
+        self.ticks(60)
+        self.set_link(carrier=1)
+        self.ticks(23)  # 115 s dead again since the cable came back
+        self.assertFalse(self.restarted())
+
     def test_no_cable_is_not_the_cameras_fault(self):
         self.set_link(carrier=0)
         self.ticks(60)
