@@ -30,7 +30,7 @@ jobs:
           sudo apt-get install -y -qq busybox
           mkdir -p /tmp/bb
           for a in $(busybox --list); do [ "$a" = curl ] || ln -sf "$(command -v busybox)" "/tmp/bb/$a"; done
-          PATH=/tmp/bb:$PATH UHWG_SH="busybox sh" python3 -m unittest tools/test_uhwg.py -v
+          PATH=/tmp/bb:$PATH UHWG_SH="busybox sh" python3 -m unittest tools/test_uhwg.py tools/test_uhircut.py -v
       - name: Picture-in-picture core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_core             uhyliant/waybeam/tests/test_uh_pip_core.c uhyliant/waybeam/src/uh_pip_core.c
