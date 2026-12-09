@@ -1,0 +1,152 @@
+#!/bin/sh
+# FPV Uhyliant: a camera whose network died while the rest of it runs restarts by itself (2026-12-09).
+#
+# The hardware watchdog (uhlastlog) resets a camera whose kernel froze: it did, three times on 2026-12-08. But on
+# 2026-12-09 the owner's camera answered neither ping nor SSH until he pulled the power: the kernel still ran and
+# kept petting the watchdog while its network was dead. This watches the network itself, every STEP seconds:
+#  - alive = the gateway answers ARP, or (no gateway) any frame came in;
+#  - no cable / the other side off (carrier 0) is never the camera's fault: nothing happens;
+#  - dead BOUNCE_S seconds = eth0 is taken down and up again and DHCP asked again (a stuck driver comes back);
+#  - dead LIMIT_S seconds = the reason is written to the flash (S03uhlastboot reports it at the next start) and the
+#    watchdog's petter is stopped: the hardware resets the chip within its 15 s. No petter = a plain reboot.
+#    Each restart in a row doubles LIMIT_S (2, 4, 8, 16 min at most): a dead router does not keep the camera
+#    restarting; 10 quiet minutes start over.
+# Never while a firmware update runs, never in the first minutes after the start, never while the station last said
+# the drone was armed (the agent's failsafe stays in charge; the link is still bounced).
+#
+#   uhnetwatch          watch (S41uhnetwatch)
+#   uhnetwatch tick     one look (tests)
+IF=${UHNW_IF:-eth0}
+SYS=${UHNW_SYS:-/sys/class/net}
+RUN=${UHNW_RUN:-/tmp}
+PIDS=${UHNW_PIDS:-/var/run}
+KILL=${UHNW_KILL:-kill} # tests: a stand-in (kill is a shell builtin)
+DIR=${UHNW_DIR:-/etc/uhyliant}
+STEP=${UHNW_STEP:-5}
+GRACE_S=${UHNW_GRACE_S:-120}
+BOUNCE_S=60
+LIMIT_S=120
+QUIET_S=600
+WAIT_RESET_S=20
+
+STATE=$RUN/uhnetwatch.state
+STATION=$RUN/uh_station
+COUNT=$DIR/netwatch.count
+LAST=$DIR/netwatch.last
+
+say() { logger -t uhnetwatch "$*"; }
+
+num() {
+	case "$1" in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac
+}
+
+uptime_s() {
+	up=$(cut -d. -f1 "${UHNW_UPTIME:-/proc/uptime}" 2>/dev/null)
+	num "$up"
+}
+
+gateway() {
+	ip -4 route show default dev "$IF" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }'
+}
+
+updating() {
+	pidof sysupgrade >/dev/null 2>&1
+}
+
+armed() {
+	grep -q '^armed=1$' "$STATION" 2>/dev/null
+}
+
+restart_camera() {
+	# $1 seconds dead, $2 restarts in a row so far
+	mkdir -p "$DIR"
+	{
+		echo "dead=$1"
+		echo "restarts=$(($2 + 1))"
+		echo "uptime=$(uptime_s)"
+		echo "gateway=$([ -n "$(gateway)" ] && echo yes || echo no)"
+	} >"$LAST.new" && mv "$LAST.new" "$LAST"
+	echo "$(($2 + 1))" >"$COUNT"
+	say "network dead ${1} s with the cable in: restarting the camera"
+	# The system log up to this second into the flash copy (uhlastlog saves only once a minute).
+	logread 2>/dev/null | tail -n 200 | tail -c 16384 >"$DIR/lastlog.txt.new" && mv "$DIR/lastlog.txt.new" "$DIR/lastlog.txt"
+	sync
+	pets=$(pidof watchdog 2>/dev/null)
+	if [ -n "$pets" ]; then
+		# The device stays open and nobody pets it: the hardware resets the chip, whatever else is stuck.
+		$KILL -STOP $pets 2>/dev/null
+		sleep "$WAIT_RESET_S"
+	fi
+	reboot -f
+}
+
+tick() {
+	dead=0 rx=-1 bounced=0 fine=0
+	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
+	dead=$(num "$dead") bounced=$(num "$bounced") fine=$(num "$fine")
+	now_rx=$(num "$(cat "$SYS/$IF/statistics/rx_packets" 2>/dev/null)")
+	carrier=$(cat "$SYS/$IF/carrier" 2>/dev/null)
+	if [ "$(uptime_s)" -lt "$GRACE_S" ] || updating || [ "$carrier" != 1 ]; then
+		dead=0 bounced=0
+	else
+		gw=$(gateway)
+		alive=0
+		if [ -n "$gw" ]; then
+			arping -q -c 1 -w 2 -I "$IF" "$gw" >/dev/null 2>&1 && alive=1
+		elif [ "$now_rx" != "$rx" ]; then
+			alive=1
+		fi
+		if [ $alive = 1 ]; then
+			[ $dead -ge $BOUNCE_S ] && say "network back after ${dead} s"
+			dead=0 bounced=0
+		else
+			dead=$((dead + STEP))
+		fi
+	fi
+	count=$(num "$(cat "$COUNT" 2>/dev/null)")
+	if [ $dead = 0 ]; then
+		fine=$((fine + STEP))
+		if [ $count -gt 0 ] && [ $fine -ge $QUIET_S ]; then
+			rm -f "$COUNT"
+			count=0
+		fi
+	else
+		fine=0
+	fi
+	if [ $dead -ge $BOUNCE_S ] && [ $bounced = 0 ]; then
+		bounced=1
+		say "network dead ${dead} s with the cable in: eth0 down and up, DHCP again"
+		ip link set "$IF" down 2>/dev/null
+		sleep 1
+		ip link set "$IF" up 2>/dev/null
+		pid=$(cat "$PIDS/udhcpc.$IF.pid" 2>/dev/null)
+		[ -n "$pid" ] && $KILL -USR1 "$pid" 2>/dev/null
+	fi
+	shift_by=$count
+	[ $shift_by -gt 3 ] && shift_by=3
+	limit=$((LIMIT_S << shift_by))
+	printf 'dead=%s\nrx=%s\nbounced=%s\nfine=%s\n' "$dead" "$now_rx" "$bounced" "$fine" >"$STATE"
+	if [ $dead -ge $limit ]; then
+		if armed; then
+			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone was armed: no restart"
+			return 0
+		fi
+		rm -f "$STATE"
+		restart_camera "$dead" "$count"
+	fi
+}
+
+case "$1" in
+tick) tick ;;
+"" | watch)
+	rm -f "$STATE"
+	while :; do
+		sleep "$STEP"
+		tick
+	done
+	;;
+*)
+	echo "Usage: $0 [watch|tick]" >&2
+	exit 2
+	;;
+esac

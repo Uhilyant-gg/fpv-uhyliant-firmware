@@ -1,0 +1,56 @@
+#!/bin/sh
+# FPV Uhyliant: the camera keeps ONE Ethernet MAC for life (2026-12-09).
+#
+# The MAC lives in the U-Boot environment (ethaddr): sysupgrade (with or without -n), the station's network flash
+# and its UART/programmer flash all keep it, and OpenIPC's S40network puts it on eth0 (get_mac). Only a camera whose
+# environment has none (a chip erased whole, a vendor environment without one) needs a new one, and OpenIPC then
+# draws a RANDOM 02:… address: after the next full erase the same camera would come back as a stranger (the router
+# gives it another address, the station's MAC match fails). Here, before S40network, such a camera gets an address
+# made from its chip's serial (ipcinfo -i, SigmaStar's eFuse id): the same camera gets the same MAC again, whatever
+# was erased. A camera that has its own MAC is never touched. No serial = OpenIPC's own way (random, kept).
+#
+#   uhmac          give the camera a MAC when it has none (S38uhmac)
+#   uhmac derive   print the MAC this chip would get (nothing written)
+PREFIX=02 # locally administered, unicast: never a vendor's address
+
+own() {
+	echo "$1" | grep -Eiq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' || return 1
+	case "$1" in
+	00:00:00:00:00:00 | 00:00:23:34:45:* | 10:20:30:40:50:60) return 1 ;; # OpenIPC's known placeholders
+	esac
+	return 0
+}
+
+derive() {
+	serial=$(ipcinfo -i 2>/dev/null | tr -d ' \r\n' | tr 'A-F' 'a-f')
+	echo "$serial" | grep -Eq '^[0-9a-f]{8,64}$' || return 1
+	case "$serial" in *[1-9a-e]*) ;; *) return 1 ;; esac # all zeros / all f: an unreadable eFuse
+	printf 'uhiles-mac:%s' "$serial" | md5sum | cut -c1-10 |
+		sed "s/^\(..\)\(..\)\(..\)\(..\)\(..\)$/$PREFIX:\1:\2:\3:\4:\5/"
+}
+
+case "$1" in
+derive)
+	mac=$(derive) && own "$mac" || exit 1
+	echo "$mac"
+	;;
+"" | start)
+	was=$(fw_printenv -n ethaddr 2>/dev/null)
+	own "$was" && exit 0
+	mac=$(derive)
+	if ! own "$mac"; then
+		logger -t uhmac "no MAC and no chip serial: OpenIPC picks one"
+		exit 0
+	fi
+	fw_setenv ethaddr "$mac" 2>/dev/null
+	if [ "$(fw_printenv -n ethaddr 2>/dev/null)" = "$mac" ]; then
+		logger -t uhmac "no MAC in the boot settings${was:+ (was $was)}: $mac, made from the chip's serial"
+	else
+		logger -t uhmac "could not save the MAC: OpenIPC picks one"
+	fi
+	;;
+*)
+	echo "Usage: $0 [start|derive]" >&2
+	exit 2
+	;;
+esac

@@ -7,8 +7,12 @@
 #  - after a power cut only the flash copy uhlastlog keeps (at most once a minute, only when the log changed).
 # Then the hardware watchdog is armed (uhlastlog pets it): a hung camera restarts by itself instead of staying dead
 # until someone pulls the power.
+# The last boots' reports stay on the flash (lastboot.1 newest … lastboot.3): the station that was not running at the
+# camera's next start (2026-12-09: a hung camera powered off and on, the station started later) still finds out why.
 OUT=/tmp/uh-lastboot.log
 FLASH=/etc/uhyliant/lastlog.txt
+NETWATCH=/etc/uhyliant/netwatch.last
+KEEP=/etc/uhyliant/lastboot
 PSTORE=/sys/fs/pstore
 
 section() {
@@ -37,7 +41,14 @@ collect() {
 	echo "crash=$crash"
 	echo "ram=$ram"
 	echo "flash=$([ -s "$FLASH" ] && echo 1 || echo 0)"
+	# uhnetwatch restarted the camera: its network was dead with the cable in (the reset itself reads «watchdog»).
+	[ -s "$NETWATCH" ] && echo "netwatch=1"
 	echo "---"
+	if [ -s "$NETWATCH" ]; then
+		echo "== Мережа камери не працювала: перезапуск сторожем мережі =="
+		cat "$NETWATCH"
+		echo
+	fi
 	for f in "$PSTORE"/dmesg-ramoops-*; do
 		section "Збій ядра (${f##*/})" "$f" 120
 	done
@@ -58,6 +69,11 @@ start)
 	fi
 	collect >"$OUT.new" 2>/dev/null
 	mv "$OUT.new" "$OUT"
+	rm -f "$NETWATCH"
+	mkdir -p "${KEEP%/*}"
+	mv -f "$KEEP.2" "$KEEP.3" 2>/dev/null
+	mv -f "$KEEP.1" "$KEEP.2" 2>/dev/null
+	{ echo "# boot $(date -u +%Y-%m-%dT%H:%M:%SZ) (camera clock)"; cat "$OUT"; } >"$KEEP.1" 2>/dev/null
 	# A kernel crash record is reported once (the console and pmsg ones start afresh at every boot by themselves).
 	rm -f "$PSTORE"/dmesg-ramoops-* 2>/dev/null
 	start-stop-daemon -S -b -q -x /usr/bin/uhlastlog
