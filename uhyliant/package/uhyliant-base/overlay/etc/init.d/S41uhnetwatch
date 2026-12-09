@@ -1,0 +1,11 @@
+#!/bin/sh
+# FPV Uhyliant: a camera whose network died with the cable in restarts by itself (uhnetwatch).
+case "$1" in
+start) start-stop-daemon -S -b -q -x /usr/bin/uhnetwatch ;;
+stop) killall uhnetwatch 2>/dev/null ;;
+restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac

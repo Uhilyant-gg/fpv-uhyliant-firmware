@@ -1,0 +1,10 @@
+#!/bin/sh
+# FPV Uhyliant: a camera without a MAC gets one made from its chip's serial (uhmac), before S40network sets eth0.
+case "$1" in
+start) /usr/bin/uhmac start ;;
+stop | restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac
