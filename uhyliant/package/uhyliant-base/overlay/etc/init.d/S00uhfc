@@ -1,0 +1,33 @@
+#!/bin/sh
+# FPV Uhyliant: the camera finds its flight controller itself at every boot (owner, 2026-12-10: «польотник визначався
+# автоматично і бaудрейт його теж: підключаєш будь-який польотник, камера сканує і зберігає»).
+# `uhagent --scan-fc --hold` (the station's agent, src/agent/uhagent.c): every UART but the console opened ONCE, a saved
+# flight controller (/etc/uhfc.conf) that still answers at its speed taken in under a second, else every port at the
+# common speeds (listen first; a quiet port gets only read-only questions); MSP, MAVLink, CRSF, LTM, SmartPort. Every
+# speed change is noted on the flash first (/etc/uhyliant-fc-probe.log): a watchdog reset in the middle is never
+# repeated (/etc/uhfc.avoid). Result: /tmp/uhfc.state (the station reads it), /tmp/uh-uart-boot. Then the ports stay
+# open for the rest of the boot (never read): a later open by the agent or the station is never the first one — the
+# owner's SSC30KQ hung ~1 time in 10 on opening ttyS3 under Betaflight's stream (2026-12-10).
+# In the background, so the network comes up meanwhile; S94uhfc waits for the result before Waybeam starts the encoder
+# (no speed is ever changed under a running video pipeline).
+STATE=${UHFC_STATE:-/tmp/uhfc.state}
+AGENT=${UHFC_AGENT:-/usr/bin/uhagent}
+
+case "$1" in
+start)
+	rm -f "$STATE"
+	(
+		"$AGENT" --scan-fc --hold >/dev/null 2>&1
+		[ -f "$STATE" ] || echo "status=failed" >"$STATE"
+	) </dev/null >/dev/null 2>&1 &
+	;;
+stop)
+	[ -f /tmp/uh-uart-hold.pid ] && kill "$(cat /tmp/uh-uart-hold.pid)" 2>/dev/null
+	rm -f /tmp/uh-uart-hold.pid /tmp/uh-uart-boot
+	;;
+restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac

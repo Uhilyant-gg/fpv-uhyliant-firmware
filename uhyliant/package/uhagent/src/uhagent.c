@@ -67,16 +67,19 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <linux/filter.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -1782,7 +1785,544 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
     }
 }
 
+/* ---- The flight controller found by the camera itself: uhagent --scan-fc ----------------------------------------
+ * Owner, 2026-12-10: «польотник визначався автоматично і бaудрейт його теж: підключаєш будь-який польотник, камера
+ * сканує і зберігає». Run once at boot (Uhiles S00uhfc), before Waybeam starts the encoder, so no speed is ever
+ * changed under a running video pipeline. Every port but the console is opened ONCE; speeds are changed with termios
+ * on that open descriptor (never a reopen per speed: on the owner's SSC30KQ an open of ttyS3 while Betaflight streams
+ * hung the camera ~1 time in 10, «Стенд з портом» 2026-12-10). With --hold the process keeps every port open for the
+ * rest of the boot (it never reads them), so a later open by the agent or the station is never the first one.
+ *
+ *   1. A saved flight controller (/etc/uhfc.conf) that still answers at its speed is taken at once (<1 s, no scan).
+ *   2. Else every port at each common speed: listen first (MSP DisplayPort, MAVLink, CRSF, LTM and SmartPort stream by
+ *      themselves); a quiet port gets only read-only questions (MSP_API_VERSION, MSP_FC_VARIANT, MAVLink
+ *      MAV_CMD_REQUEST_MESSAGE for a HEARTBEAT); a port that streams something unknown is never written to.
+ *   3. Every speed change is noted in the camera's log on the flash BEFORE it is made (PROBE_LOG, the station's
+ *      format «<boot id> <time> begin|end <port> <speed>»): a watchdog reset in the middle leaves a «begin» from an
+ *      earlier boot; that port/speed goes to the avoid list and is never tried again (the state says «hung=»).
+ *   4. /tmp/uhfc.state (status, port, baud, protocol, variant, everything found, how long), /etc/uhfc.conf (only when
+ *      found and changed), /tmp/uh-uart-boot («<port> <speed>» of every port held: the station never opens these to
+ *      read or set their speed).
+ * Options (tests): --ports "<p> <p>" --state F --conf F --list F --log F --avoid F --bootid F --cmdline F --listen MS
+ *                  --probe MS --slow-probe MS --hold --pid F
+ */
+#define SC_MAX 8
+#define SC_BUF 4096
+
+struct uh_termios2 {
+    tcflag_t c_iflag, c_oflag, c_cflag, c_lflag;
+    cc_t c_line;
+    cc_t c_cc[19];
+    speed_t c_ispeed, c_ospeed;
+};
+#define UH_TCGETS2 _IOR('T', 0x2A, struct uh_termios2)
+#define UH_TCSETS2 _IOW('T', 0x2B, struct uh_termios2)
+#define UH_CBAUD 0010017
+#define UH_BOTHER 0010000
+
+typedef struct {
+    char path[64];
+    int fd, orig, speed, done, stream;
+    int64_t named_by;  /* recognised: its name (MSP_FC_VARIANT, the heartbeat's autopilot) waited for until then */
+    char proto[12], variant[12];
+    uint8_t buf[SC_BUF];
+    int len;
+} sc_port;
+
+static sc_port sc[SC_MAX];
+static int sc_n = 0;
+static char sc_state[128] = "/tmp/uhfc.state", sc_conf[128] = "/etc/uhfc.conf", sc_list[128] = "/tmp/uh-uart-boot";
+static char sc_log[128] = "/etc/uhyliant-fc-probe.log", sc_avoid[128] = "/etc/uhfc.avoid";
+static char sc_bootid_path[128] = "/proc/sys/kernel/random/boot_id", sc_cmdline[128] = "/proc/cmdline";
+static char sc_pid[128] = "/tmp/uh-uart-hold.pid";
+static char sc_boot[64] = "-";
+static int sc_listen = 300, sc_probe = 350, sc_slow_probe = 1100;
+static char sc_avoided[32][80];
+static int sc_avoided_n = 0;
+/* 115200 first (Betaflight/INAV MSP DisplayPort), 57600 (ArduPilot telemetry), CRSF's 420000/416666, then the rest. */
+static const int sc_speeds[] = {115200, 57600, 420000, 230400, 416666, 38400, 19200, 9600};
+
+static void sc_read_file(const char *path, char *out, size_t cap) {
+    out[0] = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = 0;
+    fclose(f);
+}
+
+static int sc_get_speed(int fd) {
+    struct uh_termios2 t2;
+    if (ioctl(fd, UH_TCGETS2, &t2) == 0 && t2.c_ispeed) return (int)t2.c_ispeed;
+    struct termios t;
+    if (tcgetattr(fd, &t) != 0) return 0;
+    speed_t s = cfgetispeed(&t);
+    for (unsigned i = 0; i < sizeof sc_speeds / sizeof sc_speeds[0]; i++)
+        if (speed_of(sc_speeds[i]) == s && s != B0) return sc_speeds[i];
+    return 0;
+}
+
+static int sc_set_speed(int fd, int b) {
+    speed_t s = speed_of(b);
+    if (s != B0) {
+        struct termios t;
+        if (tcgetattr(fd, &t) != 0) return -1;
+        cfmakeraw(&t);
+        t.c_cflag |= CLOCAL | CREAD;
+        t.c_cflag &= ~CRTSCTS;
+        cfsetispeed(&t, s);
+        cfsetospeed(&t, s);
+        return tcsetattr(fd, TCSANOW, &t);
+    }
+    struct uh_termios2 t2;  /* 420000 and the like: the kernel's «other» speed */
+    if (ioctl(fd, UH_TCGETS2, &t2) != 0) return -1;
+    t2.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    t2.c_oflag &= ~OPOST;
+    t2.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t2.c_cflag &= ~(CSIZE | PARENB | UH_CBAUD | CRTSCTS);
+    t2.c_cflag |= CS8 | CLOCAL | CREAD | UH_BOTHER;
+    t2.c_ispeed = t2.c_ospeed = (speed_t)b;
+    return ioctl(fd, UH_TCSETS2, &t2);
+}
+
+static void sc_note(const char *word, const char *path, int speed) {
+    FILE *f = fopen(sc_log, "a");
+    if (!f) return;
+    fprintf(f, "%s %lld %s %s %d\n", sc_boot, (long long)time(NULL), word, path, speed);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+}
+
+static int sc_is_avoided(const char *path, int speed) {
+    char key[80];
+    snprintf(key, sizeof key, "%.63s %d", path, speed);
+    for (int i = 0; i < sc_avoided_n; i++)
+        if (!strcmp(sc_avoided[i], key)) return 1;
+    return 0;
+}
+
+/* The log kept short (its last 120 lines), and a «begin» left by an earlier boot = the camera died on that change. */
+static void sc_check_log(char *hung, size_t cap) {
+    static char text[16384];
+    hung[0] = 0;
+    sc_read_file(sc_log, text, sizeof text);
+    int lines = 0;
+    for (char *p = text; *p; p++) lines += *p == '\n';
+    char *start = text;
+    while (lines > 120 && (start = strchr(start, '\n'))) { start++; lines--; }
+    if (start != text) {
+        FILE *f = fopen(sc_log, "w");
+        if (f) { fputs(start, f); fflush(f); fsync(fileno(f)); fclose(f); }
+    }
+    char last[160] = "";
+    for (char *line = start; line && *line;) {
+        char *nl = strchr(line, '\n');
+        size_t n = nl ? (size_t)(nl - line) : strlen(line);
+        if (n > 0 && n < sizeof last) { memcpy(last, line, n); last[n] = 0; }
+        line = nl ? nl + 1 : NULL;
+    }
+    char boot[64], word[16], path[64];
+    long long at;
+    int speed;
+    if (sscanf(last, "%63s %lld %15s %63s %d", boot, &at, word, path, &speed) == 5 && !strcmp(word, "begin") &&
+        strcmp(boot, sc_boot)) {
+        snprintf(hung, cap, "%s %d", path, speed);
+        FILE *f = fopen(sc_avoid, "a");
+        if (f) { fprintf(f, "%s\n", hung); fflush(f); fsync(fileno(f)); fclose(f); }
+        sc_note("hung", path, speed);  /* so the same «begin» is not taken again at the next boot */
+    }
+    static char avoid[4096];
+    sc_read_file(sc_avoid, avoid, sizeof avoid);
+    for (char *line = avoid; line && *line && sc_avoided_n < 32;) {
+        char *nl = strchr(line, '\n');
+        size_t n = nl ? (size_t)(nl - line) : strlen(line);
+        if (n > 0 && n < 80) { memcpy(sc_avoided[sc_avoided_n], line, n); sc_avoided[sc_avoided_n++][n] = 0; }
+        line = nl ? nl + 1 : NULL;
+    }
+}
+
+static int sc_change(sc_port *p, int speed) {
+    if (p->speed == speed) return 0;
+    sc_note("begin", p->path, speed);
+    int r = sc_set_speed(p->fd, speed);
+    sc_note("end", p->path, speed);
+    if (r == 0) p->speed = speed;
+    tcflush(p->fd, TCIFLUSH);
+    return r;
+}
+
+/* --- recognising what streams ---------------------------------------------------------------------------------- */
+static uint8_t crc8_dvb_s2(uint8_t crc, uint8_t a) {
+    crc ^= a;
+    for (int i = 0; i < 8; i++) crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0xD5) : (uint8_t)(crc << 1);
+    return crc;
+}
+
+static const struct { uint32_t id; uint8_t extra; } mav_extra[] = {
+    {0, 50},    {1, 124},   {2, 137},   {22, 220},  {24, 24},   {26, 170},  {27, 144},  {29, 115},  {30, 39},
+    {32, 185},  {33, 104},  {35, 244},  {36, 222},  {42, 28},   {62, 183},  {65, 118},  {74, 20},   {77, 143},
+    {87, 150},  {111, 34},  {116, 76},  {125, 203}, {147, 154}, {163, 127}, {178, 47},  {193, 71},  {230, 163},
+    {241, 90},  {242, 104}, {245, 130}, {253, 83},  {11030, 144},
+};
+
+static int mav_extra_of(uint32_t id) {
+    for (unsigned i = 0; i < sizeof mav_extra / sizeof mav_extra[0]; i++)
+        if (mav_extra[i].id == id) return mav_extra[i].extra;
+    return -1;
+}
+
+static int sc_msp(const uint8_t *b, int n, char *variant) {
+    int good = 0;
+    for (int i = 0; i + 6 <= n; i++) {
+        if (b[i] != '$') continue;
+        if (b[i + 1] == 'M' && (b[i + 2] == '>' || b[i + 2] == '!')) {
+            int len = b[i + 3];
+            if (i + 6 + len > n) continue;
+            uint8_t x = 0;
+            for (int k = 3; k < 5 + len; k++) x ^= b[i + k];
+            if (x != b[i + 5 + len]) continue;
+            good++;
+            if (b[i + 4] == 2 && len == 4 && variant) { memcpy(variant, b + i + 5, 4); variant[4] = 0; }
+        } else if (b[i + 1] == 'X' && (b[i + 2] == '>' || b[i + 2] == '!') && i + 9 <= n) {
+            int len = b[i + 6] | b[i + 7] << 8;
+            if (len > 512 || i + 9 + len > n) continue;
+            uint8_t c = 0;
+            for (int k = 3; k < 8 + len; k++) c = crc8_dvb_s2(c, b[i + k]);
+            if (c == b[i + 8 + len]) good++;
+        }
+    }
+    return good;
+}
+
+static int sc_mavlink(const uint8_t *b, int n, char *variant) {
+    int good = 0;
+    for (int i = 0; i + 8 <= n; i++) {
+        int v2 = b[i] == 0xFD, head = v2 ? 10 : 6;
+        if (b[i] != 0xFE && !v2) continue;
+        int len = b[i + 1];
+        if (i + head + len + 2 > n) continue;
+        uint32_t id = v2 ? (uint32_t)(b[i + 7] | b[i + 8] << 8 | b[i + 9] << 16) : b[i + 5];
+        int extra = mav_extra_of(id);
+        if (extra < 0) continue;
+        uint16_t crc = 0xFFFF;
+        for (int k = 1; k < head + len; k++) crc_acc(b[i + k], &crc);
+        crc_acc((uint8_t)extra, &crc);
+        if ((crc & 0xff) != b[i + head + len] || (crc >> 8) != b[i + head + len + 1]) continue;
+        good++;
+        if (id == 0 && variant) {
+            uint8_t p[9] = {0};
+            memcpy(p, b + i + head, len < 9 ? len : 9);
+            /* HEARTBEAT: type at 4, autopilot at 5 (8 = «invalid»: a gimbal, a camera, a ground station) */
+            if (p[5] == 3) strcpy(variant, "ARDU");
+            else if (p[5] == 12) strcpy(variant, "PX4");
+        }
+    }
+    return good;
+}
+
+static int sc_crsf(const uint8_t *b, int n) {
+    int good = 0;
+    for (int i = 0; i + 4 <= n; i++) {
+        if (b[i] != 0xC8 && b[i] != 0xEA && b[i] != 0xEE && b[i] != 0xEC) continue;
+        int len = b[i + 1];
+        if (len < 2 || len > 62 || i + 2 + len > n) continue;
+        uint8_t c = 0;
+        for (int k = 2; k < 1 + len; k++) c = crc8_dvb_s2(c, b[i + k]);
+        if (c == b[i + 1 + len]) { good++; i += 1 + len; }
+    }
+    return good;
+}
+
+static int sc_ltm(const uint8_t *b, int n) {
+    int good = 0;
+    for (int i = 0; i + 4 <= n; i++) {
+        if (b[i] != '$' || b[i + 1] != 'T') continue;
+        int len;
+        switch (b[i + 2]) {
+        case 'G': case 'O': len = 14; break;
+        case 'A': case 'N': case 'X': len = 6; break;
+        case 'S': len = 7; break;
+        default: continue;
+        }
+        if (i + 4 + len > n) continue;
+        uint8_t x = 0;
+        for (int k = 0; k < len; k++) x ^= b[i + 3 + k];
+        if (x == b[i + 3 + len]) good++;
+    }
+    return good;
+}
+
+static int sc_sport(const uint8_t *b, int n) {
+    int good = 0;
+    for (int i = 0; i + 2 < n; i++) {
+        if (b[i] != 0x7E || b[i + 1] == 0x7E) continue;
+        uint8_t f[8];
+        int k = 0, j = i + 2;  /* after the sensor id: 0x10, app id (2), value (4), crc */
+        while (k < 8 && j < n && b[j] != 0x7E) {
+            uint8_t c = b[j++];
+            if (c == 0x7D && j < n) c = b[j++] ^ 0x20;
+            f[k++] = c;
+        }
+        if (k < 8 || f[0] != 0x10) continue;
+        unsigned sum = 0;
+        for (int m = 0; m < 7; m++) { sum += f[m]; sum += sum >> 8; sum &= 0xff; }
+        if ((uint8_t)(0xFF - sum) == f[7]) good++;
+    }
+    return good;
+}
+
+/* What a port's bytes are: the protocol's name, else "". */
+static const char *sc_identify(const uint8_t *b, int n, char *variant) {
+    if (sc_msp(b, n, variant) >= 1) return "MSP";
+    if (sc_mavlink(b, n, variant) >= 1) return "MAVLink";
+    if (sc_crsf(b, n) >= 2) return "CRSF";
+    if (sc_ltm(b, n) >= 2) return "LTM";
+    if (sc_sport(b, n) >= 2) return "SmartPort";
+    return "";
+}
+
+static void sc_ask(sc_port *p) {
+    /* MSP_API_VERSION and MSP_FC_VARIANT (no payload: read-only questions). */
+    static const uint8_t msp[] = {'$', 'M', '<', 0, 1, 1, '$', 'M', '<', 0, 2, 2};
+    /* MAVLink 2 COMMAND_LONG (76) from a ground station (255/190) to 1/1: MAV_CMD_REQUEST_MESSAGE (512), param1 = 0
+     * (a HEARTBEAT). Asks for a message; changes nothing. Trailing zero bytes trimmed (MAVLink 2). */
+    uint8_t m[12 + 33];
+    uint8_t pl[33] = {0};
+    pl[28] = 512 & 0xff; pl[29] = 512 >> 8; pl[30] = 1; pl[31] = 1;
+    int len = 32;
+    m[0] = 0xFD; m[1] = (uint8_t)len; m[2] = 0; m[3] = 0; m[4] = 0; m[5] = 255; m[6] = 190;
+    m[7] = 76; m[8] = 0; m[9] = 0;
+    memcpy(m + 10, pl, len);
+    uint16_t crc = 0xFFFF;
+    for (int i = 1; i < 10 + len; i++) crc_acc(m[i], &crc);
+    crc_acc(152, &crc);
+    m[10 + len] = crc & 0xff; m[11 + len] = crc >> 8;
+    if (write(p->fd, msp, sizeof msp) < 0) return;
+    if (write(p->fd, m, 12 + len) < 0) return;
+}
+
+/* Reads every port in `want` for up to ms; stops early once each has a protocol. */
+static void sc_listen_for(int *want, int count, int ms) {
+    int64_t end = now_ms() + ms;
+    for (;;) {
+        struct pollfd pf[SC_MAX];
+        int map[SC_MAX], np = 0, left = 0;
+        int64_t now = now_ms(), until = end;
+        for (int i = 0; i < count; i++) {
+            sc_port *p = &sc[want[i]];
+            if (p->proto[0] && (p->variant[0] || now >= p->named_by)) continue;
+            if (p->proto[0] && p->named_by > until) until = p->named_by;  /* found: its name may come a bit later */
+            left++;
+            pf[np].fd = p->fd; pf[np].events = POLLIN; pf[np].revents = 0; map[np++] = want[i];
+        }
+        int64_t wait = until - now;
+        if (!left || wait <= 0) return;
+        if (poll(pf, np, (int)wait) <= 0) continue;
+        for (int i = 0; i < np; i++) {
+            if (!(pf[i].revents & POLLIN)) continue;
+            sc_port *p = &sc[map[i]];
+            if (p->len >= SC_BUF) p->len = 0;  /* a full window with nothing recognised: start again */
+            ssize_t r = read(p->fd, p->buf + p->len, SC_BUF - p->len);
+            if (r <= 0) continue;
+            p->len += (int)r;
+            const char *proto = sc_identify(p->buf, p->len, p->variant);
+            if (*proto && !p->proto[0]) {
+                snprintf(p->proto, sizeof p->proto, "%s", proto);
+                /* MSP: the variant's answer is a few ms behind; MAVLink: the autopilot is in the heartbeat (1/s). */
+                p->named_by = now_ms() + (!strcmp(proto, "MAVLink") ? 1100 : 200);
+            }
+        }
+    }
+}
+
+/* One look at a port set: listen, then the read-only questions to the quiet ones. */
+static void sc_look(int *want, int count, int speed) {
+    for (int i = 0; i < count; i++) { sc[want[i]].len = 0; sc[want[i]].variant[0] = 0; }
+    sc_listen_for(want, count, sc_listen);
+    int quiet[SC_MAX], nq = 0;
+    for (int i = 0; i < count; i++) {
+        sc_port *p = &sc[want[i]];
+        if (p->proto[0]) continue;
+        if (p->len >= 8) { p->stream = speed; continue; }  /* something streams here, not at this speed: never written to */
+        sc_ask(p);
+        quiet[nq++] = want[i];
+    }
+    if (nq) sc_listen_for(quiet, nq, speed == 115200 || speed == 57600 ? sc_slow_probe : sc_probe);
+}
+
+static void sc_write_file(const char *path, const char *text, int durable) {
+    char tmp[160];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fputs(text, f);
+    fflush(f);
+    if (durable) fsync(fileno(f));
+    fclose(f);
+    rename(tmp, path);
+}
+
+static int sc_rank(const char *proto) {
+    return !strcmp(proto, "MSP") ? 0 : !strcmp(proto, "MAVLink") ? 1 : !strcmp(proto, "CRSF") ? 2 : 3;
+}
+
+static int sc_main(int argc, char **argv) {
+    char ports[512] = "", hold = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
+        if (!strcmp(a, "--hold")) { hold = 1; continue; }
+        char *dst = !strcmp(a, "--ports") ? ports : !strcmp(a, "--state") ? sc_state : !strcmp(a, "--conf") ? sc_conf
+                  : !strcmp(a, "--list") ? sc_list : !strcmp(a, "--log") ? sc_log : !strcmp(a, "--avoid") ? sc_avoid
+                  : !strcmp(a, "--bootid") ? sc_bootid_path : !strcmp(a, "--cmdline") ? sc_cmdline
+                  : !strcmp(a, "--pid") ? sc_pid : NULL;
+        if (dst) { snprintf(dst, dst == ports ? sizeof ports : 128, "%s", v); i++; continue; }
+        if (!strcmp(a, "--listen")) { sc_listen = atoi(v); i++; continue; }
+        if (!strcmp(a, "--probe")) { sc_probe = atoi(v); i++; continue; }
+        if (!strcmp(a, "--slow-probe")) { sc_slow_probe = atoi(v); i++; continue; }
+    }
+    int64_t t0 = now_ms();
+    char text[256];
+    sc_read_file(sc_bootid_path, text, sizeof text);
+    if (sscanf(text, "%63s", sc_boot) != 1) snprintf(sc_boot, sizeof sc_boot, "-");
+    char hung[96];
+    sc_check_log(hung, sizeof hung);
+
+    /* The ports: every /dev/ttyS* but ttyS0 and the kernel's console. */
+    char console[32] = "";
+    sc_read_file(sc_cmdline, text, sizeof text);
+    char *c = strstr(text, "console=");
+    if (c) sscanf(c + 8, "%31[A-Za-z0-9]", console);
+    glob_t g = {0};
+    if (ports[0]) {
+        for (char *tok = strtok(ports, " "); tok && sc_n < SC_MAX; tok = strtok(NULL, " ")) {
+            snprintf(sc[sc_n].path, sizeof sc[sc_n].path, "%s", tok);
+            sc_n++;
+        }
+    } else if (glob("/dev/ttyS*", 0, NULL, &g) == 0) {
+        for (size_t i = 0; i < g.gl_pathc && sc_n < SC_MAX; i++) {
+            const char *name = strrchr(g.gl_pathv[i], '/') + 1;
+            if (!strcmp(name, "ttyS0") || (console[0] && !strcmp(name, console))) continue;
+            snprintf(sc[sc_n].path, sizeof sc[sc_n].path, "%s", g.gl_pathv[i]);
+            sc_n++;
+        }
+        globfree(&g);
+    }
+    int open_n = 0;
+    for (int i = 0; i < sc_n; i++) {
+        sc_port *p = &sc[i];
+        p->fd = open(p->path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (p->fd < 0) { p->done = 1; continue; }
+        p->orig = p->speed = sc_get_speed(p->fd);
+        open_n++;
+    }
+
+    /* 1. The saved flight controller, if it still answers at its speed. */
+    char saved[512], sport[64] = "", sproto[16] = "";
+    int sbaud = 0, quick = 0;
+    sc_read_file(sc_conf, saved, sizeof saved);
+    for (char *line = strtok(saved, "\n"); line; line = strtok(NULL, "\n")) {
+        if (!strncmp(line, "port=", 5)) snprintf(sport, sizeof sport, "%s", line + 5);
+        else if (!strncmp(line, "baud=", 5)) sbaud = atoi(line + 5);
+        else if (!strncmp(line, "protocol=", 9)) snprintf(sproto, sizeof sproto, "%s", line + 9);
+    }
+    for (int i = 0; i < sc_n && sport[0] && sbaud > 0; i++) {
+        sc_port *p = &sc[i];
+        if (p->fd < 0 || strcmp(p->path, sport) || sc_is_avoided(p->path, sbaud)) continue;
+        if (sc_change(p, sbaud) != 0) break;
+        int one[1] = {i};
+        p->len = 0;
+        sc_ask(p);  /* MSP and MAVLink answer at once; streams come anyway */
+        sc_listen_for(one, 1, 1000);
+        if (p->proto[0] && !strcmp(p->proto, sproto)) { p->done = 1; quick = 1; }
+        else p->proto[0] = 0;
+        break;
+    }
+
+    /* 2. Every port at every speed (the saved one first), unless the saved one answered. */
+    if (!quick) {
+        int speeds[16], ns = 0;
+        if (sbaud > 0) speeds[ns++] = sbaud;
+        for (unsigned i = 0; i < sizeof sc_speeds / sizeof sc_speeds[0]; i++)
+            if (sc_speeds[i] != sbaud) speeds[ns++] = sc_speeds[i];
+        for (int s = 0; s < ns; s++) {
+            int want[SC_MAX], nw = 0;
+            for (int i = 0; i < sc_n; i++) {
+                sc_port *p = &sc[i];
+                if (p->fd < 0 || p->proto[0] || sc_is_avoided(p->path, speeds[s])) continue;
+                if (sc_change(p, speeds[s]) != 0) continue;  /* a speed this UART cannot take */
+                want[nw++] = i;
+            }
+            if (!nw) continue;
+            sc_look(want, nw, speeds[s]);
+        }
+    }
+
+    /* Ports without a flight controller go back to the speed they had. */
+    for (int i = 0; i < sc_n; i++) {
+        sc_port *p = &sc[i];
+        if (p->fd >= 0 && !p->proto[0] && p->orig > 0 && !sc_is_avoided(p->path, p->orig)) sc_change(p, p->orig);
+    }
+
+    /* 3. The result. */
+    int best = -1;
+    for (int i = 0; i < sc_n; i++) {
+        sc_port *p = &sc[i];
+        if (p->fd < 0 || !p->proto[0]) continue;
+        if (best < 0 || (!strcmp(p->path, sport) && strcmp(sc[best].path, sport)) ||
+            (strcmp(sc[best].path, sport) && sc_rank(p->proto) < sc_rank(sc[best].proto)))
+            best = i;
+    }
+    static char state[2048], list[1024];
+    int at = 0, lat = 0;
+    at += snprintf(state + at, sizeof state - at, "status=%s\nquick=%d\nms=%lld\nports=%d\n", best >= 0 ? "found" : "none",
+                   quick, (long long)(now_ms() - t0), open_n);
+    if (best >= 0)
+        at += snprintf(state + at, sizeof state - at, "port=%s\nbaud=%d\nprotocol=%s\nvariant=%s\n", sc[best].path,
+                       sc[best].speed, sc[best].proto, sc[best].variant);
+    for (int i = 0; i < sc_n; i++) {
+        sc_port *p = &sc[i];
+        if (p->fd < 0) continue;
+        if (p->proto[0])
+            at += snprintf(state + at, sizeof state - at, "found=%s %d %s %s\n", p->path, p->speed, p->proto,
+                           p->variant[0] ? p->variant : "-");
+        else if (p->stream)
+            at += snprintf(state + at, sizeof state - at, "unknown=%s %d\n", p->path, p->stream);
+        if (hold && p->speed > 0) lat += snprintf(list + lat, sizeof list - lat, "%s %d\n", p->path, p->speed);
+    }
+    if (hung[0]) at += snprintf(state + at, sizeof state - at, "hung=%s\n", hung);
+    if (best >= 0) {
+        /* The flash only when the flight controller changed (a quick boot writes nothing). */
+        char conf[300], same[256], old[512];
+        snprintf(same, sizeof same, "port=%s\nbaud=%d\nprotocol=%s\n", sc[best].path, sc[best].speed, sc[best].proto);
+        snprintf(conf, sizeof conf, "%svariant=%s\n", same, sc[best].variant);
+        sc_read_file(sc_conf, old, sizeof old);
+        if (strncmp(old, same, strlen(same)) || (sc[best].variant[0] && strcmp(old, conf)))
+            sc_write_file(sc_conf, conf, 1);
+    }
+    sc_write_file(sc_list, list, 0);
+    sc_write_file(sc_state, state, 0);
+    fputs(state, stdout);
+    fflush(stdout);
+    if (!hold) {
+        for (int i = 0; i < sc_n; i++)
+            if (sc[i].fd >= 0) close(sc[i].fd);
+        return 0;
+    }
+    /* 4. Held open for the rest of the boot, never read. O_NOCTTY: setsid gives no controlling terminal. */
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid > 0) return 0;
+    setsid();
+    int null = open("/dev/null", O_RDWR);
+    if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); if (null > 2) close(null); }
+    snprintf(text, sizeof text, "%d\n", (int)getpid());
+    sc_write_file(sc_pid, text, 0);
+    for (;;) pause();
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--scan-fc")) return sc_main(argc - 1, argv + 1);
     load_config(argc > 1 ? argv[1] : "/etc/uhagent.conf");
     signal(SIGPIPE, SIG_IGN);
     pthread_t health;
