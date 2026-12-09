@@ -45,7 +45,8 @@
 #   address=10.47.1.5/16   the camera's address in the group's network
 #   allowed=10.47.0.0/16   what goes through the hub
 #   hub_key=<base64>       the hub's public key
-#   endpoint=host:port     the hub's addresses, tried in order (public IPv4, [IPv6], LAN, a name); one or more
+#   endpoint=host:port     the hub's addresses, tried in order (public IPv4, [IPv6], LAN, a name); one or more.
+#                          One on the camera's own network that answers there (ARP) is tried first.
 #   keepalive=15           seconds (optional)
 #   listen=51848           the camera's own UDP port (optional; fixed, so the hub knows where to send)
 #   meet=https://host      the rendezvous (optional, together with meet_hub)
@@ -98,19 +99,39 @@ check() {
 	END { exit !(a == 1 && w == 1 && k == 1 && e >= 1 && l <= 1 && m <= 1 && m == h && !bad) }' "$1"
 }
 
+near() {
+	# 0 (true) when the IPv4 address «a.b.c.d:port» $1 is on the camera's own network (no gateway between) and
+	# answers ARP there: the hub PC is next to the camera, so the tunnel goes straight to it. Through the router's
+	# public address the packets would have to come back in through the router (hairpin NAT), which many routers do
+	# badly or not at all (owner's drone, 2026-12-10: the camera and the PC on one LAN, the tunnel through the
+	# router's public address).
+	a=${1%:*}
+	case "$a" in "" | *[!0-9.]*) return 1 ;; esac
+	r=$(ip -4 route get "$a" 2>/dev/null | head -n 1)
+	case "$r" in "" | local* | *" via "* | *" dev $DEV "*) return 1 ;; esac
+	d=$(echo "$r" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+	[ -n "$d" ] && command -v arping >/dev/null && arping -q -c 1 -w 1 -I "$d" "$a" >/dev/null 2>&1
+}
+
 endpoints() {
-	# the rendezvous' addresses first (where the hub is now), then wg.conf's; each once
-	{
+	# the rendezvous' addresses first (where the hub is now), then wg.conf's; each once. An address next to the camera
+	# (near) before all of them.
+	all=$({
 		cat "$MEET_EP" 2>/dev/null
 		sed -n 's/^endpoint=//p' "$CONF"
+	} | awk 'NF && !seen[$0]++')
+	{
+		echo "$all" | while read -r e; do near "$e" </dev/null && echo "$e"; done
+		echo "$all"
 	} | awk 'NF && !seen[$0]++'
 }
 
 endpoint_at() {
 	# the n-th address (0-based, wrapping)
-	n=$(endpoints | wc -l)
+	list=$(endpoints)
+	n=$(echo "$list" | grep -c .)
 	[ "$n" -gt 0 ] || return 1
-	endpoints | sed -n "$(($1 % n + 1))p"
+	echo "$list" | sed -n "$(($1 % n + 1))p"
 }
 
 up() {
