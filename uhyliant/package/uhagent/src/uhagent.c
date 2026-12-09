@@ -80,6 +80,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -93,6 +94,7 @@
 #define KEY_LEN 16
 #define MAC_LEN 16
 #define TICK_MS 20
+#define IDLE_TICK_MS 50 /* the loop's clock with no controls and no spares (only the video counted) */
 #define FC_CHUNK 1200   /* bytes of the flight controller's data in one packet */
 #define FC_FLUSH_MS 10  /* the bytes read go out at least this often (fewer, bigger packets) */
 #define FC_IDLE_MS 3000 /* no status request asking for the data this long: the port is let go */
@@ -127,6 +129,9 @@ static int enc_port = 80, watch_always = 0;
 static int ircut_pin1 = -1, ircut_pin2 = -1, irled_pin = -1;
 static char fec_to_host[64] = "";
 static char vp_path_conf[128] = "";  /* presets=<file>: where the camera keeps the station's video presets */
+/* encfloor=<file> / encfloor_seen=<file>: the image's Waybeam floor and the one Waybeam fell back to (tests). */
+static char floor_path[128] = "/usr/share/uhyliant/venc-min-kbps";
+static char floor_seen_path[128] = "/tmp/uhvenc-floor";
 static int fec_to_port = 0;
 
 static uint16_t ch[MAX_CH];
@@ -141,6 +146,12 @@ static int64_t now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int64_t now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
 static int hexval(char c) {
@@ -182,6 +193,8 @@ static void load_config(const char *path) {
             snprintf(enc_host, sizeof enc_host, "%s", v);
         }
         else if (!strcmp(line, "presets")) snprintf(vp_path_conf, sizeof vp_path_conf, "%s", v);
+        else if (!strcmp(line, "encfloor")) snprintf(floor_path, sizeof floor_path, "%s", v);
+        else if (!strcmp(line, "encfloor_seen")) snprintf(floor_seen_path, sizeof floor_seen_path, "%s", v);
         else if (!strcmp(line, "fec_test")) fec_test_port = atoi(v);
         else if (!strcmp(line, "fec_to")) {
             char *colon = strrchr(v, ':');
@@ -383,6 +396,9 @@ static uint32_t uptime_s = 0;
  * with ~40 % of the CPU idle. Sent as a line «uh_cpu_busy_pct N» after the /metrics lines (old stations skip it). */
 static int cpu_busy = -1;
 static int metrics_ok = 0;
+/* No /metrics there (Waybeam answers 404): asked again only this rarely, not every second (each ask is a TCP
+ * connection the encoder serves; real SSC30KQ 2026-12-09: the agent took 11 % of the CPU). */
+#define METRICS_RETRY_S 60
 static char metrics_text[METRICS_MAX + 1] = "";
 
 static void read_temp(void) {
@@ -493,9 +509,14 @@ static void update_video_kbps(void) {
 static void read_metrics(void) {
     static char buf[65536];
     char kept[METRICS_MAX + 1] = "", *text;
+    static int64_t next_ms = 0;
     size_t used = 0;
-    int ok = 0;
-    if (http_get(metrics_host, metrics_port, "/metrics", buf, sizeof buf, 400, &text) == 200) {
+    int ok = 0, status = 0;
+    if (now_ms() >= next_ms) {
+        status = http_get(metrics_host, metrics_port, "/metrics", buf, sizeof buf, 400, &text);
+        if (status != 200) next_ms = now_ms() + METRICS_RETRY_S * 1000;
+    }
+    if (status == 200) {
         char *save = NULL;
         for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
             size_t len = strcspn(line, "\r");
@@ -811,8 +832,15 @@ static int fec_flows_live(int64_t now) {
     return n;
 }
 
-/* Only outgoing UDP that looks like RTP video (version 2, a dynamic payload type), never ZeroTier's own. */
-static int fec_open_watch(void) {
+/* Only outgoing UDP that looks like RTP video (version 2, a dynamic payload type), never ZeroTier's own. While no
+ * spares are wanted the video is only counted (watch=1): the kernel then keeps just the packet's headers
+ * (WATCH_HEAD bytes, the lengths are in the IP header) and the agent takes them in batches every tick instead of
+ * waking for every packet. With spares the whole packet, read at once. */
+#define WATCH_HEAD 128
+#define WATCH_FULL 2048
+static int watch_full = -1;  /* what the filter on fec_sock keeps now: 1 whole packets, 0 headers only */
+
+static int fec_filter(int s, int full) {
     static struct sock_filter code[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PKTTYPE),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 0, 31),
@@ -848,13 +876,23 @@ static int fec_open_watch(void) {
         BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 49),
         BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x7F),
         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 96, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, 2048), /* 32: accept */
-        BPF_STMT(BPF_RET | BPF_K, 0),    /* 33: drop */
+        BPF_STMT(BPF_RET | BPF_K, WATCH_FULL), /* 32: accept (how many bytes: set below) */
+        BPF_STMT(BPF_RET | BPF_K, 0),          /* 33: drop */
     };
+    code[32].k = full ? WATCH_FULL : WATCH_HEAD;
     struct sock_fprog prog = {sizeof code / sizeof code[0], code};
+    return setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog);
+}
+
+static int fec_open_watch(int full) {
     int s = socket(AF_PACKET, SOCK_DGRAM | SOCK_NONBLOCK, htons(ETH_P_ALL));
     if (s < 0) return -1;
-    if (setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog) < 0) { close(s); return -1; }
+    if (fec_filter(s, full) < 0) { close(s); return -1; }
+    /* Room for a tick of video while it is only counted (a packet's memory counts whole, even cut to its headers). */
+    int room = 1 << 19;
+    if (setsockopt(s, SOL_SOCKET, SO_RCVBUFFORCE, &room, sizeof room) < 0)
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+    watch_full = full;
     return s;
 }
 
@@ -874,11 +912,61 @@ static void fec_set(int pct) {
     fec_pct = pct;
     if (fec_test_port) return;  /* tests: the test socket stays open */
     if (pct > 0 && fec_sock < 0) {
-        fec_sock = fec_open_watch();
+        fec_sock = fec_open_watch(1);
         fec_open_senders();
     } else if (pct == 0 && fec_sock >= 0 && !watch_always) {
         close(fec_sock);
         fec_sock = -1;
+    } else if (fec_sock >= 0 && watch_full != (pct > 0)) {
+        if (pct > 0) fec_open_senders();
+        if (fec_filter(fec_sock, pct > 0) == 0) watch_full = pct > 0;
+    }
+}
+
+/* The UDP payload's length from the IP header (the kernel may have kept only the headers): -1 not IPv4/6 UDP. */
+static int udp_payload(const uint8_t *b, int n, int v6) {
+    if (!v6) {
+        if (n < 28 || (b[0] >> 4) != 4 || b[9] != 17) return -1;
+        int ihl = (b[0] & 0x0F) * 4, total = b[2] << 8 | b[3];
+        return n < ihl + 8 || total < ihl + 8 ? -1 : total - ihl - 8;
+    }
+    if (n < 48 || (b[0] >> 4) != 6 || b[6] != 17) return -1;
+    int plen = b[4] << 8 | b[5];
+    return plen < 8 ? -1 : plen - 8;
+}
+
+/* Only counting (no spares wanted): everything the socket holds, in batches, headers only. Called every tick. */
+static void watch_drain(void) {
+    enum { BATCH = 32 };
+    static uint8_t head[BATCH][WATCH_HEAD];
+    struct iovec iov[BATCH];
+    struct mmsghdr m[BATCH];
+    struct sockaddr_ll from[BATCH];
+    for (int round = 0; round < 64; round++) {
+        memset(m, 0, sizeof m);
+        for (int i = 0; i < BATCH; i++) {
+            iov[i].iov_base = head[i];
+            iov[i].iov_len = WATCH_HEAD;
+            m[i].msg_hdr.msg_iov = &iov[i];
+            m[i].msg_hdr.msg_iovlen = 1;
+            if (!fec_test_port) {
+                m[i].msg_hdr.msg_name = &from[i];
+                m[i].msg_hdr.msg_namelen = sizeof from[i];
+            }
+        }
+        /* MSG_TRUNC: a plain UDP socket (tests) says the whole length even when only the start fits. */
+        int got = recvmmsg(fec_sock, m, BATCH, MSG_DONTWAIT | MSG_TRUNC, NULL);
+        if (got <= 0) return;
+        for (int i = 0; i < got; i++) {
+            int n = (int)m[i].msg_len;
+            if (fec_test_port) { count_video(n); continue; }
+            if (from[i].sll_pkttype != PACKET_OUTGOING) continue;
+            int v6 = ntohs(from[i].sll_protocol) == ETH_P_IPV6;
+            if (!v6 && ntohs(from[i].sll_protocol) != ETH_P_IP) continue;
+            int len = udp_payload(head[i], n < WATCH_HEAD ? n : WATCH_HEAD, v6);
+            if (len >= 0) count_video(len);
+        }
+        if (got < BATCH) return;
     }
 }
 
@@ -900,19 +988,17 @@ static void fec_read(int64_t now) {
         int n = (int)recvfrom(fec_sock, b, sizeof b, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
         if (n <= 0) return;
         if (from.sll_pkttype != PACKET_OUTGOING) continue;
-        if (ntohs(from.sll_protocol) == ETH_P_IP && n >= 20 && (b[0] >> 4) == 4 && b[9] == 17) {
-            int ihl = (b[0] & 0x0F) * 4;
-            if (n < ihl + 8) continue;
-            const uint8_t *u = b + ihl;
-            count_video(n - ihl - 8);
-            if (!fec_pct) continue;
-            fec_packet(0, b + 12, b + 16, (uint16_t)(u[0] << 8 | u[1]), (uint16_t)(u[2] << 8 | u[3]), u + 8, n - ihl - 8, now);
-        } else if (ntohs(from.sll_protocol) == ETH_P_IPV6 && n >= 48 && (b[0] >> 4) == 6 && b[6] == 17) {
-            const uint8_t *u = b + 40;
-            count_video(n - 48);
-            if (!fec_pct) continue;
-            fec_packet(1, b + 8, b + 24, (uint16_t)(u[0] << 8 | u[1]), (uint16_t)(u[2] << 8 | u[3]), u + 8, n - 48, now);
-        }
+        int v6 = ntohs(from.sll_protocol) == ETH_P_IPV6;
+        if (!v6 && ntohs(from.sll_protocol) != ETH_P_IP) continue;
+        int len = udp_payload(b, n, v6);
+        if (len < 0) continue;
+        count_video(len);
+        int ihl = v6 ? 40 : (b[0] & 0x0F) * 4;
+        /* Kept before the spares were wanted (headers only): counted, never protected. */
+        if (!fec_pct || n < ihl + 8 + len) continue;
+        const uint8_t *u = b + ihl;
+        fec_packet(v6, v6 ? b + 8 : b + 12, v6 ? b + 24 : b + 16, (uint16_t)(u[0] << 8 | u[1]),
+                   (uint16_t)(u[2] << 8 | u[3]), u + 8, len, now);
     }
 }
 
@@ -931,7 +1017,7 @@ static int fec_start(void) {
     int pct = fec_pct;
     fec_pct = -1;
     fec_set(pct);
-    if (watch_always && fec_sock < 0) fec_sock = fec_open_watch();
+    if (watch_always && fec_sock < 0) fec_sock = fec_open_watch(0);
     return 0;
 }
 
@@ -943,7 +1029,7 @@ static struct sockaddr_storage fc_to; /* where the data go: the station's addres
 static socklen_t fc_tolen = 0;
 static uint8_t fc_buf[FC_CHUNK];
 static int fc_len = 0;
-static int64_t fc_first_ms = 0;
+static int64_t fc_first_ms = 0, fc_next_ms = 0;
 static uint32_t fc_seq = 0, fc_bytes = 0, fc_packets = 0, fc_asks = 0, fc_refused = 0;
 static int64_t fc_ask_window_ms = 0;
 static int fc_ask_in_window = 0;
@@ -983,6 +1069,13 @@ static int fc_reading(int64_t now) {
     return fc_want && port[0] && fc_want_ms >= 0 && now - fc_want_ms <= FC_IDLE_MS;
 }
 
+/* The port is read on a clock, every FC_FLUSH_MS, everything it gathered in one read, and sent as one piece (a byte
+ * waits at most FC_FLUSH_MS, as before). Woken by the port for every byte instead, the agent spent most of its time in
+ * the kernel (real SSC30KQ 2026-12-09: Betaflight's OSD at 3.3 KB/s, the agent 11 % of the CPU). */
+static int fc_watch(int64_t now) {
+    return fc_reading(now) && fc_fd >= 0 && !fc_speed_bad;
+}
+
 /* Opens the port while the station asks for the data (or for the channels); lets it go when neither is wanted. */
 static void fc_keep(int sock, int64_t now) {
     int want = fc_reading(now);
@@ -997,15 +1090,17 @@ static void fc_keep(int sock, int64_t now) {
 
 static void fc_read(int sock, int64_t now) {
     if (fc_fd < 0 || fc_speed_bad) return;
-    while (fc_len < FC_CHUNK) {
-        ssize_t n = read(fc_fd, fc_buf + fc_len, (size_t)(FC_CHUNK - fc_len));
+    for (;;) {
+        size_t room = (size_t)(FC_CHUNK - fc_len);
+        ssize_t n = read(fc_fd, fc_buf + fc_len, room);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
         if (n <= 0) { close(fc_fd); fc_fd = -1; break; }  /* gone (or hung up): opened again when wanted */
         if (!fc_len) fc_first_ms = now;
         fc_len += (int)n;
         fc_bytes += (uint32_t)n;
+        if ((size_t)n < room) break;  /* a tty gives all it has at once: no second read just to hear «nothing» */
+        fc_flush(sock);               /* a full piece: out, and read on */
     }
-    if (fc_len >= FC_CHUNK) fc_flush(sock);
 }
 
 /* The station's MSP questions: each id checked against the read-only list; the frame is built here, no payload. */
@@ -1052,15 +1147,30 @@ static int state_at(int64_t now) {
 #define VP_TABLE_MAX 600
 #define VP_KBPS_CAP 12288
 #define VP_FPS_HIGH_FROM 4096 /* below: 30 frames look better than 60 (the station's quality bench) */
-#define VP_LOW_LINK_FPS 30
+/* Bitrate and frames go together (owner 2026-12-09, «А»; the station's video_presets.FPS_FOR_KBPS, the same table):
+ * below each bitrate at most that many frames — 720p in motion holds 100 kbit/s only at ≤10 frames, ~200 at 15,
+ * 30 frames from ~0.4 Mbit/s, 60 from 4. «Авто» never lowers the bitrate without lowering the frames. */
+static const int fps_for_kbps_tab[][2] = {{200, 10}, {400, 15}, {VP_FPS_HIGH_FROM, 30}};
+/* Below this the encoder may use its highest QP (51; the driver's own is 48): at 100-500 kbit/s a 48 ceiling makes
+ * it overshoot the bitrate up to 2-4 times in motion (the bench). Above it the driver's default again (0). */
+#define VP_LOW_QP_BELOW 512
+#define VP_LOW_MAX_QP 51
 #define VP_SHARE_MAX 35  /* % of the bitrate the spares take at most */
+/* Waybeam's own floor (VENC_BITRATE_MIN_KBPS in include/venc_config.h): any video0.bitrate below it is clamped up
+ * to it inside the encoder while /api/v1/get and waybeam.json keep the number asked for (drone test 2026-12-09:
+ * preset 0.5 Mbit/s, the camera sent 1.0-1.2). Upstream it is 1000 (VP_ENC_FLOOR_OLD, every image up to v0.2.10);
+ * our image from v0.2.11 lowers it (64) and names it in /usr/share/uhyliant/venc-min-kbps; should the encoder
+ * still refuse a low rate, our Waybeam runs at 1000 and writes /tmp/uhvenc-floor. The agent asks no less than
+ * vp_floor and reports the encoder's real figure. */
+#define VP_ENC_FLOOR_OLD 1000
+static int vp_floor = VP_ENC_FLOOR_OLD;  /* the presets thread's own */
 
 typedef struct { int ok, w, h, fps, kbps; } vpreset;
 static pthread_mutex_t vp_lock = PTHREAD_MUTEX_INITIALIZER;
 static char vp_path[128] = "/etc/uhpresets.conf";
 static vpreset vp_slots[VP_OWN + 1];
 static uint32_t vp_id = 0;
-static int lim_min_k = 512, lim_max_k = 6144, lim_min_f = 10, lim_max_f = 60, lim_delay = 150, lim_react = 1;
+static int lim_min_k = 100, lim_max_k = 6144, lim_min_f = 10, lim_max_f = 60, lim_delay = 150, lim_react = 1;
 static char vp_text[VP_TABLE_MAX + 1];
 static int vp_dirty = 0;              /* a new table to be written to vp_path */
 static int vp_sel = 0;                /* 0 nothing, 1 «Авто», 2…10 the keys 2…9 and 0, 11 the pilot's own values */
@@ -1069,6 +1179,7 @@ static int rep_loss100 = 0, rep_jitter = 0, rep_ping = -1, rep_valid = 0, rep_lo
 static uint32_t rep_count = 0;        /* status requests with the block, ever (a new second of figures) */
 /* What the encoder holds (as the agent set or read it), the pilot's bitrate before the spares' share. */
 static int ap_known = 0, ap_w = 0, ap_h = 0, ap_fps = 0, ap_kbps = 0, ap_enc = 0, ap_failed = 0, vp_out = 0;
+static int ap_qp = -1;  /* video0.max_qp as the agent set it (-1 not yet) */
 static int share_pct = 0;
 /* «Авто»: its bitrate/frames, the reason of its last step (codes the station turns into words), the trend. */
 static int au_on = 0, au_kbps = 0, au_fps = 0, au_bad = 0, au_good = 0, au_reason = 0, au_why = 0, au_trend = 0;
@@ -1164,8 +1275,75 @@ static int enc_get(const char *key, char *out, size_t cap) {
     return 0;
 }
 
+/* The frames a second the encoder really delivers now: Waybeam clamps video0.fps to the sensor mode's most («FPS %u
+ * exceeds sensor mode max %u, clamping») while /api/v1/get and /etc/waybeam.json keep the number asked for (seen on
+ * the SSC30KQ: 60 asked, 30 delivered). /api/v1/fps/live first, else the ISP's isp_fps; -1 unknown (older image). */
+static int enc_live_fps(void) {
+    static char buf[16384];
+    char *body;
+    if (http_get(enc_host, enc_port, "/api/v1/fps/live", buf, sizeof buf, 1000, &body) == 200) {
+        char *f = strstr(body, "\"fps\"");
+        if (f && (f = strchr(f, ':'))) {
+            double v = strtod(f + 1, NULL);
+            if (v >= 1 && v <= 240) return (int)(v + 0.5);
+        }
+    }
+    if (http_get(enc_host, enc_port, "/metrics/isp", buf, sizeof buf, 1000, &body) == 200) {
+        char *save = NULL;
+        for (char *line = strtok_r(body, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            if (strncmp(line, "isp_fps", 7) || (line[7] != ' ' && line[7] != '{')) continue;
+            char *sp = strrchr(line, ' ');
+            double v = sp ? strtod(sp + 1, NULL) : 0;
+            if (v >= 1 && v <= 240) return (int)(v + 0.5);
+        }
+    }
+    return -1;
+}
+
+/* The most frames the sensor gives at the picture size it was seen at (0: not seen to clamp yet). */
+static int sensor_fps = 0, sensor_w = 0, sensor_h = 0;
+
+/* After the encoder was given `asked` frames at w×h: what it really delivers. Fewer = the sensor's most, kept for
+ * that size, and the number in the encoder (and its file) put back to it, so nothing above the sensor stays saved.
+ * Returns the frames to report (`asked` when the encoder cannot say). */
+static int vp_check_fps(int asked, int w, int h) {
+    int live = enc_live_fps();
+    if (live <= 0 || live >= asked - 1) return asked;
+    usleep(300 * 1000);  /* once more: not a passing dip */
+    int again = enc_live_fps();
+    if (again <= 0 || again >= asked - 1) return asked;
+    if (again > live) live = again;
+    char v[16];
+    snprintf(v, sizeof v, "%d", live);
+    enc_set("video0.fps", v);
+    pthread_mutex_lock(&vp_lock);
+    sensor_fps = live; sensor_w = w; sensor_h = h;
+    if (au_fps > live) au_fps = live;
+    pthread_mutex_unlock(&vp_lock);
+    return live;
+}
+
+static int read_int_file(const char *path) {
+    int v = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (fscanf(f, "%d", &v) != 1) v = 0;
+    fclose(f);
+    return v;
+}
+
+/* The lowest bitrate the encoder really runs at (see VP_ENC_FLOOR_OLD); anything odd = the old 1000. */
+static void vp_read_floor(void) {
+    int lowest = read_int_file(floor_path);
+    if (lowest < 64 || lowest > VP_ENC_FLOOR_OLD) lowest = VP_ENC_FLOOR_OLD;
+    int seen = read_int_file(floor_seen_path);
+    if (seen > lowest && seen <= VP_ENC_FLOOR_OLD) lowest = seen;
+    vp_floor = lowest;
+}
+
 static void vp_read_encoder(void) {
     char v[32];
+    vp_read_floor();
     int w = 0, h = 0;
     if (enc_get("video0.size", v, sizeof v) || sscanf(v, "%dx%d", &w, &h) != 2) return;
     if (enc_get("video0.fps", v, sizeof v)) return;
@@ -1173,23 +1351,34 @@ static void vp_read_encoder(void) {
     if (enc_get("video0.bitrate", v, sizeof v)) return;
     int kbps = atoi(v);
     if (w <= 0 || h <= 0 || fps <= 0 || kbps <= 0) return;
-    ap_w = w; ap_h = h; ap_fps = fps; ap_kbps = ap_enc = kbps; ap_known = 1;
+    fps = vp_check_fps(fps, w, h);
+    ap_w = w; ap_h = h; ap_fps = fps; ap_kbps = kbps;
+    ap_enc = kbps < vp_floor ? vp_floor : kbps;  /* what the encoder really runs at */
+    ap_known = 1;
 }
 
 static const int fps_steps[] = {5, 10, 15, 20, 25, 30, 45, 60, 90, 120};
 #define FPS_STEPS_N ((int)(sizeof fps_steps / sizeof fps_steps[0]))
 
-/* The most frames worth sending at this bitrate (the sensor: 1080p up to 60). */
-static int fps_cap_for(int w) { return w >= 1920 ? 60 : 120; }
+/* The most frames the camera can give at this size: the sensor mode's, once seen (else 1080p up to 60). */
+static int fps_cap_for(int w, int h) {
+    int cap = w >= 1920 ? 60 : 120;
+    if (sensor_fps > 0 && w == sensor_w && h == sensor_h && sensor_fps < cap) cap = sensor_fps;
+    return cap;
+}
+/* The most frames this bitrate carries (fps_for_kbps_tab), never under the pilot's lowest nor over the highest. */
 static int fps_ceiling(int kbps, int low, int high) {
-    if (kbps >= VP_FPS_HIGH_FROM) return high;
-    int c = low > VP_LOW_LINK_FPS ? low : VP_LOW_LINK_FPS;
+    int c = high;
+    for (int i = 0; i < (int)(sizeof fps_for_kbps_tab / sizeof fps_for_kbps_tab[0]); i++)
+        if (kbps < fps_for_kbps_tab[i][0]) { c = fps_for_kbps_tab[i][1]; break; }
+    if (c < low) c = low;
     return c < high ? c : high;
 }
 static int round64(double kbps) { return (int)((kbps / 64.0) + 0.5) * 64; }
 
-static void au_start(int kbps, int fps, int w) {
-    int high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP, fhigh = lim_max_f < fps_cap_for(w) ? lim_max_f : fps_cap_for(w);
+static void au_start(int kbps, int fps, int w, int h) {
+    int high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP;
+    int fhigh = lim_max_f < fps_cap_for(w, h) ? lim_max_f : fps_cap_for(w, h);
     if (kbps <= 0) kbps = (lim_min_k + high) / 2;
     if (kbps < lim_min_k) kbps = lim_min_k;
     if (kbps > high) kbps = high;
@@ -1205,12 +1394,12 @@ static void au_start(int kbps, int fps, int w) {
 
 /* One second of «Авто» on the station's figures (the station's AutoRegulator.update, without the GOP: our camera runs
  * intra refresh, its GOP is never set). */
-static void au_second(int w) {
+static void au_second(int w, int h) {
     static const int react[3][2] = {{4, 20}, {2, 10}, {1, 5}};
     static const double down_k[3] = {0.85, 0.75, 0.65}, up_k[3] = {1.05, 1.10, 1.15};
     int r = lim_react < 0 || lim_react > 2 ? 1 : lim_react;
     int low = lim_min_k, high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP;
-    int flow = lim_min_f, fhigh = lim_max_f < fps_cap_for(w) ? lim_max_f : fps_cap_for(w);
+    int flow = lim_min_f, fhigh = lim_max_f < fps_cap_for(w, h) ? lim_max_f : fps_cap_for(w, h);
     if (rep_lost) { au_bad = au_good = 0; return; }  /* the video is lost: the cause is elsewhere */
     int why = (rep_ping >= 0 && rep_ping > lim_delay ? 1 : 0) | (rep_loss100 >= 200 ? 2 : 0) | (rep_jitter >= 30 ? 4 : 0);
     int good = !why && rep_loss100 < 50 && rep_jitter < 15 && (rep_ping < 0 || rep_ping * 10 < lim_delay * 8);
@@ -1283,7 +1472,7 @@ static void *vp_loop(void *unused) {
     int64_t next_second = 0;
     uint32_t seen = 0;
     int was_sel = 0;
-    int64_t read_ms = -10000;
+    int64_t read_ms = -10000, floor_ms = 0;
     for (;;) {
         usleep(100 * 1000);
         int64_t now = now_ms();
@@ -1306,10 +1495,16 @@ static void *vp_loop(void *unused) {
         pthread_mutex_lock(&vp_lock);
         int second = now >= next_second;
         if (second) next_second = now + 1000;
+        if (second && now - floor_ms >= 10000) {
+            /* Waybeam may have fallen back to the old floor (its encoder restarted): looked at every 10 s. */
+            floor_ms = now;
+            vp_read_floor();
+            if (ap_known && ap_enc < vp_floor) ap_enc = vp_floor;
+        }
         int w = 0, h = 0, fps = 0, kbps = 0;
         if (sel == 1) {
-            if (!au_on || was_sel != 1) au_start(ap_known ? ap_kbps : 0, ap_known ? ap_fps : 0, ap_w);
-            int fhigh = lim_max_f < fps_cap_for(ap_w) ? lim_max_f : fps_cap_for(ap_w);
+            if (!au_on || was_sel != 1) au_start(ap_known ? ap_kbps : 0, ap_known ? ap_fps : 0, ap_w, ap_h);
+            int fhigh = lim_max_f < fps_cap_for(ap_w, ap_h) ? lim_max_f : fps_cap_for(ap_w, ap_h);
             if (out) {
                 /* No station (owner «1 А»): the lowest bitrate at once, climbing back the usual way later. */
                 if (au_kbps != lim_min_k || au_reason != AR_NO_STATION) {
@@ -1324,7 +1519,7 @@ static void *vp_loop(void *unused) {
             }
             if (!out && second && rep_valid && rep_count != seen) {
                 seen = rep_count;
-                au_second(ap_w);
+                au_second(ap_w, ap_h);
             }
             kbps = au_kbps; fps = au_fps;  /* the picture size stays */
         } else {
@@ -1332,10 +1527,11 @@ static void *vp_loop(void *unused) {
             vpreset p = vp_slots[sel];
             if (p.ok) {
                 w = p.w; h = p.h; fps = p.fps; kbps = p.kbps;
+                if (fps > fps_cap_for(w, h)) fps = fps_cap_for(w, h);  /* never more than the sensor gives */
                 if (out && kbps > lim_min_k) {
                     /* No station (owner «2 Б»): the preset is lowered too and comes back as soon as it is heard. */
                     kbps = lim_min_k;
-                    int c = fps_ceiling(kbps, lim_min_f, fps < fps_cap_for(w) ? fps : fps_cap_for(w));
+                    int c = fps_ceiling(kbps, lim_min_f, fps);
                     if (fps > c) fps = c;
                 }
             }
@@ -1346,8 +1542,7 @@ static void *vp_loop(void *unused) {
         if (!kbps) continue;  /* an empty slot: the encoder keeps what it has */
         if (second) share_pct = vp_share();
         int enc = (int)((int64_t)kbps * (100 - share_pct) / 100);
-        int least = kbps < 256 ? kbps : 256;
-        if (enc < least) enc = least;
+        if (enc < vp_floor) enc = vp_floor;  /* the encoder gives no less (see VP_ENC_FLOOR_OLD) */
         char v[32];
         int ok = 1, idr = 0;
         if (w && h && (!ap_known || w != ap_w || h != ap_h)) {
@@ -1356,11 +1551,29 @@ static void *vp_loop(void *unused) {
         }
         if (ok && fps && (!ap_known || fps != ap_fps)) {
             snprintf(v, sizeof v, "%d", fps);
-            if (enc_set("video0.fps", v)) { ap_fps = fps; idr = 1; } else ok = 0;
+            if (enc_set("video0.fps", v)) {
+                ap_fps = vp_check_fps(fps, w ? w : ap_w, h ? h : ap_h);  /* what it really delivers (the sensor) */
+                idr = 1;
+            } else ok = 0;
+        }
+        int qp = enc < VP_LOW_QP_BELOW ? VP_LOW_MAX_QP : 0;
+        static int64_t qp_tried_ms = -100000;
+        if (ok && qp != ap_qp && now - qp_tried_ms >= 10000) {
+            /* Before the bitrate goes down (no overshoot meanwhile); a refusal is tried again in 10 s, never blocks. */
+            snprintf(v, sizeof v, "%d", qp);
+            if (enc_set("video0.max_qp", v)) ap_qp = qp;
+            else qp_tried_ms = now;
         }
         if (ok && (!ap_known || enc != ap_enc)) {
             snprintf(v, sizeof v, "%d", enc);
-            if (enc_set("video0.bitrate", v)) ap_enc = enc; else ok = 0;
+            if (enc_set("video0.bitrate", v)) {
+                ap_enc = enc;
+                if (enc < VP_ENC_FLOOR_OLD) {
+                    /* Our Waybeam notes a refused low rate before it answers: then it runs at the old floor. */
+                    vp_read_floor();
+                    if (ap_enc < vp_floor) ap_enc = vp_floor;
+                }
+            } else ok = 0;
         }
         if (ok) {
             ap_kbps = kbps;
@@ -1400,7 +1613,8 @@ static void vp_request(const uint8_t *v, int count, int64_t now) {
 
 /* The block in the status answer (little endian, after the /metrics lines): table id(u32) number(u8) flags(u8: bit 0
  * the encoder's values known, bit 1 no station for a while, bit 2 the encoder refused the last change) width(u16)
- * height(u16) fps(u8) kbps(u16, the pilot's, before the spares) enc_kbps(u16) share(u8 %) reason(u8) why(u8: bit 0
+ * height(u16) fps(u8) kbps(u16, the pilot's, before the spares) enc_kbps(u16: the encoder's real rate, never under
+ * the image's floor, see VP_ENC_FLOOR_OLD) share(u8 %) reason(u8) why(u8: bit 0
  * ping, bit 1 losses, bit 2 uneven) trend(u8: 1 down, 2 up). */
 #define VP_BLOCK 19
 static void vp_block(uint8_t *r) {
@@ -1584,23 +1798,20 @@ int main(int argc, char **argv) {
     if (fec_start() < 0) { perror("uhagent: fec"); return 3; }
     int64_t next = now_ms();
     for (;;) {
-        int64_t now = now_ms();
-        int wait = (int)(next - now);
-        if (fc_len && fc_first_ms + FC_FLUSH_MS - now < wait) wait = (int)(fc_first_ms + FC_FLUSH_MS - now);
+        /* Slept to the microsecond: a wait cut to whole milliseconds woke the loop several times a tick for nothing. */
+        int64_t due = next;
+        if (fc_watch(now_ms()) && fc_next_ms < due) due = fc_next_ms;
+        int64_t wait = due * 1000 - now_us();
         if (wait < 0) wait = 0;
-        struct timeval tv = {wait / 1000, (wait % 1000) * 1000};
+        struct timeval tv = {(time_t)(wait / 1000000), (suseconds_t)(wait % 1000000)};
+        int64_t now = now_ms();
         fd_set rd;
         FD_ZERO(&rd);
         FD_SET(sock, &rd);
         int top = sock;
-        if (fec_sock >= 0) {
+        if (fec_sock >= 0 && fec_pct > 0) {  /* spares: each packet at once; only counting: every tick */
             FD_SET(fec_sock, &rd);
             if (fec_sock > top) top = fec_sock;
-        }
-        int fc_in = fc_reading(now) && fc_fd >= 0 && !fc_speed_bad;
-        if (fc_in) {
-            FD_SET(fc_fd, &rd);
-            if (fc_fd > top) top = fc_fd;
         }
         if (select(top + 1, &rd, NULL, NULL, &tv) > 0) {
             if (FD_ISSET(sock, &rd)) {
@@ -1610,16 +1821,25 @@ int main(int argc, char **argv) {
                 int n = (int)recvfrom(sock, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
                 if (n > 0) handle(sock, b, n, &from, fl);
             }
-            if (fec_sock >= 0 && FD_ISSET(fec_sock, &rd)) fec_read(now_ms());
-            if (fc_in && fc_fd >= 0 && FD_ISSET(fc_fd, &rd)) fc_read(sock, now_ms());
+            if (fec_sock >= 0 && fec_pct > 0 && FD_ISSET(fec_sock, &rd)) fec_read(now_ms());
         }
         now = now_ms();
         fec_tick(now);
-        if (fc_len && now - fc_first_ms >= FC_FLUSH_MS) fc_flush(sock);
+        if (fc_watch(now) && now >= fc_next_ms) {
+            fc_read(sock, now);
+            fc_flush(sock);
+            fc_next_ms += FC_FLUSH_MS;
+            if (fc_next_ms <= now) fc_next_ms = now + FC_FLUSH_MS;
+        } else if (fc_len && now - fc_first_ms >= FC_FLUSH_MS) {
+            fc_flush(sock);
+        }
         if (fc_fd >= 0 && !fc_reading(now)) fc_keep(sock, now);
         if (now < next) continue;
-        next += TICK_MS;
-        if (next < now) next = now + TICK_MS;
+        /* 50 times a second only while the channels may go out or the spares' groups need closing; else 20. */
+        int tick = control || fec_pct > 0 ? TICK_MS : IDLE_TICK_MS;
+        next += tick;
+        if (next < now) next = now + tick;
+        if (fec_sock >= 0 && fec_pct <= 0) watch_drain();
         int st = state_at(now);
         const uint16_t *out = NULL;
         int n = 0;
