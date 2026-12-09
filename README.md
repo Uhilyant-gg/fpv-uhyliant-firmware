@@ -46,6 +46,12 @@ Uhiles — наша прошивка для камери дрона на SigmaSt
   прошивка станцією. Якщо його немає (чип стерто повністю), камера бере MAC із серійного номера чипа (`ipcinfo -i`,
   02:…, завжди той самий), а не випадковий OpenIPC. Наявний MAC не змінюється ніколи.
 - Сторож (`uhguard`), забування станції при ввімкненні (`S01uhforget`), WireGuard. Без NTP, ZeroTier, Majestic.
+- Налаштування Waybeam нового образу (`S01uhforget`, `/usr/share/uhyliant/waybeam-image.conf`): `/etc/waybeam.json`
+  лишається на флеші після sysupgrade, тож раз після кожного нового образу камера записує в нього ключі образу —
+  звук (`audio.*`, `outgoing.audioPort`), знімок (`snapshot.*`), `record.enabled`, `discovery.enabled`,
+  `video0.gopSize/resilience/qpDelta`, `system.webPort`. Не чіпає те, що станція ставить наживо: адресу
+  (`outgoing.enabled/server`), розмір, кадри, бітрейт (`video0.size/fps/bitrate`), картинку. Список пише
+  `post-build.sh` (таблиця `want` мінус `LIVE`), `check_image.py` перевіряє його.
 - WireGuard (`uhwg` + `S42uhwg`): камера сама дзвонить до хаба групи (ПК станції), тож працює за будь-яким CGNAT.
   Власний ключ камера робить на першому запуску (приватний не виходить з камери); що таке хаб — станція пише по SSH
   (`uhwg set`) або перед прошивкою в U-Boot env (`uh_wg`). Кілька адрес хаба (IPv4, IPv6, LAN): немає рукостискання

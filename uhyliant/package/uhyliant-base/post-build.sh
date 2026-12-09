@@ -24,9 +24,13 @@ grep -q '^BUILD_OPTION=uhyliant$' "$T/usr/lib/os-release"
 # Intra refresh instead of a full frame every second (owner, 2026-12-07: the 1 Hz stutter): resilience «uhyliant»
 # (our preset, waybeam/apply.py; it owns the GOP), and qpDelta 0: Waybeam's −12 starves the full frame (2,2 KB
 # against 8,9 KB on the owner's camera), so the one the station asks for after a loss came out blurred.
-python3 - "$T/etc/waybeam.json" <<'PY'
+# The same keys, except the ones the station sets live (LIVE), go to /usr/share/uhyliant/waybeam-image.conf: S01uhforget
+# writes them into the camera's own /etc/waybeam.json once after every new image (fw#19/#20: a copy kept on the flash
+# from an older image hid audio/snapshot on, so the camera had no sound and no photo).
+mkdir -p "$T/usr/share/uhyliant"
+python3 - "$T/etc/waybeam.json" "$T/usr/share/uhyliant/waybeam-image.conf" <<'PY'
 import json, sys
-path = sys.argv[1]
+path, enforced_path = sys.argv[1], sys.argv[2]
 with open(path) as f:
     cfg = json.load(f)
 want = {
@@ -53,6 +57,9 @@ want = {
     ("audio", "mute"): False,
     ("outgoing", "audioPort"): 0,
 }
+# Set by the station while it runs (the agent: address, quality buttons): kept as the camera has them. The address
+# is forgotten at every power-on anyway (S01uhforget). Picture settings are not in `want` at all.
+LIVE = {("outgoing", "enabled"), ("outgoing", "server"), ("video0", "size"), ("video0", "fps"), ("video0", "bitrate")}
 missing = []
 for (section, key), value in want.items():
     if key in cfg.get(section, {}):
@@ -64,12 +71,21 @@ if missing:
 with open(path, "w") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
+# One line per key: «.section.key <JSON value>», as json_cli -s takes them (strings in quotes).
+with open(enforced_path, "w") as f:
+    f.write("# Waybeam keys this image sets in /etc/waybeam.json after an update (S01uhforget); written by post-build.sh\n")
+    for (section, key), value in want.items():
+        if (section, key) not in LIVE:
+            f.write(f".{section}.{key} {json.dumps(value)}\n")
 PY
 # The name the camera shows (owner, 2026-12-08: our firmware is «Uhiles»): NAME/PRETTY_NAME only. The marks the
 # station reads stay as they were (BUILD_OPTION=uhyliant, UHYLIANT_VERSION): a camera on an older image keeps being
 # recognised as ours and updated by «Оновити».
+# VERSION is ours too: OpenIPC writes its own tree's `git describe` there («-gc81d41a-dirty» on 0.2.10).
 sed -i -e 's/^NAME=.*/NAME=Uhiles/' \
-	-e"s/^PRETTY_NAME=.*/PRETTY_NAME=\"Uhiles ${UHYLIANT_VERSION:-dev}\"/" "$T/usr/lib/os-release"
+	-e"s/^PRETTY_NAME=.*/PRETTY_NAME=\"Uhiles ${UHYLIANT_VERSION:-dev}\"/" \
+	-e"s/^VERSION=.*/VERSION=${UHYLIANT_VERSION:-dev}/" "$T/usr/lib/os-release"
 grep -q '^NAME=Uhiles$' "$T/usr/lib/os-release"
+grep -q '^VERSION=' "$T/usr/lib/os-release" || echo "VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"
 # Our version, written last: build.sh takes its presence as «this hook ran to the end».
 echo "UHYLIANT_VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"

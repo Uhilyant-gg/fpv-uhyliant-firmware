@@ -21,7 +21,7 @@ class CheckImage(unittest.TestCase):
         self.out.mkdir()
         (self.out / "firmware.bin").write_bytes(uimage(b"k" * 1000) + b"r" * 5000)
         (self.out / "os-release").write_text(
-            'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
+            'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nVERSION=0.1.0\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
         )
         (self.out / "uhiles.ssc30kq-nor-split.tgz").write_bytes(b"tgz")
         for rel in check_image.REQUIRED:
@@ -36,8 +36,14 @@ class CheckImage(unittest.TestCase):
                     "outgoing": {"server": ""},
                     "discovery": {"enabled": False},
                     "video0": {"resilience": "uhyliant", "qpDelta": 0},
+                    "audio": {"enabled": True, "codec": "opus"},
+                    "snapshot": {"enabled": True},
                 }
             )
+        )
+        (self.target / "usr/share/uhyliant/waybeam-image.conf").write_text(
+            "# comment\n.discovery.enabled false\n.snapshot.enabled true\n.video0.resilience \"uhyliant\"\n"
+            ".video0.qpDelta 0\n.audio.enabled true\n.audio.codec \"opus\"\n"
         )
         (self.target / "usr/share/uhyliant/keys").mkdir(parents=True)
         uvc = self.target / "lib/modules/4.9.84/kernel/drivers/media/usb/uvc/uvcvideo.ko"
@@ -62,6 +68,31 @@ class CheckImage(unittest.TestCase):
         info, errors = self.check()
         self.assertEqual(errors, [])
         self.assertEqual(info["kernel_size"], 64 + 1000)
+
+    def test_version_is_ours(self):
+        (self.out / "os-release").write_text(
+            'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nVERSION=-gc81d41a-dirty\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
+        )
+        _, errors = self.check()
+        self.assertTrue(any("VERSION must be our version" in e for e in errors), errors)
+
+    def test_image_conf_sets_sound_and_snapshot(self):
+        conf = self.target / "usr/share/uhyliant/waybeam-image.conf"
+        conf.write_text(conf.read_text().replace(".audio.enabled true\n", ""))
+        _, errors = self.check()
+        self.assertTrue(any("must set .audio.enabled" in e for e in errors), errors)
+
+    def test_image_conf_leaves_live_keys(self):
+        conf = self.target / "usr/share/uhyliant/waybeam-image.conf"
+        conf.write_text(conf.read_text() + ".video0.bitrate 4096\n")
+        _, errors = self.check()
+        self.assertTrue(any("must not set .video0.bitrate" in e for e in errors), errors)
+
+    def test_image_conf_matches_waybeam_json(self):
+        conf = self.target / "usr/share/uhyliant/waybeam-image.conf"
+        conf.write_text(conf.read_text().replace(".snapshot.enabled true", ".snapshot.enabled false"))
+        _, errors = self.check()
+        self.assertTrue(any(".snapshot.enabled differs" in e for e in errors), errors)
 
     def test_named_uhiles(self):
         (self.out / "os-release").write_text("NAME=Buildroot\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n")

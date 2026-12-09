@@ -1,11 +1,38 @@
 #!/bin/sh
 # FPV Uhyliant: the camera forgets where the station is at every power-on (before the network and the video start).
 # The station writes its address again after every connection (through the agent).
+# Also, once after every new image: the image's Waybeam settings (/usr/share/uhyliant/waybeam-image.conf, written by
+# post-build.sh: sound, snapshot, intra refresh, nothing announced …) go into the camera's own /etc/waybeam.json. That
+# file stays on the flash across a sysupgrade, so without this a newer image's defaults never apply (2026-12-09: sound
+# and snapshot off on 0.2.10, kept from an older image). What the station sets live (address, size, fps, bitrate,
+# picture) is not in that list and stays as it is.
+IMAGE_CONF=/usr/share/uhyliant/waybeam-image.conf
+STAMP=/etc/uhyliant/waybeam-image
+
+image_version() {
+	sed -n 's/^UHYLIANT_VERSION=//p' /usr/lib/os-release 2>/dev/null
+}
+
 case "$1" in
 start)
 	if [ -f /etc/waybeam.json ]; then
 		json_cli -s .outgoing.enabled false -i /etc/waybeam.json
 		json_cli -s .outgoing.server '""' -i /etc/waybeam.json
+		version=$(image_version)
+		if [ -f "$IMAGE_CONF" ] && [ -n "$version" ] && [ "$(cat "$STAMP" 2>/dev/null)" != "$version" ]; then
+			ok=1
+			while read -r key value; do
+				case "$key" in "" | \#*) continue ;; esac
+				json_cli -s "$key" "$value" -i /etc/waybeam.json || ok=0
+			done <"$IMAGE_CONF"
+			if [ "$ok" = 1 ]; then
+				mkdir -p /etc/uhyliant
+				echo "$version" >"$STAMP"
+				logger -t uhforget "waybeam.json: settings of image $version applied"
+			else
+				logger -t uhforget "waybeam.json: some settings of image $version not applied, again at next boot"
+			fi
+		fi
 	fi
 	rm -f /tmp/uh_station
 	;;

@@ -3,7 +3,8 @@
 Fails (exit 1) when the image breaks a rule the station or the camera relies on:
   - firmware.bin fits its slot (our board: one A/B copy = 7 MiB; any board: the 16 MB chip), the kernel fits what
     U-Boot reads (2 MiB);
-  - our board: Waybeam, our agent, guard, forget, first boot, key-only SSH; no Majestic, ZeroTier, NTP, claim page,
+  - our board: os-release VERSION is ours; the Waybeam settings an update must apply (waybeam-image.conf);
+    Waybeam, our agent, guard, forget, first boot, key-only SSH; no Majestic, ZeroTier, NTP, claim page,
     no password for root, no private key anywhere.
 """
 
@@ -45,7 +46,12 @@ REQUIRED = [
     "usr/bin/uhlastlog",
     "etc/init.d/S03uhlastboot",
     "etc/init.d/S04uhipv6",
+    "usr/share/uhyliant/waybeam-image.conf",
 ]
+# Waybeam keys every image must set again after an update (S01uhforget, waybeam-image.conf), and the ones it must
+# leave to the station (set live).
+IMAGE_KEYS = [".audio.enabled", ".snapshot.enabled", ".video0.resilience", ".video0.qpDelta", ".discovery.enabled"]
+LIVE_KEYS = [".outgoing.enabled", ".outgoing.server", ".video0.size", ".video0.fps", ".video0.bitrate"]
 # The last log across a reset (S03uhlastboot): pstore/ramoops and SigmaStar's reset reason, modules on the rootfs.
 LASTBOOT_MODULES = ["fs/pstore/pstore.ko", "fs/pstore/ramoops.ko", "drivers/sstar/rebootstate/reboot_state.ko"]
 FORBIDDEN = [
@@ -70,6 +76,31 @@ def uimage_size(firmware: bytes) -> int:
     if magic != 0x27051956:
         raise ValueError("firmware.bin does not start with a uImage")
     return 64 + size
+
+
+def check_image_conf(target: Path, waybeam: dict) -> list[str]:
+    """waybeam-image.conf: «.section.key <JSON>» lines S01uhforget writes into the camera's kept waybeam.json."""
+    errors = []
+    conf = {}
+    for line in (target / "usr/share/uhyliant/waybeam-image.conf").read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        key, _, value = line.partition(" ")
+        try:
+            conf[key] = json.loads(value)
+        except ValueError:
+            errors.append(f"waybeam-image.conf: {key} has no JSON value")
+            continue
+        section, _, name = key.lstrip(".").partition(".")
+        if waybeam.get(section, {}).get(name, object()) != conf[key]:
+            errors.append(f"waybeam-image.conf: {key} differs from the image's waybeam.json")
+    for key in IMAGE_KEYS:
+        if key not in conf:
+            errors.append(f"waybeam-image.conf must set {key} after an update")
+    for key in LIVE_KEYS:
+        if key in conf:
+            errors.append(f"waybeam-image.conf must not set {key}: the station sets it live")
+    return errors
 
 
 def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
@@ -104,6 +135,8 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
                 errors.append(f"must not be in the image: {rel}")
         if release.get("BUILD_OPTION") != "uhyliant" or not release.get("UHYLIANT_VERSION"):
             errors.append("os-release has no BUILD_OPTION=uhyliant / UHYLIANT_VERSION")
+        if release.get("VERSION") != release.get("UHYLIANT_VERSION"):
+            errors.append("os-release VERSION must be our version (UHYLIANT_VERSION), not OpenIPC's")
         if release.get("NAME") != "Uhiles" or not release.get("PRETTY_NAME", "").startswith("Uhiles "):
             errors.append("os-release must name the firmware Uhiles (NAME, PRETTY_NAME)")
         if not (target / "etc/openipc_banner").exists() or b"OpenIPC" not in (target / "etc/openipc_banner").read_bytes():
@@ -123,6 +156,7 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         video0 = waybeam.get("video0", {})
         if video0.get("resilience") != "uhyliant" or video0.get("qpDelta") != 0:
             errors.append("waybeam.json must run intra refresh (resilience uhyliant, qpDelta 0): no 1 Hz stutter")
+        errors += check_image_conf(target, waybeam)
         for path in target.rglob("*"):
             if path.is_file() and not path.is_symlink() and path.stat().st_size < 64 * KIB:
                 if PRIVATE_KEY.search(path.read_bytes()):
