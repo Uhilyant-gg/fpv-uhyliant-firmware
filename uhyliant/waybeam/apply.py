@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Adds our picture-in-picture (uh_pip), anti-flicker (uh_flicker) and picture settings (uh_picture) to the pinned Waybeam tree: copies the sources, hooks start/stop into the
+"""Adds our picture-in-picture (uh_pip), the zone window (uh_zone, owner 2026-12-10: the camera crops the chosen
+ground from the sensor at full resolution into a window in the stream; both draw through uh_rgn), anti-flicker (uh_flicker) and picture settings (uh_picture) to the pinned Waybeam tree: copies the sources, hooks start/stop into the
 Star6E pipeline and the build. Also our resilience preset «uhyliant» (owner, 2026-12-07: the 1 Hz stutter): intra
 refresh at Waybeam's «balanced» wave (~0.5 s), no SVC-T (OSD-safe), and a GOP so long that a full frame comes only at
 the start and when the station asks for one after a loss (/request/idr); 30 s is only a safety net. And a lower bitrate
@@ -19,15 +20,18 @@ EDITS = [
     (
         "Makefile",
         "STAR6E_ONLY_SRC := src/star6e_output.c",
-        "STAR6E_ONLY_SRC := src/uh_pip.c src/uh_pip_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/star6e_output.c",
+        "STAR6E_ONLY_SRC := src/uh_rgn.c src/uh_pip.c src/uh_pip_core.c src/uh_zone.c src/uh_zone_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/star6e_output.c",
     ),
-    ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n#include "uh_venc_floor.h"\n'),
+    ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n#include "uh_venc_floor.h"\n#include "uh_zone.h"\n'),
     (
         "src/star6e_pipeline.c",
         '\t\t\tfprintf(stderr, "WARNING: debug OSD requested but MI_RGN unavailable\\n");\n\t\t}\n\t}\n',
         '\t\t\tfprintf(stderr, "WARNING: debug OSD requested but MI_RGN unavailable\\n");\n\t\t}\n\t}\n'
         "\t/* FPV Uhyliant: picture-in-picture with a USB camera (overlay on port0, port1 while swapped). */\n"
         "\tuh_pip_start(state->image_width, state->image_height, state->debug_osd != NULL);\n"
+        "\t/* FPV Uhyliant: «Зона» — port1 crops the chosen ground from the sensor into a window in the stream. */\n"
+        "\tuh_zone_start(state->image_width, state->image_height, state->active_precrop.w, state->active_precrop.h,\n"
+        "\t\tstate->venc_channel, &state->stored_fps, state->debug_osd != NULL);\n"
         "\t/* FPV Uhyliant: AE anti-flicker at the mains frequency (50 Hz by default; the IMX335 bin has 60). */\n"
         "\tuh_flicker_start();\n"
         "\t/* FPV Uhyliant: picture settings from the station (brightness, contrast, saturation, 3DNR, WDR). */\n"
@@ -102,7 +106,9 @@ EDITS = [
         "src/star6e_pipeline.c",
         "\tstar6e_luma_tap_stop(state->luma_tap);\n",
         "\tstar6e_luma_tap_stop(state->luma_tap);\n\n"
-        "\t/* FPV Uhyliant: picture-in-picture off (port1 and the overlay) before the VPE ports go. */\n"
+        "\t/* FPV Uhyliant: the zone and picture-in-picture off (port1, port0's crop, the overlays, ROI) before the\n"
+        "\t * VPE ports go. */\n"
+        "\tuh_zone_stop();\n"
         "\tuh_pip_stop();\n"
         "\tuh_flicker_stop();\n"
         "\tuh_picture_stop();\n",
@@ -113,6 +119,12 @@ EDITS = [
 def main(argv):
     root = Path(argv[1])
     for name in (
+        "src/uh_rgn.c",
+        "include/uh_rgn.h",
+        "src/uh_zone.c",
+        "src/uh_zone_core.c",
+        "include/uh_zone.h",
+        "include/uh_zone_core.h",
         "src/uh_pip.c",
         "src/uh_pip_core.c",
         "include/uh_pip.h",
@@ -135,7 +147,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning, bitrate floor 64: added to Waybeam")
+    print("uh_pip, uh_zone, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning, bitrate floor 64: added to Waybeam")
     return 0
 
 

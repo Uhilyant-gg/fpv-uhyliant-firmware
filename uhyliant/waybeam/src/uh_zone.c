@@ -1,0 +1,752 @@
+/*
+ * FPV Uhyliant «Зона» on Star6E (SSC30KQ) — see include/uh_zone.h.
+ *
+ * Threads: one worker owns VPE port1 (claimed "zone"), our MI_RGN overlay, the encoder's ROI region and, while
+ * swapped, port0's crop. It drains port1 itself (an undrained port stalls the VPE): every frame it eases the crop
+ * towards the station's target and draws the newest picture into the overlay as often as the stream takes frames. A
+ * second thread takes the station's target from UDP 127.0.0.1:5771; the HTTP handler only touches the settings/target
+ * under g_lock.
+ *
+ * NOT verified on a real SSC30KQ yet (test day: the overlay in RGB565, port1's crop at full resolution, the detail
+ * limit, CPU and MMA memory with and without the USB picture, the ROI's effect at 100 kbit/s).
+ */
+#include "uh_zone.h"
+#include "uh_zone_core.h"
+#include "uh_pip.h"
+#include "uh_rgn.h"
+
+#include "star6e.h"
+#include "star6e_vpe_ports.h"
+#include "venc_httpd.h"
+
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define UH_ZONE_CONF "/etc/uhzone.conf"
+#define UH_ZONE_SCALE_UP_FLAG "/etc/uhzone-scale-up"  /* test day: let the scaler enlarge (else the CPU does) */
+#define UH_ZONE_UDP_PORT 5771
+#define UH_ZONE_RGN_HANDLE 8      /* ours; the USB picture's is 7, the debug OSD's 0 */
+#define UH_ZONE_ROI_INDEX 7       /* Waybeam's own ROI bands use 0..3 */
+#define UH_ZONE_PORT 1
+#define UH_ZONE_PORT_OWNER "zone"
+#define UH_ZONE_FPS_MAX 30
+#define UH_ZONE_PORT_MIN_OPEN_MS 750   /* never disable port1 sooner (Waybeam's luma tap: kernel panic otherwise) */
+#define UH_ZONE_PORT_COOLDOWN_MS 500   /* nor reopen it sooner */
+#define UH_ZONE_PORT_FIRST_FRAME_MS 1000
+
+/* ── MI_SYS output buffers (layout from Waybeam's star6e_luma_tap.c) ───────────────────────────────────────── */
+typedef struct {
+	int eTileMode, ePixelFormat, eCompressMode, eFrameScanMode, eFieldType, ePhylayoutType;
+	MI_U16 u16Width, u16Height;
+	void *pVirAddr[3];
+	MI_U64 phyAddr[3];
+	MI_U32 u32Stride[3];
+	MI_U32 u32BufSize;
+	MI_U16 u16RingBufStartLine, u16RingBufRealTotalHeight;
+	struct { int eType; union { MI_U32 u32GlobalGradient; } uIspInfo; } stFrameIspInfo;
+	MI_U8 reserved_rect[16];
+} ZoneFrameData;
+typedef struct {
+	MI_U64 u64Pts, u64SidebandMsg;
+	int eBufType;
+	MI_BOOL bEndOfStream, bUsrBuf;
+	MI_U32 u32SequenceNumber;
+	MI_BOOL bDrop;
+	union { ZoneFrameData stFrameData; MI_U8 reserved_union[512]; };
+	MI_U8 u8CusFlag;
+} ZoneBufInfo;
+#define ZONE_BUFDATA_FRAME 1
+
+typedef struct {
+	void *lib;
+	MI_S32 (*get_fd)(MI_SYS_ChnPort_t *, MI_S32 *);
+	MI_S32 (*close_fd)(MI_S32);
+	MI_S32 (*get_buf)(MI_SYS_ChnPort_t *, ZoneBufInfo *, MI_S32 *);
+	MI_S32 (*put_buf)(MI_S32);
+	MI_S32 (*mmap_fn)(MI_U64, MI_U32, void **, MI_U8);
+	MI_S32 (*munmap_fn)(void *, MI_U32);
+	int claimed, enabled;
+	MI_SYS_ChnPort_t port;
+	MI_S32 fd;
+	uint32_t w, h;
+	uint64_t open_us, close_us;
+	i6_common_rect crop;
+	int crop_set;
+} Port;
+
+typedef struct {
+	int acquired, shown, fmt;
+	UhZRect rect;
+} Overlay;
+
+/* ── State ──────────────────────────────────────────────────────────────────────────────────────────────────── */
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static UhZoneStatus g_st;       /* settings + status, under g_lock */
+static UhZoneTarget g_target;   /* under g_lock */
+static int g_yield;             /* the USB picture needs the room, under g_lock */
+static int g_loaded, g_routes;
+static pthread_t g_worker, g_udp;
+static int g_worker_started, g_udp_started;
+static volatile int g_run;
+static uint32_t g_fw, g_fh, g_in_w, g_in_h;
+static int g_venc_chn, g_rgn_busy;
+static const volatile uint32_t *g_fps;
+static int g_port0_cropped;
+static int g_roi_on;
+static UhZRect g_roi_rect;
+static int g_roi_qp;
+
+static uint64_t now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static uint64_t cpu_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static void set_inactive(const char *error)
+{
+	pthread_mutex_lock(&g_lock);
+	g_st.active = 0;
+	g_st.fps = 0;
+	g_st.usb_shown = 0;
+	memset(&g_st.win, 0, sizeof(g_st.win));
+	snprintf(g_st.error, sizeof(g_st.error), "%s", error ? error : "");
+	pthread_mutex_unlock(&g_lock);
+}
+
+/* ── VPE port1 ──────────────────────────────────────────────────────────────────────────────────────────────── */
+static int port_load(Port *p)
+{
+	if (p->lib)
+		return 0;
+	p->lib = dlopen("libmi_sys.so", RTLD_LAZY | RTLD_GLOBAL);
+	if (!p->lib)
+		return -1;
+	p->get_fd = (MI_S32 (*)(MI_SYS_ChnPort_t *, MI_S32 *))dlsym(p->lib, "MI_SYS_GetFd");
+	p->close_fd = (MI_S32 (*)(MI_S32))dlsym(p->lib, "MI_SYS_CloseFd");
+	p->get_buf = (MI_S32 (*)(MI_SYS_ChnPort_t *, ZoneBufInfo *, MI_S32 *))dlsym(p->lib,
+		"MI_SYS_ChnOutputPortGetBuf");
+	p->put_buf = (MI_S32 (*)(MI_S32))dlsym(p->lib, "MI_SYS_ChnOutputPortPutBuf");
+	p->mmap_fn = (MI_S32 (*)(MI_U64, MI_U32, void **, MI_U8))dlsym(p->lib, "MI_SYS_Mmap");
+	p->munmap_fn = (MI_S32 (*)(void *, MI_U32))dlsym(p->lib, "MI_SYS_Munmap");
+	if (!p->get_buf || !p->put_buf || !p->mmap_fn || !p->munmap_fn)
+		return -1;
+	return 0;
+}
+
+static i6_common_rect full_input(void)
+{
+	i6_common_rect r;
+	r.x = 0;
+	r.y = 0;
+	r.width = (unsigned short)g_in_w;
+	r.height = (unsigned short)g_in_h;
+	return r;
+}
+
+static void port_drain(Port *p)
+{
+	for (int empty = 0, n = 0; empty < 2 && n < 64;) {
+		ZoneBufInfo buf;
+		MI_S32 handle = 0;
+		memset(&buf, 0, sizeof(buf));
+		if (p->get_buf(&p->port, &buf, &handle) != 0) {
+			empty++;
+			usleep(2000);
+			continue;
+		}
+		empty = 0;
+		n++;
+		p->put_buf(handle);
+	}
+}
+
+static void port_close(Port *p)
+{
+	if (!p->enabled && !p->claimed)
+		return;
+	if (p->enabled) {
+		uint64_t safe = p->open_us + (uint64_t)UH_ZONE_PORT_MIN_OPEN_MS * 1000u;
+		while (now_us() < safe) {
+			port_drain(p);  /* keep it drained meanwhile */
+			usleep(10000);
+		}
+		port_drain(p);
+		/* the crop is sticky on i6e: a rect left behind would cut the next user's picture */
+		{
+			i6_common_rect all = full_input();
+			(void)MI_VPE_SetPortCrop(0, UH_ZONE_PORT, &all);
+		}
+		(void)MI_SYS_SetChnOutputPortDepth(&p->port, 0, 0);
+		(void)MI_VPE_DisablePort(0, UH_ZONE_PORT);
+		p->enabled = 0;
+	}
+	if (p->fd >= 0 && p->close_fd)
+		p->close_fd(p->fd);
+	p->fd = -1;
+	if (p->claimed) {
+		star6e_vpe_port1_release(UH_ZONE_PORT_OWNER);
+		p->claimed = 0;
+	}
+	p->crop_set = 0;
+	p->close_us = now_us();
+}
+
+/* Port1 at w x h NV12. NULL = up and producing; else an error code for the station. */
+static const char *port_open(Port *p, uint32_t w, uint32_t h)
+{
+	MI_VPE_PortAttr_t attr;
+	uint64_t now = now_us();
+	int got = 0;
+
+	if (p->enabled && p->w == w && p->h == h)
+		return NULL;
+	port_close(p);
+	if (p->close_us && now < p->close_us + (uint64_t)UH_ZONE_PORT_COOLDOWN_MS * 1000u)
+		usleep((useconds_t)(p->close_us + (uint64_t)UH_ZONE_PORT_COOLDOWN_MS * 1000u - now));
+	if (port_load(p) != 0)
+		return "mi-sys";
+	if (star6e_vpe_port1_claim(UH_ZONE_PORT_OWNER) != 0)
+		return "port1-busy";
+	p->claimed = 1;
+	p->w = w;
+	p->h = h;
+	p->port = (MI_SYS_ChnPort_t){ .module = I6_SYS_MOD_VPE, .device = 0, .channel = 0, .port = UH_ZONE_PORT };
+	memset(&attr, 0, sizeof(attr));
+	attr.output.width = (unsigned short)w;
+	attr.output.height = (unsigned short)h;
+	attr.pixFmt = I6_PIXFMT_YUV420SP;
+	attr.compress = I6_COMPR_NONE;
+	if (MI_VPE_SetPortMode(0, UH_ZONE_PORT, &attr) != 0 || MI_VPE_EnablePort(0, UH_ZONE_PORT) != 0) {
+		port_close(p);
+		return "port1";
+	}
+	p->enabled = 1;
+	p->open_us = now_us();
+	(void)MI_SYS_SetChnOutputPortDepth(&p->port, 2, 4);
+	if (!p->get_fd || p->get_fd(&p->port, &p->fd) != 0)
+		p->fd = -1;
+	/* prove it produces (the SCL accepts geometries it will not drive: Waybeam's luma tap measured it) */
+	for (unsigned waited = 0; !got && waited < UH_ZONE_PORT_FIRST_FRAME_MS; waited += 10) {
+		ZoneBufInfo buf;
+		MI_S32 handle = 0;
+		memset(&buf, 0, sizeof(buf));
+		if (p->get_buf(&p->port, &buf, &handle) == 0) {
+			got = buf.eBufType == ZONE_BUFDATA_FRAME;
+			p->put_buf(handle);
+		} else {
+			usleep(10000);
+		}
+	}
+	if (!got) {
+		port_close(p);
+		return "port1-no-frames";
+	}
+	fprintf(stderr, "[uh_zone] port1 %ux%u up\n", w, h);
+	return NULL;
+}
+
+static void port_crop(Port *p, UhZRect r)
+{
+	i6_common_rect c;
+
+	c.x = (unsigned short)r.x;
+	c.y = (unsigned short)r.y;
+	c.width = (unsigned short)r.w;
+	c.height = (unsigned short)r.h;
+	if (p->crop_set && !memcmp(&c, &p->crop, sizeof(c)))
+		return;
+	if (MI_VPE_SetPortCrop(0, UH_ZONE_PORT, &c) == 0) {
+		p->crop = c;
+		p->crop_set = 1;
+	}
+}
+
+/* ── port0's crop (swapped: the whole frame is the zone) ────────────────────────────────────────────────────── */
+static void port0_crop(UhZRect r)
+{
+	i6_common_rect c;
+	c.x = (unsigned short)r.x;
+	c.y = (unsigned short)r.y;
+	c.width = (unsigned short)r.w;
+	c.height = (unsigned short)r.h;
+	if (MI_VPE_SetPortCrop(0, 0, &c) == 0)
+		g_port0_cropped = 1;
+}
+
+static void port0_reset(void)
+{
+	if (g_port0_cropped) {
+		i6_common_rect all = full_input();
+		(void)MI_VPE_SetPortCrop(0, 0, &all);
+		g_port0_cropped = 0;
+	}
+}
+
+/* ── The encoder's ROI: more bits for the window ────────────────────────────────────────────────────────────── */
+static void roi_off(void)
+{
+	if (g_roi_on) {
+		MI_VENC_RoiCfg_t roi;
+		memset(&roi, 0, sizeof(roi));
+		roi.u32Index = UH_ZONE_ROI_INDEX;
+		roi.bEnable = 0;
+		(void)MI_VENC_SetRoiCfg(g_venc_chn, &roi);
+		g_roi_on = 0;
+	}
+}
+
+static void roi_set(UhZRect r, int qp)
+{
+	MI_VENC_RoiCfg_t roi;
+
+	if (!qp || !r.w || !r.h) {
+		roi_off();
+		return;
+	}
+	if (g_roi_on && g_roi_qp == qp && !memcmp(&g_roi_rect, &r, sizeof(r)))
+		return;
+	memset(&roi, 0, sizeof(roi));
+	roi.u32Index = UH_ZONE_ROI_INDEX;
+	roi.bEnable = 1;
+	roi.bAbsQp = 0;
+	roi.s32Qp = qp;
+	roi.stRect.u32Left = r.x;
+	roi.stRect.u32Top = r.y;
+	roi.stRect.u32Width = r.w;
+	roi.stRect.u32Height = r.h;
+	if (MI_VENC_SetRoiCfg(g_venc_chn, &roi) == 0) {
+		g_roi_on = 1;
+		g_roi_rect = r;
+		g_roi_qp = qp;
+	} else {
+		fprintf(stderr, "[uh_zone] ROI %ux%u at %u,%u qp %+d refused\n", r.w, r.h, r.x, r.y, qp);
+		g_roi_on = 0;
+	}
+}
+
+/* ── The overlay ────────────────────────────────────────────────────────────────────────────────────────────── */
+static void overlay_off(Overlay *o)
+{
+	if (o->shown) {
+		uh_rgn_hide(UH_ZONE_RGN_HANDLE);
+		o->shown = 0;
+	}
+	if (o->acquired) {
+		uh_rgn_release();
+		o->acquired = 0;
+	}
+	memset(&o->rect, 0, sizeof(o->rect));
+}
+
+/* The overlay at r: moved when only its place changed, made again when its size did. RGB565 first (6 bits of
+ * green: the zone is for detail), ARGB1555 when this SDK does not take it. */
+static int overlay_at(Overlay *o, UhZRect r)
+{
+	if (o->shown && o->rect.w == r.w && o->rect.h == r.h) {
+		if (o->rect.x == r.x && o->rect.y == r.y)
+			return 0;
+		if (uh_rgn_move(UH_ZONE_RGN_HANDLE, r.x, r.y) == 0) {
+			o->rect = r;
+			return 0;
+		}
+	}
+	if (o->shown) {
+		uh_rgn_hide(UH_ZONE_RGN_HANDLE);
+		o->shown = 0;
+	}
+	if (!o->acquired) {
+		if (uh_rgn_acquire() != 0)
+			return -1;
+		o->acquired = 1;
+	}
+	if (uh_rgn_show(UH_ZONE_RGN_HANDLE, r.x, r.y, r.w, r.h,
+		    o->fmt == UH_ZONE_FMT_RGB565 ? UH_RGN_RGB565 : UH_RGN_ARGB1555) != 0) {
+		if (o->fmt != UH_ZONE_FMT_RGB565 ||
+		    uh_rgn_show(UH_ZONE_RGN_HANDLE, r.x, r.y, r.w, r.h, UH_RGN_ARGB1555) != 0)
+			return -1;
+		o->fmt = UH_ZONE_FMT_ARGB1555;
+		fprintf(stderr, "[uh_zone] RGB565 overlay refused, ARGB1555\n");
+	}
+	o->shown = 1;
+	o->rect = r;
+	fprintf(stderr, "[uh_zone] overlay %ux%u at %u,%u\n", r.w, r.h, r.x, r.y);
+	return 0;
+}
+
+/* One picture from port1 into the overlay. */
+static void compose(Port *p, Overlay *o, const ZoneFrameData *fr, uint32_t sub_x, uint32_t sub_y, uint32_t sub_w,
+	uint32_t sub_h)
+{
+	uint32_t ys = fr->u32Stride[0] ? fr->u32Stride[0] : fr->u16Width;
+	uint32_t uvs = fr->u32Stride[1] ? fr->u32Stride[1] : ys;
+	uint32_t ylen = ys * fr->u16Height, uvlen = uvs * (fr->u16Height / 2u);
+	void *yv = NULL, *uvv = NULL;
+	uint8_t *px;
+	uint32_t stride;
+	UhZRect all = {0, 0, o->rect.w, o->rect.h};
+
+	if (!fr->phyAddr[0] || !fr->phyAddr[1] || fr->u16Width < 2 || fr->u16Height < 2)
+		return;
+	if (uh_rgn_canvas(UH_ZONE_RGN_HANDLE, &px, &stride) != 0)
+		return;
+	if (p->mmap_fn(fr->phyAddr[0], ylen, &yv, 0) != 0 || !yv)
+		return;
+	if (p->mmap_fn(fr->phyAddr[1], uvlen, &uvv, 0) != 0 || !uvv) {
+		p->munmap_fn(yv, ylen);
+		return;
+	}
+	uh_zone_nv12_to_rgb16((const uint8_t *)yv, (const uint8_t *)uvv, fr->u16Width, fr->u16Height, ys, uvs, sub_x,
+		sub_y, sub_w, sub_h, px, stride, o->rect.w, o->rect.h, o->fmt);
+	uh_zone_frame16(px, stride, all, UH_ZONE_BORDER, o->fmt);
+	p->munmap_fn(uvv, uvlen);
+	p->munmap_fn(yv, ylen);
+	uh_rgn_update(UH_ZONE_RGN_HANDLE);
+}
+
+/* ── Worker ─────────────────────────────────────────────────────────────────────────────────────────────────── */
+static void stand_down(Port *p, Overlay *o)
+{
+	roi_off();
+	port0_reset();
+	port_close(p);
+	overlay_off(o);
+}
+
+static void *worker(void *arg)
+{
+	Port port = { .fd = -1 };
+	Overlay ov = { .fmt = UH_ZONE_FMT_RGB565 };
+	uint64_t last = now_us(), last_compose = 0, stat_from = last, cpu_from = cpu_us();
+	unsigned fps_count = 0;
+	double fps = 0, cpu = 0;
+	int cur16_x = -1, cur16_y = -1, cur_place = -1, pilot_clear_ms = 0;
+	int scale_up = access(UH_ZONE_SCALE_UP_FLAG, F_OK) == 0;
+	(void)arg;
+
+	while (g_run) {
+		UhZoneSettings set;
+		UhZoneTarget tgt;
+		int yield, tx, ty, place = 0, usb_shown;
+		uint64_t now = now_us();
+		uint32_t dt = (uint32_t)(now - last), ux, uy, uw, uh, fx, fy;
+		const char *why = NULL;
+		UhZRect usb = {0, 0, 0, 0}, size, win, pilot, crop_now;
+		uint32_t sub_x, sub_y, sub_w, sub_h;
+		int zoom_now, native;
+		last = now;
+
+		pthread_mutex_lock(&g_lock);
+		set = g_st.set;
+		tgt = g_target;
+		yield = g_yield;
+		pthread_mutex_unlock(&g_lock);
+
+		if (!set.enabled)
+			why = "";
+		else if (!g_in_w || !g_in_h)
+			why = "no-input";
+		else if (g_rgn_busy)
+			why = "debug-osd";
+		else if (uh_pip_port1_wanted())
+			why = "usb-swap";
+		else if (yield)
+			why = "usb-priority";
+		else if (!tgt.known)
+			why = "no-target";
+		if (why) {
+			stand_down(&port, &ov);
+			set_inactive(why);
+			cur16_x = cur16_y = -1;
+			cur_place = -1;
+			usleep(100000);
+			continue;
+		}
+
+		/* where the target is now, eased */
+		uh_zone_target_now(&tgt, now, &tx, &ty);
+		if (cur16_x < 0) {
+			cur16_x = tx * 16;
+			cur16_y = ty * 16;
+		} else {
+			uh_zone_ease(&cur16_x, &cur16_y, tx, ty, dt);
+		}
+
+		/* where the window goes: never over the target (it is in the middle when swapped) nor the USB picture */
+		usb_shown = uh_pip_shown_rect(&ux, &uy, &uw, &uh);
+		if (usb_shown)
+			usb = (UhZRect){ux, uy, uw, uh};
+		size = uh_zone_window_size(g_fw, g_fh, set.size);
+		fx = (uint32_t)((uint64_t)tx * g_fw / UH_ZONE_UNIT);
+		fy = (uint32_t)((uint64_t)ty * g_fh / UH_ZONE_UNIT);
+		pilot = uh_zone_window_at(g_fw, g_fh, size, set.place, set.wx, set.wy);
+		if ((set.swap || !uh_zone_covers(pilot, fx, fy, g_fw * 4 / 100)) && !uh_zone_overlaps(pilot, usb))
+			pilot_clear_ms += (int)(dt / 1000u);
+		else
+			pilot_clear_ms = 0;
+		win = uh_zone_choose_place(g_fw, g_fh, size, set.place, set.wx, set.wy, !set.swap, fx, fy, usb, cur_place,
+			pilot_clear_ms, &place);
+		cur_place = place;
+
+		why = port_open(&port, win.w, win.h);
+		if (why) {
+			stand_down(&port, &ov);
+			set_inactive(why);
+			usleep(500000);
+			continue;
+		}
+		if (overlay_at(&ov, win) != 0) {
+			stand_down(&port, &ov);
+			set_inactive("overlay");
+			usleep(500000);
+			continue;
+		}
+
+		/* the crops for the coming frames */
+		{
+			uint32_t cx = (uint32_t)((uint64_t)(cur16_x / 16) * g_in_w / UH_ZONE_UNIT);
+			uint32_t cy = (uint32_t)((uint64_t)(cur16_y / 16) * g_in_h / UH_ZONE_UNIT);
+			if (!set.swap) {
+				UhZoneCrop c = uh_zone_crop(g_in_w, g_in_h, cx, cy, set.zoom, win.w, win.h, scale_up);
+				port0_reset();
+				port_crop(&port, c.hw);
+				sub_x = c.sub_x;
+				sub_y = c.sub_y;
+				sub_w = c.sub_w;
+				sub_h = c.sub_h;
+				crop_now = c.want;
+				zoom_now = set.zoom;
+				native = uh_zone_native_zoom(g_in_w, win.w);
+				roi_set(uh_zone_roi_rect(win, g_fw, g_fh), set.roi);
+			} else {
+				UhZoneCrop c0 = uh_zone_crop(g_in_w, g_in_h, cx, cy, set.zoom, g_fw, g_fh, scale_up);
+				UhZRect all = {0, 0, g_in_w, g_in_h};
+				port0_crop(c0.hw);
+				port_crop(&port, all);
+				sub_x = sub_y = 0;
+				sub_w = win.w << 16;
+				sub_h = win.h << 16;
+				crop_now = c0.hw;
+				zoom_now = c0.hw.w ? (int)((uint64_t)g_in_w * 10 / c0.hw.w) : 0;
+				native = uh_zone_native_zoom(g_in_w, g_fw);
+				roi_off();
+			}
+		}
+
+		/* a picture from port1: drained every frame, drawn as often as the stream takes frames */
+		{
+			ZoneBufInfo buf;
+			MI_S32 handle = 0;
+			uint32_t stream_fps = g_fps ? *g_fps : 0, rate;
+			if (port.fd >= 0) {
+				fd_set rf;
+				struct timeval tv = {0, 50000};
+				FD_ZERO(&rf);
+				FD_SET(port.fd, &rf);
+				if (select(port.fd + 1, &rf, NULL, NULL, &tv) <= 0)
+					continue;
+			}
+			memset(&buf, 0, sizeof(buf));
+			if (port.get_buf(&port.port, &buf, &handle) != 0) {
+				if (port.fd < 0)
+					usleep(5000);
+				continue;
+			}
+			rate = stream_fps ? stream_fps : UH_ZONE_FPS_MAX;
+			if (rate > UH_ZONE_FPS_MAX)
+				rate = UH_ZONE_FPS_MAX;
+			if (rate < 5)
+				rate = 5;
+			now = now_us();
+			if (buf.eBufType == ZONE_BUFDATA_FRAME && now - last_compose + 2000u >= 1000000u / rate) {
+				last_compose = now;
+				compose(&port, &ov, &buf.stFrameData, sub_x, sub_y, sub_w, sub_h);
+				fps_count++;
+			}
+			port.put_buf(handle);
+		}
+		if (now - stat_from >= 2000000u) {
+			uint64_t c = cpu_us();
+			fps = fps_count * 1e6 / (double)(now - stat_from);
+			cpu = (double)(c - cpu_from) * 100.0 / (double)(now - stat_from);
+			stat_from = now;
+			cpu_from = c;
+			fps_count = 0;
+		}
+		pthread_mutex_lock(&g_lock);
+		g_st.active = 1;
+		g_st.target = 1;
+		g_st.usb_shown = usb_shown;
+		g_st.fps = fps;
+		g_st.cpu = cpu;
+		g_st.win = win;
+		g_st.native = native;
+		g_st.zoom_now = zoom_now;
+		g_st.crop = crop_now;
+		snprintf(g_st.fmt, sizeof(g_st.fmt), "%s", ov.fmt == UH_ZONE_FMT_RGB565 ? "rgb565" : "argb1555");
+		g_st.error[0] = '\0';
+		pthread_mutex_unlock(&g_lock);
+	}
+	stand_down(&port, &ov);
+	set_inactive("");
+	if (port.lib)
+		dlclose(port.lib);
+	return NULL;
+}
+
+/* ── The station's commands ─────────────────────────────────────────────────────────────────────────────────── */
+/* Under g_lock. Returns what apply_query returned. */
+static int take_query(const char *query, char *err, size_t errlen)
+{
+	int changed = uh_zone_apply_query(query, &g_st.set, &g_target, now_us(), err, errlen);
+	if (changed > 0 && (changed & UH_ZONE_Q_SETTINGS) && uh_zone_settings_save(UH_ZONE_CONF, &g_st.set) != 0)
+		fprintf(stderr, "[uh_zone] could not save %s\n", UH_ZONE_CONF);
+	g_st.target = g_target.known;
+	return changed;
+}
+
+static int handle_zone(int fd, const HttpRequest *req, void *ctx)
+{
+	char json[600], err[64];
+	int changed;
+	(void)ctx;
+
+	pthread_mutex_lock(&g_lock);
+	changed = take_query(req->query, err, sizeof(err));
+	g_st.frame_w = g_fw;
+	g_st.frame_h = g_fh;
+	g_st.in_w = g_in_w;
+	g_st.in_h = g_in_h;
+	if (changed >= 0 && uh_zone_status_json(json, sizeof(json), &g_st) < 0)
+		snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"status\"}");
+	pthread_mutex_unlock(&g_lock);
+	if (changed < 0) {
+		char body[128];
+		snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}", err);
+		return httpd_send_json(fd, 400, body);
+	}
+	return httpd_send_json(fd, 200, json);
+}
+
+/* The agent's fast path: one query per datagram, from the camera itself only. */
+static void *udp_loop(void *arg)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in a;
+	struct timeval tv = {0, 200000};
+	(void)arg;
+
+	if (s < 0)
+		return NULL;
+	memset(&a, 0, sizeof(a));
+	a.sin_family = AF_INET;
+	a.sin_port = htons(UH_ZONE_UDP_PORT);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+		fprintf(stderr, "[uh_zone] UDP 127.0.0.1:%d: %s\n", UH_ZONE_UDP_PORT, strerror(errno));
+		close(s);
+		return NULL;
+	}
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	while (g_run) {
+		char buf[200], err[64];
+		struct sockaddr_in from;
+		socklen_t fl = sizeof(from);
+		ssize_t n = recvfrom(s, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &fl);
+		if (n <= 0)
+			continue;
+		if (from.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+			continue;
+		buf[n] = '\0';
+		while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+			buf[--n] = '\0';
+		pthread_mutex_lock(&g_lock);
+		(void)take_query(buf, err, sizeof(err));
+		pthread_mutex_unlock(&g_lock);
+	}
+	close(s);
+	return NULL;
+}
+
+int uh_zone_active(void)
+{
+	int a;
+	pthread_mutex_lock(&g_lock);
+	a = g_st.active;
+	pthread_mutex_unlock(&g_lock);
+	return a;
+}
+
+void uh_zone_usb_yield(int yield)
+{
+	pthread_mutex_lock(&g_lock);
+	g_yield = yield ? 1 : 0;
+	pthread_mutex_unlock(&g_lock);
+}
+
+void uh_zone_start(uint32_t frame_w, uint32_t frame_h, uint32_t in_w, uint32_t in_h, int venc_chn,
+	const volatile uint32_t *fps, int rgn_busy)
+{
+	pthread_mutex_lock(&g_lock);
+	if (!g_loaded) {
+		uh_zone_defaults(&g_st.set);
+		(void)uh_zone_settings_load(UH_ZONE_CONF, &g_st.set);
+		g_loaded = 1;
+	}
+	pthread_mutex_unlock(&g_lock);
+	if (!g_routes) {
+		if (venc_httpd_route("GET", "/api/v1/zone", handle_zone, NULL) == 0)
+			g_routes = 1;
+		else
+			fprintf(stderr, "[uh_zone] could not add /api/v1/zone\n");
+	}
+	if (g_worker_started)
+		return;
+	g_fw = frame_w;
+	g_fh = frame_h;
+	g_in_w = in_w & ~1u;
+	g_in_h = in_h & ~1u;
+	g_venc_chn = venc_chn;
+	g_fps = fps;
+	g_rgn_busy = rgn_busy;
+	g_port0_cropped = 0;
+	g_roi_on = 0;
+	g_run = 1;
+	if (pthread_create(&g_worker, NULL, worker, NULL) == 0)
+		g_worker_started = 1;
+	else
+		g_run = 0;
+	if (g_run && pthread_create(&g_udp, NULL, udp_loop, NULL) == 0)
+		g_udp_started = 1;
+	fprintf(stderr, "[uh_zone] ready: frame %ux%u, sensor picture %ux%u\n", frame_w, frame_h, in_w, in_h);
+}
+
+void uh_zone_stop(void)
+{
+	if (!g_worker_started)
+		return;
+	g_run = 0;
+	pthread_join(g_worker, NULL);
+	g_worker_started = 0;
+	if (g_udp_started) {
+		pthread_join(g_udp, NULL);
+		g_udp_started = 0;
+	}
+}
