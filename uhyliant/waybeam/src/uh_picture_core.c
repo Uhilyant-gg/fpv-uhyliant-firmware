@@ -9,13 +9,16 @@
 #define OFF_OPTYPE 4
 
 /* Offsets and ranges as Waybeam's star6e_iq.c reads them from the SDK headers (Infinity6E):
- * LEVEL_BASE_PARAM_t u32Lev 0..100 (50 = neutral) manual @72; SATURATION u8SatAllStr 0..127 (32 = 1x) manual @392. */
+ * LEVEL_BASE_PARAM_t u32Lev 0..100 (50 = neutral) manual @72; SATURATION u8SatAllStr 0..127 (32 = 1x) manual @392;
+ * COLORTOGRAY is bEnable alone. */
 const UhPicDesc uh_pic_desc[UH_PIC_COUNT] = {
 	{ "brightness", "MI_ISP_IQ_GetBrightness", "MI_ISP_IQ_SetBrightness", 1, 72, 4, 100 },
 	{ "contrast", "MI_ISP_IQ_GetContrast", "MI_ISP_IQ_SetContrast", 1, 72, 4, 100 },
 	{ "saturation", "MI_ISP_IQ_GetSaturation", "MI_ISP_IQ_SetSaturation", 1, 392, 1, 127 },
 	{ "nr3d", "MI_ISP_IQ_GetNR3D", "MI_ISP_IQ_SetNR3D", 0, 0, 0, 1 },
 	{ "wdr", "MI_ISP_IQ_GetWDR", "MI_ISP_IQ_SetWDR", 0, 0, 0, 1 },
+	/* Night mode's black and white: MI_ISP_IQ_COLORTOGRAY_TYPE_t { MI_ISP_BOOL_e bEnable; }. */
+	{ "mono", "MI_ISP_IQ_GetColorToGray", "MI_ISP_IQ_SetColorToGray", 0, 0, 0, 1 },
 };
 
 static unsigned int get_u32(const unsigned char *buf, unsigned int off)
