@@ -43,6 +43,25 @@ EDITS = [
         '"fpv, ltr, ltr:<1-255>, uhyliant";',
     ),
     (
+        # Sound from the camera's microphone (owner, 2026-12-09: mandatory). Waybeam leaves libopus on its defaults
+        # (≈50 kbit/s, the heaviest encoder); ours: ≈24 kbit/s, in-band FEC for a lossy link, light on the CPU.
+        "src/audio_codec.c",
+        "\t\taudio_codec_opus_teardown(opus);\n\t\treturn -1;\n\t}\n\treturn 0;\n}\n",
+        "\t\taudio_codec_opus_teardown(opus);\n\t\treturn -1;\n\t}\n"
+        "\t/* FPV Uhyliant: the microphone's sound for the station (~24 kbit/s, FEC, light on the CPU). */\n"
+        "\t{\n"
+        "\t\tint (*ctl)(void *, int, ...) = (int (*)(void *, int, ...))(uintptr_t)dlsym(opus->lib,\n"
+        '\t\t\t"opus_encoder_ctl");\n'
+        "\t\tif (ctl) {\n"
+        "\t\t\tctl(opus->encoder, 4002 /* OPUS_SET_BITRATE */, (int32_t)24000);\n"
+        "\t\t\tctl(opus->encoder, 4010 /* OPUS_SET_COMPLEXITY */, (int32_t)3);\n"
+        "\t\t\tctl(opus->encoder, 4012 /* OPUS_SET_INBAND_FEC */, (int32_t)1);\n"
+        "\t\t\tctl(opus->encoder, 4014 /* OPUS_SET_PACKET_LOSS_PERC */, (int32_t)10);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\treturn 0;\n}\n",
+    ),
+    (
         "src/star6e_pipeline.c",
         "\tstar6e_luma_tap_stop(state->luma_tap);\n",
         "\tstar6e_luma_tap_stop(state->luma_tap);\n\n"
@@ -78,7 +97,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant»: added to Waybeam")
+    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning: added to Waybeam")
     return 0
 
 
