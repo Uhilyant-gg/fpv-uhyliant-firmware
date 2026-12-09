@@ -52,7 +52,7 @@
  *   key=<32 hex>  udp=5770  control=0|1|2   (2: off until the station's status request switches it on)
  *   port=/dev/ttyS2  baud=115200  protocol=msp|mavlink|crsf   (the flight controller: read on request; written
  *                                                              only with control on and the MSP questions above)
- *   failsafe=stop|hold|values  timeout_ms=500  hold_ms=1000  fs=1500,1500,1000,1500,...
+ *   failsafe=stop|hold|values  timeout_ms=500  hold_ms=3000  fs=1500,1500,1000,1500,...
  *   metrics=127.0.0.1:80  temp_cmd=ipcinfo --temp      (tests point them elsewhere)
  *   fec=0                     (spares in %, until the station asks otherwise)
  *   encoder=127.0.0.1:80      (the encoder's local HTTP API for type 3; empty = none)
@@ -106,7 +106,10 @@ enum { ST_IDLE, ST_ACTIVE, ST_HOLD, ST_FAILSAFE };
 
 static char port[128] = "";
 static int baud = 115200, mavlink = 0, crsf = 0, udp_port = 5770, failsafe = FS_STOP;
-static int timeout_ms = 500, hold_ms = 1000;
+/* hold_ms: the pilot's «Тримати останні команди» (owner 2026-12-10: typed in seconds, 3 s recommended, ≤10 s); the
+ * station also sends it in every status request (value 11), taken at once: no restart, in the air too. */
+#define HOLD_MAX_MS 10000
+static int timeout_ms = 500, hold_ms = 3000;
 static uint8_t key[KEY_LEN];
 static int have_key = 0;
 static uint16_t fs_ch[MAX_CH];
@@ -223,7 +226,7 @@ static void load_config(const char *path) {
     fclose(f);
     if (timeout_ms < 100) timeout_ms = 100;
     if (hold_ms < 0) hold_ms = 0;
-    if (hold_ms > 5000) hold_ms = 5000;
+    if (hold_ms > HOLD_MAX_MS) hold_ms = HOLD_MAX_MS;
     if (fec_pct < 0) fec_pct = 0;
     if (fec_pct > 50) fec_pct = 50;
     if (crsf) control = control_cap = 0;  /* channels go as MSP or MAVLink only */
@@ -1649,7 +1652,7 @@ static void vp_block(uint8_t *r) {
  * carries the spares for the video in % (0 = none) and (v5) bit 0 of a second value: send the flight controller's
  * data; a station that keeps its presets on the camera adds values 2…10: the preset's number, losses (×100 %),
  * uneven arrival (ms), ping (ms, 0xFFFF unknown), flags (bit 0 the figures are measured, bit 1 the video is lost)
- * and the pilot's own kbps, fps, width, height (number 11). Video presets: their table as text (up to 255 values). An encoder request
+ * and the pilot's own kbps, fps, width, height (number 11), then (value 11) the hold time in ms. Video presets: their table as text (up to 255 values). An encoder request
  * carries its path as bytes (two per value, NUL-padded). MSP questions carry the command ids. */
 static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *from, socklen_t fromlen) {
     if (n < 9 + MAC_LEN || b[0] != 'U' || b[1] != 'H' || b[2] != VERSION) { rejected++; return; }
@@ -1732,11 +1735,16 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
             if (on != control) { control = on; last_frame_ms = -1; ch_count = 0; }
         }
         if (enc_host[0]) vp_request(b + 9, count, now);
+        if (count >= 12) {
+            int h = b[9 + 22] | b[9 + 23] << 8;
+            hold_ms = h > HOLD_MAX_MS ? HOLD_MAX_MS : h;
+        }
         fc_keep(sock, now);
         /* Status (little endian): "UH" version 0x82 seq state frames(u32) rejected(u32) age_ms(u16) failsafe
          * control temp(i16, 0.1 °C) load(u16, ×100) uptime(u32 s) flags(bit 0: /metrics read, bit 1: the video
          * is watched, bit 2: spares go from the video's own port, bit 3: the encoder bridge is there, bit 4: control=2, the
-         * controls are switched by the status request) fec_pct(u8) flows(u8)
+         * controls are switched by the status request, bit 6: the hold time is taken from the status request)
+         * fec_pct(u8) flows(u8)
          * fec_data(u32) fec_spares(u32) copies(u32), (v5) fc(u8: bit 0 a port in the config, bit 1 the data go out
          * now, bit 2 the port is at another speed, bit 3 the port does not open, bit 4 MSP, bit 5 MAVLink, bit 6 CRSF)
          * fc_bytes(u32) fc_packets(u32) fc_asks(u32) fc_refused(u32), mlen(u16) then mlen bytes of /metrics lines,
@@ -1754,7 +1762,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         r[21] = t & 0xff; r[22] = t >> 8; r[23] = load_c & 0xff; r[24] = load_c >> 8;
         memcpy(r + 25, &uptime_s, 4);
         r[29] = (uint8_t)((metrics_ok ? 1 : 0) | (fec_sock >= 0 ? 2 : 0) | (fec_raw_ok ? 4 : 0) | (enc_host[0] ? 8 : 0) |
-                          (control_cap ? 16 : 0) | (enc_host[0] ? 32 : 0));
+                          (control_cap ? 16 : 0) | (enc_host[0] ? 32 : 0) | 64);
         r[30] = (uint8_t)fec_pct; r[31] = (uint8_t)fec_flows_live(now);
         memcpy(r + 32, &fec_data, 4); memcpy(r + 36, &fec_spares, 4); memcpy(r + 40, &copies, 4);
         r[44] = (uint8_t)((port[0] ? 1 : 0) | (fc_reading(now) && fc_fd >= 0 && !fc_speed_bad ? 2 : 0) |

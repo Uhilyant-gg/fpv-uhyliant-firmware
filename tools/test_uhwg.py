@@ -61,13 +61,15 @@ case "$*" in
 "link add dev wg0 type wireguard") mkdir -p "$UHWG_ROOT/sys/class/net/wg0" ;;
 "link del dev wg0") rmdir "$UHWG_ROOT/sys/class/net/wg0" 2>/dev/null || exit 1 ;;
 "-4 route show dev eth0") cat "$UHWG_ROOT/route" 2>/dev/null ;;
+"-4 route get "*) cat "$UHWG_ROOT/routeto_$4" 2>/dev/null ;;
 esac
 exit 0
 """
 
 
-# the gateway answers ARP only when the test says so; a new DHCP client only notes how it was started
-ARPING_STUB = '#!/bin/sh\n[ -e "$UHWG_ROOT/gw_answers" ]\n'
+# the gateway answers ARP only when the test says so (a host on the camera's own network: when its file is there);
+# a new DHCP client only notes how it was started
+ARPING_STUB = '#!/bin/sh\nfor a; do :; done\n[ -e "$UHWG_ROOT/arp_$a" ] || [ -e "$UHWG_ROOT/gw_answers" ]\n'
 UDHCPC_STUB = '#!/bin/sh\necho "$*" >>"$UHWG_ROOT/udhcpc.started"\n'
 
 # eth0's running DHCP client: notes the signals it gets (USR2 = give the lease back, USR1 = ask for one)
@@ -186,6 +188,33 @@ class UhwgTest(unittest.TestCase):
         self.assertEqual(self.run_uhwg("up").returncode, 0)
         self.assertEqual(self.state("listen"), "51848")
         self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+
+    def test_the_hub_next_to_the_camera_first(self):
+        """Owner's drone, 2026-12-10: the camera and the PC on one LAN, the tunnel went through the router's public
+        address (hairpin NAT). The PC's LAN address answering on the camera's own network is tried first."""
+        lan = "192.168.50.20:51847"
+        cfg = self.config(meet=False).replace("endpoint=192.0.2.1:51847\n", f"endpoint=192.0.2.1:51847\nendpoint={lan}\n")
+        self.run_uhwg("set", stdin=cfg)
+        self.put("routeto_192.0.2.1", "192.0.2.1 via 192.168.50.1 dev eth0  src 192.168.50.10")
+        self.put("routeto_192.168.50.20", "192.168.50.20 dev eth0  src 192.168.50.10")
+        # on the camera's network but nobody answers there (another LAN with the same numbers): the order kept
+        self.run_uhwg("up")
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+        self.put("arp_192.168.50.20", "")
+        self.run_uhwg("up")
+        self.assertEqual(self.state("endpoint"), lan)
+        # the rotation still reaches every address
+        seen = set()
+        for i in range(4):  # address number i tried long enough: the next one
+            (self.root / "var/run/uhwg.index").write_text(f"{i} -1000\n")
+            self.run_uhwg("watch-turn", clock=0)
+            seen.add(self.state("endpoint"))
+        self.assertEqual(seen, {lan, "192.0.2.1:51847"})
+        # the tunnel itself or a gateway between is never «next to the camera»
+        for route in ("192.168.50.20 dev wg0  src 10.47.1.0", "192.168.50.20 via 192.168.50.1 dev eth0  src 192.168.50.10"):
+            self.put("routeto_192.168.50.20", route)
+            self.run_uhwg("up")
+            self.assertEqual(self.state("endpoint"), "192.0.2.1:51847", route)
 
     def test_hub_moved_is_found_through_the_rendezvous(self):
         # The hub PC went from home to Starlink: wg.conf knows only the old address.

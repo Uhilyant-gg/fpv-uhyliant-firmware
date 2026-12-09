@@ -33,7 +33,7 @@ class CheckImage(unittest.TestCase):
         (self.target / "etc/waybeam.json").write_text(
             json.dumps(
                 {
-                    "outgoing": {"server": ""},
+                    "outgoing": {"server": "", "connectedUdp": False, "maxPayloadSize": 1360},
                     "discovery": {"enabled": False},
                     "video0": {"resilience": "uhyliant", "qpDelta": 0},
                     "audio": {"enabled": True, "codec": "opus"},
@@ -44,6 +44,7 @@ class CheckImage(unittest.TestCase):
         (self.target / "usr/share/uhyliant/waybeam-image.conf").write_text(
             "# comment\n.discovery.enabled false\n.snapshot.enabled true\n.video0.resilience \"uhyliant\"\n"
             ".video0.qpDelta 0\n.audio.enabled true\n.audio.codec \"opus\"\n"
+            ".outgoing.connectedUdp false\n.outgoing.maxPayloadSize 1360\n"
         )
         (self.target / "usr/share/uhyliant/venc-min-kbps").write_text("64\n")
         (self.target / "usr/share/uhyliant/keys").mkdir(parents=True)
@@ -145,6 +146,23 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("resilience uhyliant" in e for e in errors))
         self.assertTrue(any("preset «uhyliant»" in e for e in errors))
+
+    def test_video_fits_the_wireguard_tunnel(self):
+        """Owner's drone, 2026-12-10: no video with the WireGuard type. A connected socket kept the camera's LAN source
+        address after the station pointed the video at the tunnel live; 1400-byte payloads were split in two there."""
+        for outgoing, needle in (
+            ({"server": "", "connectedUdp": True, "maxPayloadSize": 1360}, "connectedUdp false"),
+            ({"server": "", "maxPayloadSize": 1360}, "connectedUdp false"),
+            ({"server": "", "connectedUdp": False, "maxPayloadSize": 1400}, "maxPayloadSize must be"),
+        ):
+            cfg = {"outgoing": outgoing, "video0": {"resilience": "uhyliant", "qpDelta": 0}}
+            (self.target / "etc/waybeam.json").write_text(json.dumps(cfg))
+            _, errors = self.check()
+            self.assertTrue(any(needle in e for e in errors), (outgoing, errors))
+        conf = self.target / "usr/share/uhyliant/waybeam-image.conf"
+        conf.write_text(conf.read_text().replace(".outgoing.connectedUdp false\n", ""))
+        _, errors = self.check()
+        self.assertTrue(any("must set .outgoing.connectedUdp" in e for e in errors), errors)
 
     def test_lowered_bitrate_floor_needed(self):
         """Owner, 2026-12-09: «0,5 Мбіт/с» must really be 0.5: Waybeam's 1000 kbit/s floor lowered and published."""

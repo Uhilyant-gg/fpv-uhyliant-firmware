@@ -4,7 +4,7 @@
 set -eu
 T=$1
 chmod 600 "$T/etc/shadow"
-chmod 755 "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
+chmod 755 "$T/etc/init.d/S00uhuart" "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
 	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S42uhwg" "$T/etc/init.d/S60uhuvc" "$T/etc/init.d/S03uhlastboot" "$T/etc/init.d/S04uhipv6" "$T/usr/bin/uhlastlog" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys" "$T/usr/bin/uhwg" "$T/usr/bin/uhircut" \
 	"$T/etc/init.d/S38uhmac" "$T/usr/bin/uhmac" "$T/etc/init.d/S41uhnetwatch" "$T/usr/bin/uhnetwatch" \
 	"$T/usr/share/udhcpc/default.script.d/uhwg"
@@ -27,6 +27,12 @@ grep -q '^BUILD_OPTION=uhyliant$' "$T/usr/lib/os-release"
 # The same keys, except the ones the station sets live (LIVE), go to /usr/share/uhyliant/waybeam-image.conf: S01uhforget
 # writes them into the camera's own /etc/waybeam.json once after every new image (fw#19/#20: a copy kept on the flash
 # from an older image hid audio/snapshot on, so the camera had no sound and no photo).
+# Video through the WireGuard tunnel (owner's drone, 2026-12-10: «відео так і не з’явилось» with the WireGuard type):
+# Waybeam's connected UDP socket keeps the source address its first connect() chose (the camera's LAN address) when
+# the station points it at the tunnel live; the hub drops a packet whose source is not the camera's tunnel address.
+# Unconnected (connectedUdp false), the kernel picks the source for every packet by its route. And a video packet
+# fits the tunnel whole: payload 1360 + RTP 12 + UDP/IPv4 28 = 1400 ≤ wg0's MTU 1420, the agent's spare packet
+# (+14) too; Waybeam's 1400 made every full packet two in the tunnel (a lost half = the packet lost).
 mkdir -p "$T/usr/share/uhyliant"
 python3 - "$T/etc/waybeam.json" "$T/usr/share/uhyliant/waybeam-image.conf" <<'PY'
 import json, sys
@@ -56,6 +62,8 @@ want = {
     ("audio", "channels"): 1,
     ("audio", "mute"): False,
     ("outgoing", "audioPort"): 0,
+    ("outgoing", "connectedUdp"): False,
+    ("outgoing", "maxPayloadSize"): 1360,
 }
 # Set by the station while it runs (the agent: address, quality buttons): kept as the camera has them. The address
 # is forgotten at every power-on anyway (S01uhforget). Picture settings are not in `want` at all.
