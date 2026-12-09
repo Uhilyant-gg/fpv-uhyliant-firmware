@@ -57,6 +57,7 @@
  *   fec=0                     (spares in %, until the station asks otherwise)
  *   encoder=127.0.0.1:80      (the encoder's local HTTP API for type 3; empty = none)
  *   watch=0|1                 (1: watch the outgoing video even without spares, to count its bitrate)
+ *   presets=/etc/uhpresets.conf  (where the station's video presets are kept on the camera; with encoder= only)
  *   fec_test=<udp port>  fec_to=<ipv4>:<port>   (tests only: the video comes to this port instead of being
  *                                                 watched, the spares go to fec_to over plain UDP)
  *
@@ -125,6 +126,7 @@ static int enc_port = 80, watch_always = 0;
  * the camera names their pin (uhircut's «led=N»): on at night, off by day. */
 static int ircut_pin1 = -1, ircut_pin2 = -1, irled_pin = -1;
 static char fec_to_host[64] = "";
+static char vp_path_conf[128] = "";  /* presets=<file>: where the camera keeps the station's video presets */
 static int fec_to_port = 0;
 
 static uint16_t ch[MAX_CH];
@@ -179,6 +181,7 @@ static void load_config(const char *path) {
             if (colon) { *colon = 0; enc_port = atoi(colon + 1); }
             snprintf(enc_host, sizeof enc_host, "%s", v);
         }
+        else if (!strcmp(line, "presets")) snprintf(vp_path_conf, sizeof vp_path_conf, "%s", v);
         else if (!strcmp(line, "fec_test")) fec_test_port = atoi(v);
         else if (!strcmp(line, "fec_to")) {
             char *colon = strrchr(v, ':');
@@ -654,6 +657,7 @@ static void *health_loop(void *unused) {
 #define FEC_FLOWS 4
 #define FEC_GROUP_MS 40 /* a group with no new packet this long is closed (its spares go out) */
 #define ZT_PORT 9993    /* ZeroTier's own UDP: never taken for video */
+#define AUDIO_PT 98     /* Waybeam's Opus (the microphone, in the video's own stream): never protected */
 
 static uint8_t gf_exp[512], gf_log[256], gf_mul[256][256];
 static uint32_t fec_data = 0, fec_spares = 0;
@@ -754,6 +758,8 @@ static void fec_close(fec_flow *f) {
 static void fec_packet(int v6, const uint8_t *src, const uint8_t *dst, uint16_t sport, uint16_t dport,
                        const uint8_t *rtp, int n, int64_t now) {
     if (n < 12 || n > FEC_SYM - 2 || (rtp[0] & 0xC0) != 0x80 || (rtp[1] & 0x7F) < 96) return;
+    /* The microphone's Opus (type 98) rides the video's port: no spares for it (the station takes it apart). */
+    if ((rtp[1] & 0x7F) == AUDIO_PT) return;
     int alen = v6 ? 16 : 4;
     uint16_t seq = (uint16_t)(rtp[2] << 8 | rtp[3]);
     uint32_t ts = (uint32_t)rtp[4] << 24 | rtp[5] << 16 | rtp[6] << 8 | rtp[7];
@@ -1027,14 +1033,403 @@ static int state_at(int64_t now) {
     return ST_FAILSAFE;
 }
 
-/* Packet: "UH" version type(1 = channels, 2 = status, 3 = encoder request, 4 = MSP questions) seq(u32 LE) count(u8)
- * count*u16 LE, then HMAC-SHA256(key, everything before) cut to 16 bytes. A status request carries the spares for
- * the video in % (0 = none) and (v5) bit 0 of a second value: send the flight controller's data. An encoder request
+/* ---- video presets and «Авто» on the camera (owner, 2026-12-09, roadmap items 5 and 6) ---------------------------
+ * The station's nine presets and the limits of «Авто» are kept here (presets=/etc/uhpresets.conf, survives a
+ * reboot); the station sends the table (type 5, text, only when the status answer shows another id) and then only
+ * the number of the preset in every status request (2×/s: a lost request changes nothing, the next one says the
+ * same). The camera applies the whole preset to its encoder (Waybeam's local API) by itself. «Авто» (number 1) runs
+ * here, once a second, on the station's figures of the last second (losses, uneven arrival, ping: only the station
+ * sees them), which come in the same status requests; the rules are the station's old ones (video_presets.py
+ * AutoRegulator). When no status request came for LINK_OUT_MS (owner «1 А, 2 Б»): «Авто» goes to its lowest bitrate
+ * and climbs back the usual way once the figures come again; a preset chosen by hand is lowered the same way and
+ * comes back at once. The spares (FEC) take their share out of the preset's bitrate here too (never on top). The
+ * picture size never changes in «Авто» (no pause in the video). Table text, one line each:
+ *   id=<8 hex>   lim=<minKbps> <maxKbps> <minFps> <maxFps> <maxDelayMs> <reaction 0 slow|1 normal|2 fast>
+ *   <key 2…9, 0>=<W>x<H> <fps> <kbps>                                                                          */
+#define VP_FIRST 2
+#define VP_OWN 11       /* number 11: the pilot's own values (in the status request) */
+#define VP_LINK_OUT_MS 1500
+#define VP_TABLE_MAX 600
+#define VP_KBPS_CAP 12288
+#define VP_FPS_HIGH_FROM 4096 /* below: 30 frames look better than 60 (the station's quality bench) */
+#define VP_LOW_LINK_FPS 30
+#define VP_SHARE_MAX 35  /* % of the bitrate the spares take at most */
+
+typedef struct { int ok, w, h, fps, kbps; } vpreset;
+static pthread_mutex_t vp_lock = PTHREAD_MUTEX_INITIALIZER;
+static char vp_path[128] = "/etc/uhpresets.conf";
+static vpreset vp_slots[VP_OWN + 1];
+static uint32_t vp_id = 0;
+static int lim_min_k = 512, lim_max_k = 6144, lim_min_f = 10, lim_max_f = 60, lim_delay = 150, lim_react = 1;
+static char vp_text[VP_TABLE_MAX + 1];
+static int vp_dirty = 0;              /* a new table to be written to vp_path */
+static int vp_sel = 0;                /* 0 nothing, 1 «Авто», 2…10 the keys 2…9 and 0, 11 the pilot's own values */
+static int64_t vp_heard_ms = -1;      /* the last status request with the presets block */
+static int rep_loss100 = 0, rep_jitter = 0, rep_ping = -1, rep_valid = 0, rep_lost = 0;
+static uint32_t rep_count = 0;        /* status requests with the block, ever (a new second of figures) */
+/* What the encoder holds (as the agent set or read it), the pilot's bitrate before the spares' share. */
+static int ap_known = 0, ap_w = 0, ap_h = 0, ap_fps = 0, ap_kbps = 0, ap_enc = 0, ap_failed = 0, vp_out = 0;
+static int share_pct = 0;
+/* «Авто»: its bitrate/frames, the reason of its last step (codes the station turns into words), the trend. */
+static int au_on = 0, au_kbps = 0, au_fps = 0, au_bad = 0, au_good = 0, au_reason = 0, au_why = 0, au_trend = 0;
+enum { AR_NONE, AR_START, AR_DOWN, AR_LOWEST, AR_UP, AR_TOP, AR_LIMITS, AR_NO_STATION };
+
+static int vp_parse(const char *text, vpreset *slots, uint32_t *id, int *lim) {
+    char buf[VP_TABLE_MAX + 1], *save = NULL;
+    int got_id = 0;
+    snprintf(buf, sizeof buf, "%s", text);
+    memset(slots, 0, sizeof(vpreset) * (VP_OWN + 1));
+    for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        int a, b, c, d, e, f;
+        unsigned u;
+        if (sscanf(line, "id=%8x", &u) == 1) { *id = u; got_id = 1; }
+        else if (sscanf(line, "lim=%d %d %d %d %d %d", &a, &b, &c, &d, &e, &f) == 6) {
+            if (a < 100 || b > VP_KBPS_CAP || a > b || c < 5 || d > 120 || c > d || e < 30 || e > 1000 || f < 0 || f > 2)
+                return -1;
+            lim[0] = a; lim[1] = b; lim[2] = c; lim[3] = d; lim[4] = e; lim[5] = f;
+        } else if (line[0] >= '0' && line[0] <= '9' && line[1] == '=' &&
+                   sscanf(line + 2, "%dx%d %d %d", &a, &b, &c, &d) == 4) {
+            int slot = line[0] == '0' ? 10 : line[0] - '0';
+            if (slot < VP_FIRST || a < 160 || a > 3840 || b < 120 || b > 2160 || c < 1 || c > 120 || d < 100 || d > 50000)
+                return -1;
+            slots[slot] = (vpreset){1, a, b, c, d};
+        }
+    }
+    return got_id ? 0 : -1;
+}
+
+/* A table from the station (type 5) or the file: taken only whole and valid. */
+static int vp_take(const char *text, int from_station) {
+    vpreset slots[VP_OWN + 1];
+    uint32_t id = 0;
+    int lim[6] = {lim_min_k, lim_max_k, lim_min_f, lim_max_f, lim_delay, lim_react};
+    if (vp_parse(text, slots, &id, lim) < 0) return -1;
+    pthread_mutex_lock(&vp_lock);
+    vpreset own = vp_slots[VP_OWN];
+    memcpy(vp_slots, slots, sizeof slots);
+    vp_slots[VP_OWN] = own;
+    vp_id = id;
+    lim_min_k = lim[0]; lim_max_k = lim[1]; lim_min_f = lim[2]; lim_max_f = lim[3]; lim_delay = lim[4]; lim_react = lim[5];
+    if (from_station) { snprintf(vp_text, sizeof vp_text, "%s", text); vp_dirty = 1; }
+    pthread_mutex_unlock(&vp_lock);
+    return 0;
+}
+
+static void vp_load(void) {
+    char text[VP_TABLE_MAX + 1];
+    FILE *f = fopen(vp_path, "r");
+    if (!f) return;
+    size_t n = fread(text, 1, VP_TABLE_MAX, f);
+    fclose(f);
+    text[n] = 0;
+    vp_take(text, 0);
+}
+
+/* Written whole or not at all (a power cut while writing leaves the old table). */
+static void vp_save(const char *text) {
+    char tmp[160];
+    snprintf(tmp, sizeof tmp, "%s.new", vp_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    int ok = fputs(text, f) >= 0;
+    ok = fflush(f) == 0 && ok;
+    fsync(fileno(f));
+    ok = fclose(f) == 0 && ok;
+    if (ok) rename(tmp, vp_path);
+    else unlink(tmp);
+}
+
+static int enc_set(const char *key, const char *value) {
+    static char buf[2048];
+    char path[ENC_PATH_MAX + 1], *body;
+    snprintf(path, sizeof path, "/api/v1/set?%s=%s", key, value);
+    int status = http_get(enc_host, enc_port, path, buf, sizeof buf, 2000, &body);
+    return status >= 200 && status < 300;
+}
+
+/* What the encoder runs with now (the agent's first look: it may have been started again in flight). */
+static int enc_get(const char *key, char *out, size_t cap) {
+    static char buf[2048];
+    char path[ENC_PATH_MAX + 1], *body;
+    snprintf(path, sizeof path, "/api/v1/get?%s", key);
+    if (http_get(enc_host, enc_port, path, buf, sizeof buf, 2000, &body) != 200) return -1;
+    char *v = strstr(body, "\"value\"");
+    if (!v || !(v = strchr(v, ':'))) return -1;
+    v++;
+    while (*v == ' ' || *v == '"') v++;
+    size_t n = strcspn(v, "\",}");
+    if (!n || n >= cap) return -1;
+    memcpy(out, v, n);
+    out[n] = 0;
+    return 0;
+}
+
+static void vp_read_encoder(void) {
+    char v[32];
+    int w = 0, h = 0;
+    if (enc_get("video0.size", v, sizeof v) || sscanf(v, "%dx%d", &w, &h) != 2) return;
+    if (enc_get("video0.fps", v, sizeof v)) return;
+    int fps = atoi(v);
+    if (enc_get("video0.bitrate", v, sizeof v)) return;
+    int kbps = atoi(v);
+    if (w <= 0 || h <= 0 || fps <= 0 || kbps <= 0) return;
+    ap_w = w; ap_h = h; ap_fps = fps; ap_kbps = ap_enc = kbps; ap_known = 1;
+}
+
+static const int fps_steps[] = {5, 10, 15, 20, 25, 30, 45, 60, 90, 120};
+#define FPS_STEPS_N ((int)(sizeof fps_steps / sizeof fps_steps[0]))
+
+/* The most frames worth sending at this bitrate (the sensor: 1080p up to 60). */
+static int fps_cap_for(int w) { return w >= 1920 ? 60 : 120; }
+static int fps_ceiling(int kbps, int low, int high) {
+    if (kbps >= VP_FPS_HIGH_FROM) return high;
+    int c = low > VP_LOW_LINK_FPS ? low : VP_LOW_LINK_FPS;
+    return c < high ? c : high;
+}
+static int round64(double kbps) { return (int)((kbps / 64.0) + 0.5) * 64; }
+
+static void au_start(int kbps, int fps, int w) {
+    int high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP, fhigh = lim_max_f < fps_cap_for(w) ? lim_max_f : fps_cap_for(w);
+    if (kbps <= 0) kbps = (lim_min_k + high) / 2;
+    if (kbps < lim_min_k) kbps = lim_min_k;
+    if (kbps > high) kbps = high;
+    au_kbps = round64(kbps);
+    if (fps <= 0) fps = lim_max_f;
+    if (fps < lim_min_f) fps = lim_min_f;
+    int c = fps_ceiling(au_kbps, lim_min_f, fhigh);
+    au_fps = fps < c ? fps : c;
+    au_bad = au_good = 0;
+    au_reason = AR_START; au_why = 0; au_trend = 0;
+    au_on = 1;
+}
+
+/* One second of «Авто» on the station's figures (the station's AutoRegulator.update, without the GOP: our camera runs
+ * intra refresh, its GOP is never set). */
+static void au_second(int w) {
+    static const int react[3][2] = {{4, 20}, {2, 10}, {1, 5}};
+    static const double down_k[3] = {0.85, 0.75, 0.65}, up_k[3] = {1.05, 1.10, 1.15};
+    int r = lim_react < 0 || lim_react > 2 ? 1 : lim_react;
+    int low = lim_min_k, high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP;
+    int flow = lim_min_f, fhigh = lim_max_f < fps_cap_for(w) ? lim_max_f : fps_cap_for(w);
+    if (rep_lost) { au_bad = au_good = 0; return; }  /* the video is lost: the cause is elsewhere */
+    int why = (rep_ping >= 0 && rep_ping > lim_delay ? 1 : 0) | (rep_loss100 >= 200 ? 2 : 0) | (rep_jitter >= 30 ? 4 : 0);
+    int good = !why && rep_loss100 < 50 && rep_jitter < 15 && (rep_ping < 0 || rep_ping * 10 < lim_delay * 8);
+    au_bad = why ? au_bad + 1 : 0;
+    au_good = good ? au_good + 1 : 0;
+    /* The pilot may have moved the limits: inside them at once. */
+    int k0 = au_kbps, f0 = au_fps;
+    if (au_kbps < low) au_kbps = low;
+    if (au_kbps > high) au_kbps = high;
+    if (au_fps < flow) au_fps = flow;
+    if (au_fps > fhigh) au_fps = fhigh;
+    if (au_kbps != k0 || au_fps != f0) { au_reason = AR_LIMITS; au_why = 0; au_trend = 0; }
+    if (au_bad >= react[r][0]) {
+        au_bad = 0;
+        int before_k = au_kbps, before_f = au_fps;
+        int stepped = round64(au_kbps * down_k[r]);
+        if (stepped >= au_kbps) stepped = (au_kbps - 1) / 64 * 64;
+        stepped = au_kbps > low ? (stepped > low ? stepped : low) : au_kbps;
+        if (stepped < au_kbps) {
+            au_kbps = stepped;
+            int c = fps_ceiling(au_kbps, flow, fhigh);
+            if (au_fps > c) au_fps = c;
+        } else if (au_fps > flow) {
+            int next = flow;
+            for (int i = 0; i < FPS_STEPS_N; i++)
+                if (fps_steps[i] < au_fps && fps_steps[i] >= flow) next = fps_steps[i];
+            au_fps = next;
+        }
+        au_why = why; au_trend = 1;
+        au_reason = (au_kbps != before_k || au_fps != before_f) ? AR_DOWN : AR_LOWEST;
+    } else if (au_good >= react[r][1]) {
+        au_good = 0;
+        int before_k = au_kbps, before_f = au_fps;
+        int c = fps_ceiling(au_kbps, flow, fhigh);
+        if (au_fps < c) {
+            int next = c;
+            for (int i = FPS_STEPS_N - 1; i >= 0; i--)
+                if (fps_steps[i] > au_fps && fps_steps[i] <= c) next = fps_steps[i];
+            au_fps = next;
+        } else if (au_kbps < high) {
+            int stepped = round64(au_kbps * up_k[r]);
+            if (stepped <= au_kbps) stepped = au_kbps / 64 * 64 + 64;
+            au_kbps = stepped < high ? stepped : high;
+        }
+        au_why = 0;
+        if (au_kbps != before_k || au_fps != before_f) { au_reason = AR_UP; au_trend = 2; }
+        else { au_reason = AR_TOP; au_trend = 0; }
+    }
+}
+
+/* The spares' real share of what the camera sends (a frame of few packets gets relatively more), in %. */
+static int vp_share(void) {
+    static uint32_t last_d = 0, last_s = 0;
+    static int share = 0;
+    uint32_t d = fec_data, s = fec_spares;
+    int want = 0;
+    if (fec_pct > 0 && fec_sock >= 0) {
+        uint32_t dd = d - last_d, ds = s - last_s;
+        want = dd + ds >= 50 ? (int)(ds * 100 / (dd + ds)) : fec_pct;
+        if (want > VP_SHARE_MAX) want = VP_SHARE_MAX;
+    }
+    last_d = d; last_s = s;
+    /* A small change is not worth a request to the encoder; back to none at once. */
+    if (abs(want - share) >= 3 || (want == 0 && share > 0)) share = want;
+    return share;
+}
+
+static void *vp_loop(void *unused) {
+    (void)unused;
+    int64_t next_second = 0;
+    uint32_t seen = 0;
+    int was_sel = 0;
+    int64_t read_ms = -10000;
+    for (;;) {
+        usleep(100 * 1000);
+        int64_t now = now_ms();
+        pthread_mutex_lock(&vp_lock);
+        if (vp_dirty) {
+            char text[VP_TABLE_MAX + 1];
+            memcpy(text, vp_text, sizeof text);
+            vp_dirty = 0;
+            pthread_mutex_unlock(&vp_lock);
+            vp_save(text);
+            pthread_mutex_lock(&vp_lock);
+        }
+        int sel = vp_sel, out = vp_heard_ms >= 0 && now - vp_heard_ms > VP_LINK_OUT_MS;
+        if (vp_heard_ms < 0 || sel == 0 || !enc_host[0]) {
+            pthread_mutex_unlock(&vp_lock);
+            continue;
+        }
+        pthread_mutex_unlock(&vp_lock);
+        if (!ap_known && now - read_ms > 5000) { read_ms = now; vp_read_encoder(); }
+        pthread_mutex_lock(&vp_lock);
+        int second = now >= next_second;
+        if (second) next_second = now + 1000;
+        int w = 0, h = 0, fps = 0, kbps = 0;
+        if (sel == 1) {
+            if (!au_on || was_sel != 1) au_start(ap_known ? ap_kbps : 0, ap_known ? ap_fps : 0, ap_w);
+            int fhigh = lim_max_f < fps_cap_for(ap_w) ? lim_max_f : fps_cap_for(ap_w);
+            if (out) {
+                /* No station (owner «1 А»): the lowest bitrate at once, climbing back the usual way later. */
+                if (au_kbps != lim_min_k || au_reason != AR_NO_STATION) {
+                    au_kbps = lim_min_k;
+                    int c = fps_ceiling(au_kbps, lim_min_f, fhigh);
+                    if (au_fps > c) au_fps = c;
+                    au_reason = AR_NO_STATION; au_why = 0; au_trend = 1; au_bad = au_good = 0;
+                }
+            } else if (au_reason == AR_NO_STATION) {
+                au_reason = AR_NONE;  /* heard again: climbs back from the lowest the usual way */
+                au_trend = 0;
+            }
+            if (!out && second && rep_valid && rep_count != seen) {
+                seen = rep_count;
+                au_second(ap_w);
+            }
+            kbps = au_kbps; fps = au_fps;  /* the picture size stays */
+        } else {
+            au_on = 0;
+            vpreset p = vp_slots[sel];
+            if (p.ok) {
+                w = p.w; h = p.h; fps = p.fps; kbps = p.kbps;
+                if (out && kbps > lim_min_k) {
+                    /* No station (owner «2 Б»): the preset is lowered too and comes back as soon as it is heard. */
+                    kbps = lim_min_k;
+                    int c = fps_ceiling(kbps, lim_min_f, fps < fps_cap_for(w) ? fps : fps_cap_for(w));
+                    if (fps > c) fps = c;
+                }
+            }
+        }
+        was_sel = sel;
+        vp_out = out;
+        pthread_mutex_unlock(&vp_lock);
+        if (!kbps) continue;  /* an empty slot: the encoder keeps what it has */
+        if (second) share_pct = vp_share();
+        int enc = (int)((int64_t)kbps * (100 - share_pct) / 100);
+        int least = kbps < 256 ? kbps : 256;
+        if (enc < least) enc = least;
+        char v[32];
+        int ok = 1, idr = 0;
+        if (w && h && (!ap_known || w != ap_w || h != ap_h)) {
+            snprintf(v, sizeof v, "%dx%d", w, h);
+            if (enc_set("video0.size", v)) { ap_w = w; ap_h = h; idr = 1; } else ok = 0;
+        }
+        if (ok && fps && (!ap_known || fps != ap_fps)) {
+            snprintf(v, sizeof v, "%d", fps);
+            if (enc_set("video0.fps", v)) { ap_fps = fps; idr = 1; } else ok = 0;
+        }
+        if (ok && (!ap_known || enc != ap_enc)) {
+            snprintf(v, sizeof v, "%d", enc);
+            if (enc_set("video0.bitrate", v)) ap_enc = enc; else ok = 0;
+        }
+        if (ok) {
+            ap_kbps = kbps;
+            ap_known = 1;
+            if (idr) {
+                char *body;
+                static char buf[512];
+                http_get(enc_host, enc_port, "/request/idr", buf, sizeof buf, 1000, &body);
+            }
+        }
+        ap_failed = !ok;
+        if (!ok) usleep(900 * 1000);  /* the encoder did not take it: tried again a second later */
+    }
+    return NULL;
+}
+
+/* The presets block of a status request (values 2…10), from a station that keeps its presets on the camera. */
+static void vp_request(const uint8_t *v, int count, int64_t now) {
+    if (count < 11) return;
+    int sel = v[4] | v[5] << 8;
+    if (sel > VP_OWN) return;
+    int loss = v[6] | v[7] << 8, jitter = v[8] | v[9] << 8, ping = v[10] | v[11] << 8, flags = v[12] | v[13] << 8;
+    int kbps = v[14] | v[15] << 8, fps = v[16] | v[17] << 8, w = v[18] | v[19] << 8, h = v[20] | v[21] << 8;
+    pthread_mutex_lock(&vp_lock);
+    vp_sel = sel;
+    vp_heard_ms = now;
+    rep_valid = flags & 1;
+    rep_lost = (flags & 2) != 0;
+    if (rep_valid) {
+        rep_loss100 = loss; rep_jitter = jitter; rep_ping = ping == 0xFFFF ? -1 : ping;
+        rep_count++;
+    }
+    if (sel == VP_OWN)
+        vp_slots[VP_OWN] = (vpreset){kbps >= 100 && fps >= 1 && fps <= 120 && w >= 160 && h >= 120, w, h, fps, kbps};
+    pthread_mutex_unlock(&vp_lock);
+}
+
+/* The block in the status answer (little endian, after the /metrics lines): table id(u32) number(u8) flags(u8: bit 0
+ * the encoder's values known, bit 1 no station for a while, bit 2 the encoder refused the last change) width(u16)
+ * height(u16) fps(u8) kbps(u16, the pilot's, before the spares) enc_kbps(u16) share(u8 %) reason(u8) why(u8: bit 0
+ * ping, bit 1 losses, bit 2 uneven) trend(u8: 1 down, 2 up). */
+#define VP_BLOCK 19
+static void vp_block(uint8_t *r) {
+    pthread_mutex_lock(&vp_lock);
+    memcpy(r, &vp_id, 4);
+    r[4] = (uint8_t)vp_sel;
+    r[5] = (uint8_t)((ap_known ? 1 : 0) | (vp_out ? 2 : 0) | (ap_failed ? 4 : 0));
+    r[6] = ap_w & 0xff; r[7] = ap_w >> 8; r[8] = ap_h & 0xff; r[9] = ap_h >> 8;
+    r[10] = (uint8_t)ap_fps;
+    r[11] = ap_kbps & 0xff; r[12] = (ap_kbps >> 8) & 0xff;
+    r[13] = ap_enc & 0xff; r[14] = (ap_enc >> 8) & 0xff;
+    r[15] = (uint8_t)share_pct;
+    r[16] = (uint8_t)(vp_sel == 1 ? au_reason : 0);
+    r[17] = (uint8_t)(vp_sel == 1 ? au_why : 0);
+    r[18] = (uint8_t)(vp_sel == 1 ? au_trend : 0);
+    pthread_mutex_unlock(&vp_lock);
+}
+
+/* Packet: "UH" version type(1 = channels, 2 = status, 3 = encoder request, 4 = MSP questions, 5 = video presets)
+ * seq(u32 LE) count(u8) count*u16 LE, then HMAC-SHA256(key, everything before) cut to 16 bytes. A status request
+ * carries the spares for the video in % (0 = none) and (v5) bit 0 of a second value: send the flight controller's
+ * data; a station that keeps its presets on the camera adds values 2…10: the preset's number, losses (×100 %),
+ * uneven arrival (ms), ping (ms, 0xFFFF unknown), flags (bit 0 the figures are measured, bit 1 the video is lost)
+ * and the pilot's own kbps, fps, width, height (number 11). Video presets: their table as text (up to 255 values). An encoder request
  * carries its path as bytes (two per value, NUL-padded). MSP questions carry the command ids. */
 static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *from, socklen_t fromlen) {
     if (n < 9 + MAC_LEN || b[0] != 'U' || b[1] != 'H' || b[2] != VERSION) { rejected++; return; }
     int count = b[8];
-    if (count > 32 || n != 9 + 2 * count + MAC_LEN || !tag_ok(b, (size_t)(n - MAC_LEN), b + n - MAC_LEN)) {
+    if ((count > 32 && b[3] != 5) || n != 9 + 2 * count + MAC_LEN || !tag_ok(b, (size_t)(n - MAC_LEN), b + n - MAC_LEN)) {
         rejected++;
         return;
     }
@@ -1047,7 +1442,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         rejected++;
         return;
     }
-    if (b[3] < 1 || b[3] > 4) { rejected++; return; }
+    if (b[3] < 1 || b[3] > 5) { rejected++; return; }
     last_seq = seq;
     memcpy(last_tag, b + n - MAC_LEN, MAC_LEN);
     if (b[3] == 3) {
@@ -1080,6 +1475,15 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         fc_ask(b + 9, count, now);
         return;
     }
+    if (b[3] == 5) {
+        /* The station's video presets (text, NUL-padded): kept on the camera, the status answer says its id. */
+        char text[VP_TABLE_MAX + 1];
+        size_t len = (size_t)count * 2 > VP_TABLE_MAX ? VP_TABLE_MAX : (size_t)count * 2;
+        memcpy(text, b + 9, len);
+        text[len] = 0;
+        if (enc_host[0] && vp_take(text, 1) < 0) rejected++;
+        return;
+    }
     if (b[3] == 1) {
         if (control_cap && !control) return;  /* switched off (control=2): not taken, nothing goes to the FC */
         ch_count = count > MAX_CH ? MAX_CH : count;
@@ -1102,6 +1506,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
             int on = count >= 2 && (b[11] & 2);
             if (on != control) { control = on; last_frame_ms = -1; ch_count = 0; }
         }
+        if (enc_host[0]) vp_request(b + 9, count, now);
         fc_keep(sock, now);
         /* Status (little endian): "UH" version 0x82 seq state frames(u32) rejected(u32) age_ms(u16) failsafe
          * control temp(i16, 0.1 °C) load(u16, ×100) uptime(u32 s) flags(bit 0: /metrics read, bit 1: the video
@@ -1111,7 +1516,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
          * now, bit 2 the port is at another speed, bit 3 the port does not open, bit 4 MSP, bit 5 MAVLink, bit 6 CRSF)
          * fc_bytes(u32) fc_packets(u32) fc_asks(u32) fc_refused(u32), mlen(u16) then mlen bytes of /metrics lines,
          * then the tag. */
-        uint8_t r[63 + METRICS_MAX + MAC_LEN], tag[32];
+        uint8_t r[63 + METRICS_MAX + VP_BLOCK + MAC_LEN], tag[32];
         int64_t age = last_frame_ms < 0 ? 0xFFFF : now - last_frame_ms;
         r[0] = 'U'; r[1] = 'H'; r[2] = VERSION; r[3] = 0x82;
         memcpy(r + 4, b + 4, 4);
@@ -1124,7 +1529,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         r[21] = t & 0xff; r[22] = t >> 8; r[23] = load_c & 0xff; r[24] = load_c >> 8;
         memcpy(r + 25, &uptime_s, 4);
         r[29] = (uint8_t)((metrics_ok ? 1 : 0) | (fec_sock >= 0 ? 2 : 0) | (fec_raw_ok ? 4 : 0) | (enc_host[0] ? 8 : 0) |
-                          (control_cap ? 16 : 0));
+                          (control_cap ? 16 : 0) | (enc_host[0] ? 32 : 0));
         r[30] = (uint8_t)fec_pct; r[31] = (uint8_t)fec_flows_live(now);
         memcpy(r + 32, &fec_data, 4); memcpy(r + 36, &fec_spares, 4); memcpy(r + 40, &copies, 4);
         r[44] = (uint8_t)((port[0] ? 1 : 0) | (fc_reading(now) && fc_fd >= 0 && !fc_speed_bad ? 2 : 0) |
@@ -1135,9 +1540,11 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         r[61] = mlen & 0xff; r[62] = mlen >> 8;
         memcpy(r + 63, metrics_text, mlen);
         pthread_mutex_unlock(&health_lock);
-        hmac_sha256(r, 63 + mlen, tag);
-        memcpy(r + 63 + mlen, tag, MAC_LEN);
-        sendto(sock, r, 63 + mlen + MAC_LEN, 0, (struct sockaddr *)from, fromlen);
+        size_t len = 63 + mlen;
+        if (enc_host[0]) { vp_block(r + len); len += VP_BLOCK; }  /* (bit 5) the video presets on the camera */
+        hmac_sha256(r, len, tag);
+        memcpy(r + len, tag, MAC_LEN);
+        sendto(sock, r, len + MAC_LEN, 0, (struct sockaddr *)from, fromlen);
         (void)sent;
     }
 }
@@ -1149,6 +1556,12 @@ int main(int argc, char **argv) {
     pthread_create(&health, NULL, health_loop, NULL);
     pthread_t encoder;
     pthread_create(&encoder, NULL, enc_loop, NULL);
+    if (vp_path_conf[0]) snprintf(vp_path, sizeof vp_path, "%s", vp_path_conf);
+    if (enc_host[0]) {
+        vp_load();
+        pthread_t presets;
+        pthread_create(&presets, NULL, vp_loop, NULL);
+    }
     /* IPv6 and IPv4 on one socket (ZeroTier gives IPv6); plain IPv4 where the kernel has no IPv6. */
     int sock = socket(AF_INET6, SOCK_DGRAM, 0);
     if (sock >= 0) {
@@ -1191,7 +1604,7 @@ int main(int argc, char **argv) {
         }
         if (select(top + 1, &rd, NULL, NULL, &tv) > 0) {
             if (FD_ISSET(sock, &rd)) {
-                uint8_t b[128];
+                uint8_t b[9 + 2 * 255 + MAC_LEN];
                 struct sockaddr_storage from;
                 socklen_t fl = sizeof from;
                 int n = (int)recvfrom(sock, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
