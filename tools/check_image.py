@@ -50,7 +50,19 @@ REQUIRED = [
 ]
 # Waybeam keys every image must set again after an update (S01uhforget, waybeam-image.conf), and the ones it must
 # leave to the station (set live).
-IMAGE_KEYS = [".audio.enabled", ".snapshot.enabled", ".video0.resilience", ".video0.qpDelta", ".discovery.enabled"]
+IMAGE_KEYS = [
+    ".audio.enabled",
+    ".snapshot.enabled",
+    ".video0.resilience",
+    ".video0.qpDelta",
+    ".discovery.enabled",
+    ".outgoing.connectedUdp",
+    ".outgoing.maxPayloadSize",
+]
+# A video packet whole inside the WireGuard tunnel (MTU 1420): payload + RTP 12 + UDP/IPv4 28, and the agent's spare
+# packet 14 more (its header 12 + the packet's length 2).
+TUNNEL_MTU = 1420
+MAX_PAYLOAD = TUNNEL_MTU - 12 - 28 - 14
 LIVE_KEYS = [".outgoing.enabled", ".outgoing.server", ".video0.size", ".video0.fps", ".video0.bitrate"]
 # The last log across a reset (S03uhlastboot): pstore/ramoops and SigmaStar's reset reason, modules on the rootfs.
 LASTBOOT_MODULES = ["fs/pstore/pstore.ko", "fs/pstore/ramoops.ko", "drivers/sstar/rebootstate/reboot_state.ko"]
@@ -156,6 +168,15 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         video0 = waybeam.get("video0", {})
         if video0.get("resilience") != "uhyliant" or video0.get("qpDelta") != 0:
             errors.append("waybeam.json must run intra refresh (resilience uhyliant, qpDelta 0): no 1 Hz stutter")
+        outgoing = waybeam.get("outgoing", {})
+        if outgoing.get("connectedUdp") is not False:
+            errors.append(
+                "waybeam.json must send unconnected (outgoing.connectedUdp false): a connected socket keeps the LAN"
+                " source address when the station points the video at the WireGuard tunnel, and the hub drops it"
+            )
+        payload = outgoing.get("maxPayloadSize")
+        if not isinstance(payload, int) or not 576 <= payload <= MAX_PAYLOAD:
+            errors.append(f"waybeam.json outgoing.maxPayloadSize must be 576..{MAX_PAYLOAD}: whole inside the tunnel")
         errors += check_image_conf(target, waybeam)
         # Low bitrates (owner, 2026-12-09: «0,5 Мбіт/с» sent 1.0-1.2): Waybeam's floor lowered, and published for the agent.
         floor = target / "usr/share/uhyliant/venc-min-kbps"
