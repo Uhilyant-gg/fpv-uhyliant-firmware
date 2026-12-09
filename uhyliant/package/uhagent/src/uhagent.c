@@ -1151,10 +1151,12 @@ static int state_at(int64_t now) {
  * below each bitrate at most that many frames — 720p in motion holds 100 kbit/s only at ≤10 frames, ~200 at 15,
  * 30 frames from ~0.4 Mbit/s, 60 from 4. «Авто» never lowers the bitrate without lowering the frames. */
 static const int fps_for_kbps_tab[][2] = {{200, 10}, {400, 15}, {VP_FPS_HIGH_FROM, 30}};
-/* Below this the encoder may use its highest QP (51; the driver's own is 48): at 100-500 kbit/s a 48 ceiling makes
- * it overshoot the bitrate up to 2-4 times in motion (the bench). Above it the driver's default again (0). */
+/* Below this the encoder may use its highest QP. The SSC30KQ's driver (mhal.ko, CBR) takes QP only in [12, 48]: 51
+ * was refused on the real camera («Cbr invalid QP set. u32MaxQp=51 … QP range=[12 48]», «Тести 2.1.2»), the whole RC
+ * write with it, and Waybeam kept 51 in waybeam.json. 48 is the top it takes. Above VP_LOW_QP_BELOW the driver's
+ * default again (0); the first pass writes either, so a 51 left by an older agent is replaced at once. */
 #define VP_LOW_QP_BELOW 512
-#define VP_LOW_MAX_QP 51
+#define VP_LOW_MAX_QP 48
 #define VP_SHARE_MAX 35  /* % of the bitrate the spares take at most */
 /* Waybeam's own floor (VENC_BITRATE_MIN_KBPS in include/venc_config.h): any video0.bitrate below it is clamped up
  * to it inside the encoder while /api/v1/get and waybeam.json keep the number asked for (drone test 2026-12-09:
@@ -1179,6 +1181,13 @@ static int rep_loss100 = 0, rep_jitter = 0, rep_ping = -1, rep_valid = 0, rep_lo
 static uint32_t rep_count = 0;        /* status requests with the block, ever (a new second of figures) */
 /* What the encoder holds (as the agent set or read it), the pilot's bitrate before the spares' share. */
 static int ap_known = 0, ap_w = 0, ap_h = 0, ap_fps = 0, ap_kbps = 0, ap_enc = 0, ap_failed = 0, vp_out = 0;
+/* The picture size Waybeam runs with is known (read from it, or set by us). video0.size is NOT one of Waybeam's live
+ * keys: every write of it, even of the same size, makes Waybeam start itself again (fork+exec), and a restart can
+ * wedge the camera's MI pipeline (vpe/vif/venc in D state → watchdog reset; seen 2026-12-09 on the SSC30KQ, and
+ * Waybeam's own CRASH_LOG.md). So the size is written only when it is known AND differs; while unknown (Waybeam
+ * still starting, its API not up) the agent reads it first and never writes it blind — that used to loop: size
+ * written (restart) → the next write fails during the restart → nothing «known» → size written again. */
+static int ap_size_known = 0;
 static int ap_qp = -1;  /* video0.max_qp as the agent set it (-1 not yet) */
 static int share_pct = 0;
 /* «Авто»: its bitrate/frames, the reason of its last step (codes the station turns into words), the trend. */
@@ -1345,7 +1354,8 @@ static void vp_read_encoder(void) {
     char v[32];
     vp_read_floor();
     int w = 0, h = 0;
-    if (enc_get("video0.size", v, sizeof v) || sscanf(v, "%dx%d", &w, &h) != 2) return;
+    if (enc_get("video0.size", v, sizeof v) || sscanf(v, "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0) return;
+    ap_w = w; ap_h = h; ap_size_known = 1;
     if (enc_get("video0.fps", v, sizeof v)) return;
     int fps = atoi(v);
     if (enc_get("video0.bitrate", v, sizeof v)) return;
@@ -1491,7 +1501,7 @@ static void *vp_loop(void *unused) {
             continue;
         }
         pthread_mutex_unlock(&vp_lock);
-        if (!ap_known && now - read_ms > 5000) { read_ms = now; vp_read_encoder(); }
+        if ((!ap_known || !ap_size_known) && now - read_ms > 5000) { read_ms = now; vp_read_encoder(); }
         pthread_mutex_lock(&vp_lock);
         int second = now >= next_second;
         if (second) next_second = now + 1000;
@@ -1545,7 +1555,8 @@ static void *vp_loop(void *unused) {
         if (enc < vp_floor) enc = vp_floor;  /* the encoder gives no less (see VP_ENC_FLOOR_OLD) */
         char v[32];
         int ok = 1, idr = 0;
-        if (w && h && (!ap_known || w != ap_w || h != ap_h)) {
+        if (w && h && ap_size_known && (w != ap_w || h != ap_h)) {
+            /* Waybeam restarts itself to take it (see ap_size_known): kept as set even if what follows fails meanwhile. */
             snprintf(v, sizeof v, "%dx%d", w, h);
             if (enc_set("video0.size", v)) { ap_w = w; ap_h = h; idr = 1; } else ok = 0;
         }
