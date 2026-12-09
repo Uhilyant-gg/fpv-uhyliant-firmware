@@ -31,6 +31,7 @@ REQUIRED = [
     "usr/bin/uhagent",
     "usr/bin/uhguard",
     "usr/bin/uhkeys",
+    "etc/init.d/S00uhuart",
     "etc/init.d/S01uhforget",
     "etc/init.d/S02uhfirstboot",
     "etc/init.d/S99uhguard",
