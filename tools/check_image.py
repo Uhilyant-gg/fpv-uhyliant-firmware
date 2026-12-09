@@ -157,6 +157,11 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         if video0.get("resilience") != "uhyliant" or video0.get("qpDelta") != 0:
             errors.append("waybeam.json must run intra refresh (resilience uhyliant, qpDelta 0): no 1 Hz stutter")
         errors += check_image_conf(target, waybeam)
+        # Low bitrates (owner, 2026-12-09: «0,5 Мбіт/с» sent 1.0-1.2): Waybeam's floor lowered, and published for the agent.
+        floor = target / "usr/share/uhyliant/venc-min-kbps"
+        text = floor.read_text().strip() if floor.exists() else ""
+        if not text.isdigit() or not 64 <= int(text) < 1000:
+            errors.append("usr/share/uhyliant/venc-min-kbps must give Waybeam's lowered bitrate floor (64..999 kbit/s)")
         for path in target.rglob("*"):
             if path.is_file() and not path.is_symlink() and path.stat().st_size < 64 * KIB:
                 if PRIVATE_KEY.search(path.read_bytes()):
@@ -171,6 +176,8 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
         if not list(target.glob("lib/modules/*/kernel/net/ipv6/ipv6.ko")):
             errors.append("missing ipv6.ko (IPv6)")
         waybeam_bin = (target / "usr/bin/waybeam").read_bytes()
+        if b"/tmp/uhvenc-floor" not in waybeam_bin:
+            errors.append("waybeam lacks our bitrate floor (uh_venc_floor.h)")
         if b"/api/v1/pip" not in waybeam_bin:
             errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
         if b"/api/v1/flicker" not in waybeam_bin:

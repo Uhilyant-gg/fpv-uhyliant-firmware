@@ -4,3 +4,14 @@ define WAYBEAM_UHYLIANT_PIP
 	python3 $(WAYBEAM_PKGDIR)/uhyliant/apply.py $(@D)
 endef
 WAYBEAM_POST_PATCH_HOOKS += WAYBEAM_UHYLIANT_PIP
+
+# The lowest bitrate this Waybeam really encodes (VENC_BITRATE_MIN_KBPS after apply.py: 64), read from the patched
+# header so the two never differ. The camera's agent asks no less and tells the station what the encoder really runs
+# at; an image without this file is Waybeam's old 1000.
+define WAYBEAM_UHYLIANT_FLOOR
+	floor=$$(sed -n 's/^#define VENC_BITRATE_MIN_KBPS \([0-9][0-9]*\)$$/\1/p' $(@D)/include/venc_config.h); \
+	[ -n "$$floor" ] || { echo "ERROR: VENC_BITRATE_MIN_KBPS not found in Waybeam" >&2; exit 1; }; \
+	$(INSTALL) -m 0755 -d $(TARGET_DIR)/usr/share/uhyliant; \
+	echo "$$floor" >$(TARGET_DIR)/usr/share/uhyliant/venc-min-kbps
+endef
+WAYBEAM_POST_INSTALL_TARGET_HOOKS += WAYBEAM_UHYLIANT_FLOOR
