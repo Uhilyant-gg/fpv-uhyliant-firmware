@@ -32,7 +32,7 @@ class LastLog(unittest.TestCase):
             path.write_text("#!/bin/sh\n" + text, newline="\n")
             path.chmod(0o755)
         (self.root / "boot_id").write_text("b00t-1\n")
-        (self.root / "log").write_text("Dec  9 15:18:01 kernel: agent started from 192.168.0.20\n")
+        (self.root / "log").write_text("Dec  9 15:18:01 kernel: agent started from 192.0.2.10\n")
 
     def run_it(self, uptime, loops):
         (self.root / "uptime").write_text(f"{uptime} 1.00\n")
