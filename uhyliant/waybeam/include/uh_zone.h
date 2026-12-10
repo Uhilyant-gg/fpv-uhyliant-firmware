@@ -18,7 +18,7 @@
  *   UDP 127.0.0.1:5771                       the same query text, one per datagram (the agent's fast path, every frame)
  *
  * The USB picture (uh_pip) comes first (owner: «Юсб в приорітеті»): when it wants port1 (swapped) or its overlay
- * cannot be made, the zone steps aside and says why; the station then shows its own zone cut from the video.
+ * cannot be made, the zone steps aside and says why (the station says it in the zone's ⚙; it shows no zone of its own).
  */
 
 /* Pipeline bring-up (after uh_pip_start): frame = the encoded frame, in = the VPE input (the crop's coordinate

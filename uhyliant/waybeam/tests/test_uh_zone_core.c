@@ -105,39 +105,40 @@ static void test_window(void)
 		CHECK(r.x % UH_ZONE_ALIGN_X == 0 && r.y % UH_ZONE_ALIGN_Y == 0);
 		CHECK(r.x + r.w <= 1280 && r.y + r.h <= 720);
 	}
+	/* corners: flush against both edges, no gap (owner 2026-12-10) */
 	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0);
-	CHECK(r.x > 800 && r.y > 450);
+	CHECK(r.x + r.w == 1280 && r.y + r.h == 720);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0);
+	CHECK(r.x + r.w == 1280 && r.y == 0);
 	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TL, 0, 0);
-	CHECK(r.x < 40 && r.y < 40);
+	CHECK(r.x == 0 && r.y == 0);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_BL, 0, 0);
+	CHECK(r.x == 0 && r.y + r.h == 720);
+	/* every size, every usual frame: the corners touch the edges */
+	{
+		static const uint32_t frames[][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {960, 540}, {640, 360}};
+		for (unsigned f = 0; f < sizeof(frames) / sizeof(frames[0]); f++)
+			for (int s = UH_ZONE_SIZE_MIN; s <= UH_ZONE_SIZE_MAX; s++) {
+				uint32_t fw = frames[f][0], fh = frames[f][1];
+				UhZRect sz = uh_zone_window_size(fw, fh, s);
+				r = uh_zone_window_at(fw, fh, sz, UH_ZONE_PLACE_BR, 0, 0);
+				CHECK(r.x + r.w == fw && r.y + r.h == fh);
+				r = uh_zone_window_at(fw, fh, sz, UH_ZONE_PLACE_TR, 0, 0);
+				CHECK(r.x + r.w == fw && r.y == 0);
+			}
+	}
+	/* dragged: where it was put, onto an edge when dropped close to it */
 	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 500, 500);
 	CHECK(r.x == 640 && r.y == 360);
-}
-
-static void test_choose(void)
-{
-	UhZRect w = uh_zone_window_size(1280, 720, 30), none = {0, 0, 0, 0}, r, usb;
-	int place = -1;
-
-	/* target in the middle: the pilot's corner */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_BR, 0, &place);
-	CHECK(place == UH_ZONE_PLACE_BR && r.x > 800);
-	/* the target goes under the window: it moves to the farthest clear corner (top-left) */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 1100, 600, none, UH_ZONE_PLACE_BR, 0, &place);
-	CHECK(place == UH_ZONE_PLACE_TL && !uh_zone_covers(r, 1100, 600, 0));
-	/* stays there while it is clear, even when the pilot's corner is clear again for a short while */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_TL, 500, &place);
-	CHECK(place == UH_ZONE_PLACE_TL);
-	/* ... and goes back after UH_ZONE_BACK_MS */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_TL,
-		UH_ZONE_BACK_MS, &place);
-	CHECK(place == UH_ZONE_PLACE_BR);
-	/* never over the USB picture (top-right) */
-	usb = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0);
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0, 1, 640, 360, usb, UH_ZONE_PLACE_TR, 0, &place);
-	CHECK(place != UH_ZONE_PLACE_TR && !uh_zone_overlaps(r, usb));
-	/* a target near the bottom-left with the USB picture top-right: top-left or bottom-right, never over either */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BL, 0, 0, 1, 150, 600, usb, UH_ZONE_PLACE_BL, 0, &place);
-	CHECK(!uh_zone_overlaps(r, usb) && !uh_zone_covers(r, 150, 600, 0));
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 699, 0);  /* (1280-384)/1280 = 700 ‰, one ‰ short */
+	CHECK(r.x + r.w == 1280 && r.y == 0);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 8, 697);
+	CHECK(r.x == 0 && r.y + r.h == 720);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 1000, 1000);
+	CHECK(r.x + r.w == 1280 && r.y + r.h == 720);
+	/* a frame width with no aligned flush place (1288 - 384 = 904): the nearest aligned one inside */
+	r = uh_zone_window_at(1288, 720, w, UH_ZONE_PLACE_BR, 0, 0);
+	CHECK(r.x == 896 && r.y + r.h == 720);
 }
 
 static void test_crop(void)
@@ -236,9 +237,6 @@ static void test_pixels(void)
 				mid++;
 		CHECK(mid >= 2);  /* bilinear, not blocks */
 	}
-	/* the frame */
-	uh_zone_frame16((uint8_t *)out, SW * 2, (UhZRect){0, 0, 32, 16}, 2, UH_ZONE_FMT_RGB565);
-	CHECK(out[0] == out[31] && out[0] != 0 && out[0] != 0xffff);
 }
 
 /* Where the picture of port1 is read (the real SSC30KQ, 2026-12-10: MI_SYS_Mmap of the chroma plane refused → black). */
@@ -295,7 +293,6 @@ static void test_window_not_black(void)
 	c = uh_zone_crop(2560, 1440, 1280, 720, 60, DW, DH, 0);
 	uh_zone_nv12_to_rgb16(pl.y, pl.uv, SW, SH, SW, SW, c.sub_x, c.sub_y, c.sub_w, c.sub_h, (uint8_t *)canvas, DW * 2,
 		DW, DH, UH_ZONE_FMT_RGB565);
-	uh_zone_frame16((uint8_t *)canvas, DW * 2, (UhZRect){0, 0, DW, DH}, UH_ZONE_BORDER, UH_ZONE_FMT_RGB565);
 	for (int k = 0; k < DW * DH; k++) {
 		if (!seen[canvas[k]]) {
 			seen[canvas[k]] = 1;
@@ -313,7 +310,6 @@ int main(void)
 	test_conf();
 	test_json();
 	test_window();
-	test_choose();
 	test_crop();
 	test_roi();
 	test_motion();

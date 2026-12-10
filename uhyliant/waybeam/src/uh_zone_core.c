@@ -260,94 +260,43 @@ UhZRect uh_zone_window_size(uint32_t frame_w, uint32_t frame_h, int size_pct)
 	return r;
 }
 
-UhZRect uh_zone_window_at(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy)
+/* v rounded to the nearest step of a, inside [0, max]; within `snap` of 0 or max it goes there (max itself need not
+ * be a step: a frame whose width is no multiple of the step still gets the window onto its edge when it fits). */
+static uint32_t place_axis(uint64_t v, uint32_t max, uint32_t a, uint32_t snap)
 {
-	UhZRect r = size;
-	uint32_t mx = align_down(frame_w * 2 / 100, UH_ZONE_ALIGN_X), my = align_down(frame_h * 3 / 100, UH_ZONE_ALIGN_Y);
-	uint32_t right, bottom;
+	uint32_t r = (uint32_t)((v + a / 2) / a * a);
+	uint32_t max_aligned = max - max % a;
 
-	if (mx < UH_ZONE_ALIGN_X)
-		mx = UH_ZONE_ALIGN_X;
-	right = frame_w > r.w + mx ? align_down(frame_w - r.w - mx, UH_ZONE_ALIGN_X) : 0;
-	bottom = frame_h > r.h + my ? align_down(frame_h - r.h - my, UH_ZONE_ALIGN_Y) : 0;
-	switch (place) {
-	case UH_ZONE_PLACE_TR: r.x = right; r.y = my; break;
-	case UH_ZONE_PLACE_TL: r.x = mx; r.y = my; break;
-	case UH_ZONE_PLACE_BL: r.x = mx; r.y = bottom; break;
-	case UH_ZONE_PLACE_FREE: {
-		uint32_t x = align_down((uint32_t)clampi(wx, 0, 1000) * frame_w / 1000, UH_ZONE_ALIGN_X);
-		uint32_t y = align_down((uint32_t)clampi(wy, 0, 1000) * frame_h / 1000, UH_ZONE_ALIGN_Y);
-		uint32_t xmax = frame_w > r.w ? align_down(frame_w - r.w, UH_ZONE_ALIGN_X) : 0;
-		uint32_t ymax = frame_h > r.h ? align_down(frame_h - r.h, UH_ZONE_ALIGN_Y) : 0;
-		r.x = x > xmax ? xmax : x;
-		r.y = y > ymax ? ymax : y;
-		break;
-	}
-	default: r.x = right; r.y = bottom; break;  /* BR */
-	}
+	if (r > max_aligned)
+		r = max_aligned;
+	if (v <= snap)
+		return 0;
+	if (v + snap >= max)
+		return max % a ? max_aligned : max;
 	return r;
 }
 
-int uh_zone_covers(UhZRect win, uint32_t tx, uint32_t ty, uint32_t margin)
+UhZRect uh_zone_window_at(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy)
 {
-	int64_t x0 = (int64_t)win.x - margin, y0 = (int64_t)win.y - margin;
-	int64_t x1 = (int64_t)win.x + win.w + margin, y1 = (int64_t)win.y + win.h + margin;
-	return (int64_t)tx >= x0 && (int64_t)tx < x1 && (int64_t)ty >= y0 && (int64_t)ty < y1;
-}
+	UhZRect r = size;
+	/* the far edge: right/bottom flush when the frame's size allows an aligned position there (1280, 1920, 2560,
+	 * 960, 640 wide all do); else the nearest aligned position inside */
+	uint32_t xmax = frame_w > r.w ? frame_w - r.w : 0, ymax = frame_h > r.h ? frame_h - r.h : 0;
+	uint32_t right = xmax - xmax % UH_ZONE_ALIGN_X, bottom = ymax - ymax % UH_ZONE_ALIGN_Y;
 
-int uh_zone_overlaps(UhZRect a, UhZRect b)
-{
-	if (!a.w || !a.h || !b.w || !b.h)
-		return 0;
-	return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-}
-
-static uint64_t dist2(UhZRect r, uint32_t tx, uint32_t ty)
-{
-	int64_t dx = (int64_t)r.x + r.w / 2 - tx, dy = (int64_t)r.y + r.h / 2 - ty;
-	return (uint64_t)(dx * dx + dy * dy);
-}
-
-UhZRect uh_zone_choose_place(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy,
-	int have_target, uint32_t tx, uint32_t ty, UhZRect usb, int cur_place, int pilot_clear_ms, int *out_place)
-{
-	uint32_t margin = frame_w * 4 / 100;
-	UhZRect pilot = uh_zone_window_at(frame_w, frame_h, size, place, wx, wy);
-	UhZRect best = pilot;
-	int best_place = place, best_ok = 0;
-	uint64_t best_d = 0;
-#define UH_ZONE_CLEAR(r) (!(have_target && uh_zone_covers((r), tx, ty, margin)) && !uh_zone_overlaps((r), usb))
-
-	if (UH_ZONE_CLEAR(pilot) && (cur_place == place || pilot_clear_ms >= UH_ZONE_BACK_MS)) {
-		*out_place = place;
-		return pilot;
+	switch (place) {
+	case UH_ZONE_PLACE_TR: r.x = right; r.y = 0; break;
+	case UH_ZONE_PLACE_TL: r.x = 0; r.y = 0; break;
+	case UH_ZONE_PLACE_BL: r.x = 0; r.y = bottom; break;
+	case UH_ZONE_PLACE_FREE:
+		r.x = place_axis((uint64_t)clampi(wx, 0, 1000) * frame_w / 1000, xmax, UH_ZONE_ALIGN_X,
+			frame_w * UH_ZONE_SNAP_PCT / 100);
+		r.y = place_axis((uint64_t)clampi(wy, 0, 1000) * frame_h / 1000, ymax, UH_ZONE_ALIGN_Y,
+			frame_h * UH_ZONE_SNAP_PCT / 100);
+		break;
+	default: r.x = right; r.y = bottom; break;  /* BR */
 	}
-	if (cur_place != place && cur_place >= UH_ZONE_PLACE_TR && cur_place < UH_ZONE_PLACE_FREE) {
-		UhZRect cur = uh_zone_window_at(frame_w, frame_h, size, cur_place, wx, wy);
-		if (UH_ZONE_CLEAR(cur)) {
-			*out_place = cur_place;
-			return cur;
-		}
-	}
-	if (UH_ZONE_CLEAR(pilot)) {
-		*out_place = place;
-		return pilot;
-	}
-	/* the clear corner farthest from the target; none clear: the farthest one */
-	for (int p = UH_ZONE_PLACE_TR; p < UH_ZONE_PLACE_FREE; p++) {
-		UhZRect r = uh_zone_window_at(frame_w, frame_h, size, p, wx, wy);
-		int ok = UH_ZONE_CLEAR(r);
-		uint64_t d = have_target ? dist2(r, tx, ty) : 0;
-		if (p == UH_ZONE_PLACE_TR || (ok && !best_ok) || (ok == best_ok && d > best_d)) {
-			best = r;
-			best_place = p;
-			best_ok = ok;
-			best_d = d;
-		}
-	}
-#undef UH_ZONE_CLEAR
-	*out_place = best_place;
-	return best;
+	return r;
 }
 
 int uh_zone_native_zoom(uint32_t in_w, uint32_t ww)
@@ -572,23 +521,6 @@ void uh_zone_fill16(uint8_t *dst, uint32_t dstride, UhZRect r, uint16_t colour)
 		for (uint32_t i = r.x; i < r.x + r.w; i++)
 			out[i] = colour;
 	}
-}
-
-void uh_zone_frame16(uint8_t *dst, uint32_t dstride, UhZRect r, uint32_t px, int fmt)
-{
-	uint16_t colour = pack(235, 235, 235, fmt);
-	UhZRect e;
-
-	if (r.w < 2 * px || r.h < 2 * px)
-		return;
-	e = (UhZRect){r.x, r.y, r.w, px};
-	uh_zone_fill16(dst, dstride, e, colour);
-	e = (UhZRect){r.x, r.y + r.h - px, r.w, px};
-	uh_zone_fill16(dst, dstride, e, colour);
-	e = (UhZRect){r.x, r.y, px, r.h};
-	uh_zone_fill16(dst, dstride, e, colour);
-	e = (UhZRect){r.x + r.w - px, r.y, px, r.h};
-	uh_zone_fill16(dst, dstride, e, colour);
 }
 
 int uh_zone_planes(const void *va_y, const void *va_uv, uint64_t pa_y, uint64_t pa_uv, uint32_t buf_size,
