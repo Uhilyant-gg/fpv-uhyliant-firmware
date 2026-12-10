@@ -158,14 +158,16 @@ int uh_rgn_show(unsigned handle, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 		g.destroy(handle);
 		goto out;
 	}
-	if (g.canvas(handle, &cv) == 0 && cv.virt) {
-		uint16_t black = pixfmt == UH_RGN_ARGB1555 ? 0x8000u : 0x0000u;
-		for (uint32_t j = 0; j < h; j++) {
-			uint16_t *row = (uint16_t *)(uintptr_t)(cv.virt + (unsigned long)j * cv.stride);
-			for (uint32_t i = 0; i < w; i++)
-				row[i] = black;
+	if (g.canvas(handle, &cv) == 0) {
+		if (cv.virt) {
+			uint16_t black = pixfmt == UH_RGN_ARGB1555 ? 0x8000u : 0x0000u;
+			for (uint32_t j = 0; j < h; j++) {
+				uint16_t *row = (uint16_t *)(uintptr_t)(cv.virt + (unsigned long)j * cv.stride);
+				for (uint32_t i = 0; i < w; i++)
+					row[i] = black;
+			}
 		}
-		g.update(handle);
+		g.update(handle);  /* always: a canvas taken and not given back stays lent (and mapped) */
 	}
 	rc = 0;
 out:
@@ -209,10 +211,14 @@ int uh_rgn_canvas(unsigned handle, uint8_t **pixels, uint32_t *stride)
 	int rc = -1;
 
 	pthread_mutex_lock(&g.lock);
-	if (g.inited && g.canvas(handle, &cv) == 0 && cv.virt) {
-		*pixels = (uint8_t *)(uintptr_t)cv.virt;
-		*stride = cv.stride;
-		rc = 0;
+	if (g.inited && g.canvas(handle, &cv) == 0) {
+		if (cv.virt && cv.stride) {
+			*pixels = (uint8_t *)(uintptr_t)cv.virt;
+			*stride = cv.stride;
+			rc = 0;
+		} else {
+			g.update(handle);  /* taken without pixels: give it back at once */
+		}
 	}
 	pthread_mutex_unlock(&g.lock);
 	return rc;

@@ -13,6 +13,7 @@
 #include "uh_pip_core.h"
 #include "uh_rgn.h"
 #include "uh_zone.h"
+#include "uh_zone_core.h"
 
 #include "star6e.h"
 #include "star6e_vpe_ports.h"
@@ -85,6 +86,7 @@ typedef struct {
 	MI_S32 (*put_buf)(MI_S32);
 	MI_S32 (*mmap_fn)(MI_U64, MI_U32, void **, MI_U8);
 	MI_S32 (*munmap_fn)(void *, MI_U32);
+	MI_S32 (*flush_fn)(void *, MI_U32);  /* MI_SYS_FlushInvCache, optional */
 	int claimed, enabled;
 	MI_SYS_ChnPort_t port;
 	uint32_t w, h;
@@ -464,36 +466,53 @@ static int tap_load(Tap *t)
 	t->put_buf = (MI_S32 (*)(MI_S32))dlsym(t->lib, "MI_SYS_ChnOutputPortPutBuf");
 	t->mmap_fn = (MI_S32 (*)(MI_U64, MI_U32, void **, MI_U8))dlsym(t->lib, "MI_SYS_Mmap");
 	t->munmap_fn = (MI_S32 (*)(void *, MI_U32))dlsym(t->lib, "MI_SYS_Munmap");
+	t->flush_fn = (MI_S32 (*)(void *, MI_U32))dlsym(t->lib, "MI_SYS_FlushInvCache");
 	if (!t->get_buf || !t->put_buf || !t->mmap_fn || !t->munmap_fn)
 		return -1;
 	return 0;
 }
 
+/* The picture read through the buffer's own mapping, as the zone does (uh_zone_planes: MI_SYS_Mmap of the chroma
+ * plane is refused on this camera). */
 static void tap_copy(Tap *t, const PipFrameData *fr)
 {
 	uint32_t ys = fr->u32Stride[0] ? fr->u32Stride[0] : fr->u16Width;
 	uint32_t uvs = fr->u32Stride[1] ? fr->u32Stride[1] : ys;
 	uint32_t w = fr->u16Width < t->w ? fr->u16Width : t->w;
 	uint32_t h = fr->u16Height < t->h ? fr->u16Height : t->h;
-	void *yv = NULL, *uvv = NULL;
+	UhZonePlanes pl;
+	void *map = NULL;
+	const uint8_t *yv, *uvv;
+	int how;
 
-	if (!fr->phyAddr[0] || !fr->phyAddr[1] || !w || !h)
+	if (!w || !h)
 		return;
-	if (t->mmap_fn(fr->phyAddr[0], ys * fr->u16Height, &yv, 0) != 0 || !yv)
+	how = uh_zone_planes(fr->pVirAddr[0], fr->pVirAddr[1], fr->phyAddr[0], fr->phyAddr[1], fr->u32BufSize, ys, uvs,
+		fr->u16Height, &pl);
+	if (how < 0)
 		return;
-	if (t->mmap_fn(fr->phyAddr[1], uvs * (fr->u16Height / 2u), &uvv, 0) != 0 || !uvv) {
-		t->munmap_fn(yv, ys * fr->u16Height);
-		return;
+	if (how == 0) {
+		yv = pl.y;
+		uvv = pl.uv;
+		if (t->flush_fn) {
+			t->flush_fn((void *)(uintptr_t)yv, pl.ylen);
+			t->flush_fn((void *)(uintptr_t)uvv, pl.uvlen);
+		}
+	} else {
+		if (t->mmap_fn(pl.map_phys, pl.map_len, &map, 0) != 0 || !map)
+			return;
+		yv = (const uint8_t *)map + pl.y_off;
+		uvv = (const uint8_t *)map + pl.uv_off;
 	}
 	pthread_mutex_lock(&t->lock);
 	for (uint32_t j = 0; j < h; j++)
-		memcpy(t->frame + (size_t)j * t->w, (const uint8_t *)yv + (size_t)j * ys, w);
+		memcpy(t->frame + (size_t)j * t->w, yv + (size_t)j * ys, w);
 	for (uint32_t j = 0; j < h / 2; j++)
-		memcpy(t->frame + (size_t)t->w * t->h + (size_t)j * t->w, (const uint8_t *)uvv + (size_t)j * uvs, w);
+		memcpy(t->frame + (size_t)t->w * t->h + (size_t)j * t->w, uvv + (size_t)j * uvs, w);
 	t->have_frame = 1;
 	pthread_mutex_unlock(&t->lock);
-	t->munmap_fn(uvv, uvs * (fr->u16Height / 2u));
-	t->munmap_fn(yv, ys * fr->u16Height);
+	if (map)
+		t->munmap_fn(map, pl.map_len);
 }
 
 /* Drains every frame (an undrained port stalls the VPE); copies one only as often as it is composed. */

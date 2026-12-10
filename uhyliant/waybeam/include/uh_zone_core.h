@@ -66,7 +66,9 @@ typedef struct {
 	int active;           /* the window is composed into the stream now */
 	int target;           /* a target is known */
 	int usb_shown;        /* the USB picture is in its corner too */
-	double fps;           /* window pictures composed per second */
+	double fps;           /* window pictures drawn per second */
+	unsigned pics;        /* pictures drawn into the window since the start */
+	unsigned pic_err;     /* pictures that could not be drawn (not readable, no canvas) since the start */
 	double cpu;           /* % of one CPU core the zone's thread took */
 	UhZRect win;          /* the window in the frame now (px) */
 	uint32_t in_w, in_h;  /* the sensor picture the crop is cut from (VPE input) */
@@ -150,5 +152,23 @@ uint16_t uh_zone_rgb16(int y, int u, int v, int fmt);
 /* A border of `px` inside rect r of a 16-bit canvas, light grey. */
 void uh_zone_frame16(uint8_t *dst, uint32_t dstride, UhZRect r, uint32_t px, int fmt);
 void uh_zone_fill16(uint8_t *dst, uint32_t dstride, UhZRect r, uint16_t colour);
+
+/* Where the CPU reads an NV12 picture of port1 (an MI_SYS output buffer). MI_SYS_ChnOutputPortGetBuf maps the whole
+ * buffer into this process itself (pVirAddr), the way the SDK's own samples read frames: that is used first. Mapping
+ * a plane's own address again with MI_SYS_Mmap is NOT safe on this camera: the real SSC30KQ (2026-12-10, image 0.2.14)
+ * refused every chroma-plane map («MI_SYS_IMPL_Mmap phyAddr… u32Size…» in the kernel log ~20/s), so the window stayed
+ * the black it was made with. Only when the buffer came without a mapping: ONE page-aligned range over both planes.
+ * Returns 0 = read y/uv as given (the buffer's own mapping), 1 = map [map_phys, map_phys + map_len) and read at
+ * y_off/uv_off, -1 = no way (nothing must be drawn). */
+#define UH_ZONE_PAGE 4096u
+#define UH_ZONE_MAP_MAX (32u * 1024u * 1024u)
+typedef struct {
+	const uint8_t *y, *uv;      /* result 0 */
+	uint64_t map_phys;          /* result 1: page aligned */
+	uint32_t map_len, y_off, uv_off;
+	uint32_t ylen, uvlen;       /* bytes the conversion reads from each plane */
+} UhZonePlanes;
+int uh_zone_planes(const void *va_y, const void *va_uv, uint64_t pa_y, uint64_t pa_uv, uint32_t buf_size,
+	uint32_t ystride, uint32_t uvstride, uint32_t h, UhZonePlanes *out);
 
 #endif /* UH_ZONE_CORE_H */
