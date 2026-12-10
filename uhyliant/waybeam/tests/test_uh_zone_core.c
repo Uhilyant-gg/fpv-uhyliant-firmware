@@ -272,6 +272,117 @@ static void test_pixels(void)
 	}
 }
 
+/* The window's pixels as the first camera image made them, one at a time (0.2.16, ≈100 instructions a pixel on the
+ * camera's Cortex-A7). The fast rows (NEON on the camera) must give exactly these pixels: same picture, less CPU. */
+static int ref_c255(int v)
+{
+	v >>= 8;
+	return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+static uint16_t ref_px(int l, int u, int v, int fmt, unsigned d)
+{
+	int c = l - 16 < 0 ? 0 : l - 16, ly = 298 * c + 128, du = u - 128, dv = v - 128;
+	int r = ref_c255(ly + 409 * dv), g = ref_c255(ly - 100 * du - 208 * dv), b = ref_c255(ly + 516 * du);
+	int d5 = (int)(d >> 1), d6 = (int)(d >> 2);
+	r = r + d5 > 255 ? 255 : r + d5;
+	b = b + d5 > 255 ? 255 : b + d5;
+	g = g + (fmt == UH_ZONE_FMT_ARGB1555 ? d5 : d6);
+	if (g > 255)
+		g = 255;
+	if (fmt == UH_ZONE_FMT_ARGB1555)
+		return (uint16_t)(0x8000u | ((unsigned)(r >> 3) << 10) | ((unsigned)(g >> 3) << 5) | (unsigned)(b >> 3));
+	return (uint16_t)(((unsigned)(r >> 3) << 11) | ((unsigned)(g >> 2) << 5) | (unsigned)(b >> 3));
+}
+
+static void ref_map(uint32_t *idx, uint8_t *frac, uint32_t dn, uint32_t start16, uint32_t len16, uint32_t sn)
+{
+	uint64_t step = ((uint64_t)len16 << 16) / (dn ? dn : 1);
+	for (uint32_t i = 0; i < dn; i++) {
+		int64_t s = (int64_t)start16 + (int64_t)((step * (2 * (uint64_t)i + 1)) >> 17) - 32768;
+		uint32_t si, f;
+		if (s < 0)
+			s = 0;
+		si = (uint32_t)(s >> 16);
+		f = (uint32_t)(s & 0xffff) >> 8;
+		if (si >= sn - 1) {
+			si = sn - 1;
+			f = 0;
+		}
+		idx[i] = si;
+		frac[i] = (uint8_t)f;
+	}
+}
+
+static void ref_nv12(const uint8_t *y, const uint8_t *uv, uint32_t sw, uint32_t sh, uint32_t ys, uint32_t uvs,
+	uint32_t sx, uint32_t sy, uint32_t sbw, uint32_t sbh, uint8_t *dst, uint32_t ds, uint32_t dw, uint32_t dh, int fmt)
+{
+	static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+	static uint32_t xi[2048], yi[2048];
+	static uint8_t xf[2048], yf[2048];
+	ref_map(xi, xf, dw, sx, sbw, sw);
+	ref_map(yi, yf, dh, sy, sbh, sh);
+	for (uint32_t j = 0; j < dh; j++) {
+		const uint8_t *r0 = y + (size_t)yi[j] * ys, *r1 = yi[j] + 1 < sh ? r0 + ys : r0;
+		uint32_t fy = yf[j], cy = (yi[j] + (fy >= 128 ? 1 : 0)) / 2;
+		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * ds);
+		if (cy > sh / 2 - 1)
+			cy = sh / 2 - 1;
+		for (uint32_t i = 0; i < dw; i++) {
+			uint32_t x = xi[i], fx = xf[i], x1 = x + 1 < sw ? x + 1 : x, cx;
+			int top = r0[x] + (((r0[x1] - r0[x]) * (int)fx) >> 8);
+			int bot = r1[x] + (((r1[x1] - r1[x]) * (int)fx) >> 8);
+			int l = top + (((bot - top) * (int)fy) >> 8);
+			const uint8_t *c;
+			cx = (x + (fx >= 128 ? 1 : 0)) & ~1u;
+			if (cx > sw - 2)
+				cx = sw - 2;
+			c = uv + (size_t)cy * uvs + cx;
+			out[i] = ref_px(l, c[0], c[1], fmt, bayer[j & 3][i & 3]);
+		}
+	}
+}
+
+/* Random pictures, sizes, strides and crops (1:1, enlarged, shrunk, odd sizes, both formats): bit for bit the same. */
+static void test_pixels_exact(void)
+{
+	static uint8_t y[1024 * 600], uv[1024 * 300];
+	static uint16_t a[1024 * 600], b[1024 * 600];
+	unsigned seed = 12345u, bad = 0;
+#define RND() (seed = seed * 1103515245u + 12345u, (seed >> 8) & 0xffffffu)
+
+	for (size_t i = 0; i < sizeof(y); i++)
+		y[i] = (uint8_t)RND();
+	for (size_t i = 0; i < sizeof(uv); i++)
+		uv[i] = (uint8_t)RND();
+	for (int t = 0; t < 300; t++) {
+		uint32_t sw = 2 + RND() % 900, sh = 2 + RND() % 500, ys = sw + RND() % 64;
+		uint32_t dw = 1 + RND() % 960, dh = 1 + RND() % 540, ds = dw * 2 + 2 * (RND() % 8);
+		uint32_t sx, sy, sbw, sbh;
+		int fmt = RND() % 4 == 0 ? UH_ZONE_FMT_ARGB1555 : UH_ZONE_FMT_RGB565;
+		if (t % 3 == 0) {  /* 1:1, as the scaler gives it up to the native zoom */
+			dw = sw & ~1u;
+			dh = sh & ~1u;
+			sx = sy = 0;
+			sbw = dw << 16;
+			sbh = dh << 16;
+		} else {
+			sbw = 1 + RND() % (sw << 16);
+			sbh = 1 + RND() % (sh << 16);
+			sx = RND() % ((sw << 16) - sbw + 1);
+			sy = RND() % ((sh << 16) - sbh + 1);
+		}
+		memset(a, 0x55, sizeof(a));
+		memset(b, 0x55, sizeof(b));
+		ref_nv12(y, uv, sw, sh, ys, ys, sx, sy, sbw, sbh, (uint8_t *)a, ds, dw, dh, fmt);
+		uh_zone_nv12_to_rgb16(y, uv, sw, sh, ys, ys, sx, sy, sbw, sbh, (uint8_t *)b, ds, dw, dh, fmt);
+		if (memcmp(a, b, (size_t)ds * dh))
+			bad++;
+	}
+#undef RND
+	CHECK(bad == 0);
+}
+
 /* Where the picture of port1 is read (the real SSC30KQ, 2026-12-10: MI_SYS_Mmap of the chroma plane refused → black). */
 static void test_planes(void)
 {
@@ -347,6 +458,7 @@ int main(void)
 	test_roi();
 	test_motion();
 	test_pixels();
+	test_pixels_exact();
 	test_planes();
 	test_window_not_black();
 	if (failures) {

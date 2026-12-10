@@ -163,6 +163,10 @@ int uh_rgn_show(unsigned handle, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 			uint16_t black = pixfmt == UH_RGN_ARGB1555 ? 0x8000u : 0x0000u;
 			for (uint32_t j = 0; j < h; j++) {
 				uint16_t *row = (uint16_t *)(uintptr_t)(cv.virt + (unsigned long)j * cv.stride);
+				if (!black) {
+					memset(row, 0, (size_t)w * 2u);  /* RGB565 black: whole words, not one pixel at a time */
+					continue;
+				}
 				for (uint32_t i = 0; i < w; i++)
 					row[i] = black;
 			}

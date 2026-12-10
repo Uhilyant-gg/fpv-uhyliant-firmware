@@ -51,6 +51,7 @@
 #define UH_ZONE_PORT_FIRST_FRAME_MS 1000
 #define UH_ZONE_NO_PICTURE_MS 2000     /* frames come but none can be drawn this long: the window goes, not black */
 #define UH_ZONE_RESIZE_SETTLE_MS 600   /* a new window size is made only once it stood this long (dragged sliders) */
+#define UH_ZONE_SAVE_SETTLE_MS 1500    /* settings are written to flash once they stood this long (see take_query) */
 
 /* ── MI_SYS output buffers (layout from Waybeam's star6e_luma_tap.c) ───────────────────────────────────────── */
 typedef struct {
@@ -114,6 +115,7 @@ static int g_port0_cropped;
 static int g_roi_on;
 static UhZRect g_roi_rect;
 static int g_roi_qp;
+static uint64_t g_save_due;     /* settings changed: write them at this time (0 = nothing to write), under g_lock */
 
 static uint64_t now_us(void)
 {
@@ -449,6 +451,33 @@ static int compose(Port *p, Overlay *o, const ZoneFrameData *fr, uint32_t sub_x,
 	return 0;
 }
 
+/* The settings to flash once they stood still (or at once with force), outside g_lock; only when they differ from
+ * what was written last. */
+static void save_settled(int force)
+{
+	static UhZoneSettings saved;
+	static int saved_known;
+	UhZoneSettings set;
+	uint64_t now = now_us();
+
+	pthread_mutex_lock(&g_lock);
+	if (!g_save_due || (!force && now < g_save_due)) {
+		pthread_mutex_unlock(&g_lock);
+		return;
+	}
+	g_save_due = 0;
+	set = g_st.set;
+	pthread_mutex_unlock(&g_lock);
+	if (saved_known && !memcmp(&saved, &set, sizeof(set)))
+		return;
+	if (uh_zone_settings_save(UH_ZONE_CONF, &set) != 0) {
+		fprintf(stderr, "[uh_zone] could not save %s\n", UH_ZONE_CONF);
+		return;
+	}
+	saved = set;
+	saved_known = 1;
+}
+
 /* ── Worker ─────────────────────────────────────────────────────────────────────────────────────────────────── */
 static void stand_down(Port *p, Overlay *o)
 {
@@ -486,6 +515,7 @@ static void *worker(void *arg)
 		int zoom_now, native;
 		last = now;
 
+		save_settled(0);
 		pthread_mutex_lock(&g_lock);
 		set = g_st.set;
 		tgt = g_target;
@@ -685,6 +715,7 @@ static void *worker(void *arg)
 	}
 	stand_down(&port, &ov);
 	set_inactive("");
+	save_settled(1);
 	if (port.lib)
 		dlclose(port.lib);
 	return NULL;
@@ -694,9 +725,13 @@ static void *worker(void *arg)
 /* Under g_lock. Returns what apply_query returned. */
 static int take_query(const char *query, char *err, size_t errlen)
 {
-	int changed = uh_zone_apply_query(query, &g_st.set, &g_target, now_us(), err, errlen);
-	if (changed > 0 && (changed & UH_ZONE_Q_SETTINGS) && uh_zone_settings_save(UH_ZONE_CONF, &g_st.set) != 0)
-		fprintf(stderr, "[uh_zone] could not save %s\n", UH_ZONE_CONF);
+	uint64_t now = now_us();
+	int changed = uh_zone_apply_query(query, &g_st.set, &g_target, now, err, errlen);
+	/* Not written here: a dragged slider sends many queries a second, and each write of /etc (the flash's jffs2
+	 * overlay) cost the camera's CPU (its garbage collector) right while the window was being resized. The worker
+	 * writes them once they stood UH_ZONE_SAVE_SETTLE_MS (save_settled). */
+	if (changed > 0 && (changed & UH_ZONE_Q_SETTINGS))
+		g_save_due = now + (uint64_t)UH_ZONE_SAVE_SETTLE_MS * 1000u;
 	g_st.target = g_target.known;
 	return changed;
 }
