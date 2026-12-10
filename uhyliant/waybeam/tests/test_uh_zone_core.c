@@ -26,7 +26,15 @@ static void test_query(void)
 	CHECK(uh_zone_apply_query("enabled=1", &s, &t, 1, err, sizeof(err)) == 0);
 	CHECK(uh_zone_apply_query("swap=toggle", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS && s.swap);
 	/* bad values change nothing */
-	CHECK(uh_zone_apply_query("zoom=81", &s, &t, 1, err, sizeof(err)) == -1 && s.zoom == 55 && err[0]);
+	/* out of range: clamped (owner 2026-12-10: size 20–50 %, zoom ×2–×6) */
+	CHECK(uh_zone_apply_query("zoom=81", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS && s.zoom == 60);
+	CHECK(uh_zone_apply_query("size=15&zoom=55", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS && s.size == 20);
+	/* corners only: an old free place goes to the nearest corner */
+	CHECK(uh_zone_apply_query("place=free&wx=700&wy=20", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS &&
+		s.place == UH_ZONE_PLACE_TR);
+	CHECK(uh_zone_apply_query("place=tl&size=30", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS);
+	/* bad values change nothing */
+	CHECK(uh_zone_apply_query("zoom=abc", &s, &t, 1, err, sizeof(err)) == -1 && s.zoom == 55 && err[0]);
 	CHECK(uh_zone_apply_query("size=30&x=10001", &s, &t, 1, err, sizeof(err)) == -1 && t.x == 5120 && s.size == 30);
 	CHECK(uh_zone_apply_query("place=middle", &s, &t, 1, err, sizeof(err)) == -1);
 	CHECK(uh_zone_apply_query("nope=1", &s, &t, 1, err, sizeof(err)) == -1);
@@ -46,8 +54,8 @@ static void test_conf(void)
 	uh_zone_defaults(&s);
 	s.enabled = 1;
 	s.size = 42;
-	s.zoom = 63;
-	s.place = UH_ZONE_PLACE_FREE;
+	s.zoom = 55;
+	s.place = UH_ZONE_PLACE_BL;
 	s.wx = 120;
 	s.wy = 640;
 	s.roi = -10;
@@ -57,6 +65,17 @@ static void test_conf(void)
 	CHECK(!memcmp(&s, &r, sizeof(s)));
 	remove(path);
 	CHECK(uh_zone_settings_load(path, &r) == -1);
+	/* an older camera's conf (15 %, ×8, a dragged place): into the new ranges, the nearest corner */
+	{
+		FILE *f = fopen(path, "w");
+		CHECK(f != NULL);
+		fputs("enabled=1\nsize=15\nzoom=80\nplace=free\nwx=120\nwy=640\n", f);
+		fclose(f);
+		uh_zone_defaults(&r);
+		CHECK(uh_zone_settings_load(path, &r) == 0);
+		CHECK(r.size == 20 && r.zoom == 60 && r.place == UH_ZONE_PLACE_BL);
+		remove(path);
+	}
 }
 
 static void test_json(void)
@@ -97,8 +116,8 @@ static void test_window(void)
 	CHECK(w.w == 384 && w.h == 216);
 	w = uh_zone_window_size(1280, 720, 50);
 	CHECK(w.w == 640 && w.h == 360);
-	w = uh_zone_window_size(1280, 720, 5);  /* clamped to 15 % */
-	CHECK(w.w == 192 && w.h == 108);
+	w = uh_zone_window_size(1280, 720, 5);  /* clamped to 20 % */
+	CHECK(w.w == 256 && w.h == 144);
 	w = uh_zone_window_size(1280, 720, 30);
 	for (int p = UH_ZONE_PLACE_TR; p <= UH_ZONE_PLACE_FREE; p++) {
 		r = uh_zone_window_at(1280, 720, w, p, 990, 990);
@@ -127,15 +146,11 @@ static void test_window(void)
 				CHECK(r.x + r.w == fw && r.y == 0);
 			}
 	}
-	/* dragged: where it was put, onto an edge when dropped close to it */
-	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 500, 500);
-	CHECK(r.x == 640 && r.y == 360);
-	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 699, 0);  /* (1280-384)/1280 = 700 ‰, one ‰ short */
+	/* an old free place: the nearest corner, flush */
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 699, 0);
 	CHECK(r.x + r.w == 1280 && r.y == 0);
 	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 8, 697);
 	CHECK(r.x == 0 && r.y + r.h == 720);
-	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 1000, 1000);
-	CHECK(r.x + r.w == 1280 && r.y + r.h == 720);
 	/* a frame width with no aligned flush place (1288 - 384 = 904): the nearest aligned one inside */
 	r = uh_zone_window_at(1288, 720, w, UH_ZONE_PLACE_BR, 0, 0);
 	CHECK(r.x == 896 && r.y + r.h == 720);

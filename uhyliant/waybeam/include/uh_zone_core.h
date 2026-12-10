@@ -18,11 +18,11 @@
 #include <stdint.h>
 
 #define UH_ZONE_UNIT 10000      /* the main picture's width/height in the station's coordinates */
-#define UH_ZONE_SIZE_MIN 15     /* window width, % of the frame's */
+#define UH_ZONE_SIZE_MIN 20     /* window width, % of the frame's (owner 2026-12-10: 20–50 %) */
 #define UH_ZONE_SIZE_MAX 50
 #define UH_ZONE_SIZE_DEFAULT 30
-#define UH_ZONE_ZOOM_MIN 20     /* zoom × 10: 2× .. 8× of the main picture */
-#define UH_ZONE_ZOOM_MAX 80
+#define UH_ZONE_ZOOM_MIN 20     /* zoom × 10: 2× .. 6× of the main picture */
+#define UH_ZONE_ZOOM_MAX 60     /* ×6 (owner 2026-12-10: ×2–×6) */
 #define UH_ZONE_ZOOM_DEFAULT 40
 #define UH_ZONE_ROI_MIN -12     /* the encoder's QP change inside the window (fewer = more bits there) */
 #define UH_ZONE_ROI_MAX 0
@@ -45,8 +45,9 @@ typedef struct {
 	int swap;     /* 1 = the zone fills the frame, the whole field small in the window */
 	int size;     /* window width, % of the frame (UH_ZONE_SIZE_MIN..MAX) */
 	int zoom;     /* × 10 (UH_ZONE_ZOOM_MIN..MAX) */
-	int place;    /* UH_ZONE_PLACE_*: the pilot's corner, or FREE at (wx, wy) */
-	int wx, wy;   /* FREE: the window's top-left, ‰ of the frame */
+	int place;    /* UH_ZONE_PLACE_*: the pilot's corner (FREE only in an old /etc/uhzone.conf or query: turned into
+	               * the corner nearest to wx, wy) */
+	int wx, wy;   /* an old FREE place: the window's top-left, ‰ of the frame (kept only to choose that corner) */
 	int roi;      /* QP change for the window (UH_ZONE_ROI_MIN..MAX) */
 } UhZoneSettings;
 
@@ -86,7 +87,8 @@ void uh_zone_sanitize(UhZoneSettings *s);
 /* "enabled=1&zoom=40&x=5120&y=4300" (any subset, any order) onto *s and *t (t->at_us = now_us when the target
  * changed). Returns a mask of UH_ZONE_Q_* that changed (0 = nothing), -1 on a bad key or value (err says which;
  * nothing changed then). "off=1" forgets the target. Keys: enabled swap(0|1|toggle) size zoom place(tr|tl|br|bl|
- * free) wx wy roi x y vx vy off. */
+ * free) wx wy roi x y vx vy off. size and zoom out of their ranges are clamped into them (an older station's or an
+ * older conf's 15 % / ×8 too); place=free goes to the corner nearest to wx, wy (owner 2026-12-10: corners only). */
 int uh_zone_apply_query(const char *query, UhZoneSettings *s, UhZoneTarget *t, uint64_t now_us, char *err,
 	size_t errlen);
 
@@ -103,11 +105,11 @@ int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st);
 /* The window's size for a frame (width = size %, the frame's own shape), aligned for MI_RGN, at most half the
  * frame high. x/y = 0. */
 UhZRect uh_zone_window_size(uint32_t frame_w, uint32_t frame_h, int size_pct);
-/* The window at the pilot's place and nowhere else (it is never moved aside by itself). A corner: flush against the
- * frame's two edges, no margin (owner 2026-12-10: «прибрати щілинки»). FREE: (wx, wy) ‰ of the frame, rounded to the
- * nearest aligned step and snapped onto an edge within UH_ZONE_SNAP_PCT % of it, kept inside. */
-#define UH_ZONE_SNAP_PCT 2
+/* The window in the pilot's corner and nowhere else (it is never moved aside by itself, owner 2026-12-10), flush
+ * against the frame's two edges, no margin («прибрати щілинки»). An old FREE place: the corner nearest to it. */
 UhZRect uh_zone_window_at(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy);
+/* The corner nearest to a window whose top-left is (wx, wy) ‰ and whose width is size_pct % of the frame. */
+int uh_zone_nearest_corner(int wx, int wy, int size_pct);
 
 /* The crop: what the window shows, cut from the VPE input (in_w × in_h, the main picture's whole field), centred on
  * the target (cx, cy in input px, clamped inside), `zoom10` × 10 the main picture's, shaped like the window (ww × wh).

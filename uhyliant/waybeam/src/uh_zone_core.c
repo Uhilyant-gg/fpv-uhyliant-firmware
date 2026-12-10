@@ -30,10 +30,12 @@ void uh_zone_sanitize(UhZoneSettings *s)
 	s->swap = s->swap ? 1 : 0;
 	s->size = clampi(s->size, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX);
 	s->zoom = clampi(s->zoom, UH_ZONE_ZOOM_MIN, UH_ZONE_ZOOM_MAX);
-	if (s->place < UH_ZONE_PLACE_TR || s->place > UH_ZONE_PLACE_FREE)
-		s->place = UH_ZONE_PLACE_BR;
 	s->wx = clampi(s->wx, 0, 1000);
 	s->wy = clampi(s->wy, 0, 1000);
+	if (s->place == UH_ZONE_PLACE_FREE)
+		s->place = uh_zone_nearest_corner(s->wx, s->wy, s->size);
+	if (s->place < UH_ZONE_PLACE_TR || s->place >= UH_ZONE_PLACE_FREE)
+		s->place = UH_ZONE_PLACE_BR;
 	s->roi = clampi(s->roi, UH_ZONE_ROI_MIN, UH_ZONE_ROI_MAX);
 }
 
@@ -103,9 +105,9 @@ int uh_zone_apply_query(const char *query, UhZoneSettings *s, UhZoneTarget *t, u
 			else
 				bad = parse_flag(val, &next.swap);
 		} else if (!strcmp(key, "size"))
-			bad = parse_int(val, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX, &next.size);
+			bad = parse_int(val, 0, 1000, &next.size);  /* clamped below */
 		else if (!strcmp(key, "zoom"))
-			bad = parse_int(val, UH_ZONE_ZOOM_MIN, UH_ZONE_ZOOM_MAX, &next.zoom);
+			bad = parse_int(val, 0, 1000, &next.zoom);
 		else if (!strcmp(key, "place")) {
 			bad = -1;
 			for (int i = 0; i <= UH_ZONE_PLACE_FREE; i++)
@@ -144,6 +146,10 @@ int uh_zone_apply_query(const char *query, UhZoneSettings *s, UhZoneTarget *t, u
 			return -1;
 		}
 	}
+	next.size = clampi(next.size, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX);
+	next.zoom = clampi(next.zoom, UH_ZONE_ZOOM_MIN, UH_ZONE_ZOOM_MAX);
+	if (next.place == UH_ZONE_PLACE_FREE)
+		next.place = uh_zone_nearest_corner(next.wx, next.wy, next.size);
 	if (memcmp(&next, s, sizeof(next))) {
 		*s = next;
 		mask |= UH_ZONE_Q_SETTINGS;
@@ -165,6 +171,7 @@ int uh_zone_settings_load(const char *path, UhZoneSettings *s)
 {
 	FILE *f = fopen(path, "r");
 	char line[64];
+	int free_place = 0;  /* an older conf's dragged place: its corner is chosen once wx, wy are read too */
 
 	if (!f)
 		return -1;
@@ -175,10 +182,17 @@ int uh_zone_settings_load(const char *path, UhZoneSettings *s)
 		memset(&none, 0, sizeof(none));
 		if (nl)
 			*nl = '\0';
-		if (line[0] && line[0] != '#' && !strchr(line, '&'))
+		if (!strcmp(line, "place=free"))
+			free_place = 1;
+		else if (line[0] && line[0] != '#' && !strchr(line, '&')) {
+			if (!strncmp(line, "place=", 6))
+				free_place = 0;
 			(void)uh_zone_apply_query(line, s, &none, 0, err, sizeof(err));
+		}
 	}
 	fclose(f);
+	if (free_place)
+		s->place = UH_ZONE_PLACE_FREE;
 	uh_zone_sanitize(s);
 	return 0;
 }
@@ -260,20 +274,13 @@ UhZRect uh_zone_window_size(uint32_t frame_w, uint32_t frame_h, int size_pct)
 	return r;
 }
 
-/* v rounded to the nearest step of a, inside [0, max]; within `snap` of 0 or max it goes there (max itself need not
- * be a step: a frame whose width is no multiple of the step still gets the window onto its edge when it fits). */
-static uint32_t place_axis(uint64_t v, uint32_t max, uint32_t a, uint32_t snap)
+int uh_zone_nearest_corner(int wx, int wy, int size_pct)
 {
-	uint32_t r = (uint32_t)((v + a / 2) / a * a);
-	uint32_t max_aligned = max - max % a;
+	/* the window's middle, ‰ of the frame (its height is the same share of the frame's height as its width) */
+	int half = clampi(size_pct, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX) * 5;
+	int left = clampi(wx, 0, 1000) + half < 500, top = clampi(wy, 0, 1000) + half < 500;
 
-	if (r > max_aligned)
-		r = max_aligned;
-	if (v <= snap)
-		return 0;
-	if (v + snap >= max)
-		return max % a ? max_aligned : max;
-	return r;
+	return top ? (left ? UH_ZONE_PLACE_TL : UH_ZONE_PLACE_TR) : (left ? UH_ZONE_PLACE_BL : UH_ZONE_PLACE_BR);
 }
 
 UhZRect uh_zone_window_at(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy)
@@ -284,16 +291,12 @@ UhZRect uh_zone_window_at(uint32_t frame_w, uint32_t frame_h, UhZRect size, int 
 	uint32_t xmax = frame_w > r.w ? frame_w - r.w : 0, ymax = frame_h > r.h ? frame_h - r.h : 0;
 	uint32_t right = xmax - xmax % UH_ZONE_ALIGN_X, bottom = ymax - ymax % UH_ZONE_ALIGN_Y;
 
+	if (place == UH_ZONE_PLACE_FREE)
+		place = uh_zone_nearest_corner(wx, wy, frame_w ? (int)(r.w * 100 / frame_w) : UH_ZONE_SIZE_DEFAULT);
 	switch (place) {
 	case UH_ZONE_PLACE_TR: r.x = right; r.y = 0; break;
 	case UH_ZONE_PLACE_TL: r.x = 0; r.y = 0; break;
 	case UH_ZONE_PLACE_BL: r.x = 0; r.y = bottom; break;
-	case UH_ZONE_PLACE_FREE:
-		r.x = place_axis((uint64_t)clampi(wx, 0, 1000) * frame_w / 1000, xmax, UH_ZONE_ALIGN_X,
-			frame_w * UH_ZONE_SNAP_PCT / 100);
-		r.y = place_axis((uint64_t)clampi(wy, 0, 1000) * frame_h / 1000, ymax, UH_ZONE_ALIGN_Y,
-			frame_h * UH_ZONE_SNAP_PCT / 100);
-		break;
 	default: r.x = right; r.y = bottom; break;  /* BR */
 	}
 	return r;
