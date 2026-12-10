@@ -2,11 +2,14 @@
 # FPV Uhyliant camera guard (part of the image). The station notes on the camera every 20 s that it is there and
 # whether the drone is armed (/tmp/uh_station: at=<uptime> armed=1|0|u station=<ip>).
 #  - Wi-Fi off while armed, unless the station or the default route comes through it;
-#  - only when the last note said "not armed": no station for 180 s -> DHCP asked again, 900 s -> reboot.
-# The 180-s step only renews the address (udhcpc USR1): eth0 is never taken down for it. A dead link is uhnetwatch's
+#  - only when the last note said "not armed": no station for 90 s -> DHCP asked again, 180 s -> reboot (owner
+#    2026-12-10: «перезавантажувати через 3 хв»; was 900 s). Never while the drone was last seen armed («u» = unknown
+#    counts as armed) and never while a firmware update runs. The station notes every 20 s, so only a station that is
+#    gone (closed, or no link at all for 3 min on the ground) counts; a short loss in flight is armed = never.
+# The 90-s step only renews the address (udhcpc USR1): eth0 is never taken down for it. A dead link is uhnetwatch's
 # job (it bounces eth0 and restarts the camera); the old full network restart here (ifdown/ifup) cut WireGuard and
 # the video socket every time the station was simply closed, for nothing.
-# The 900-s reboot is noted first (uhplanned guard): the next start says «станції не було 15 хв» instead of a reason
+# The reboot is noted first (uhplanned guard): the next start says «станції не було 3 хв» instead of a reason
 # guessed from the chip (2026-12-10: it read «power-on» and looked like a power cut or a hang).
 #
 #   uhguard          watch (S99uhguard)
@@ -16,8 +19,8 @@ UPTIME=${UHG_UPTIME:-/proc/uptime}
 PIDS=${UHG_PIDS:-/var/run}
 STATE=${UHG_STATE:-/tmp/uhguard.state}
 KILL=${UHG_KILL:-kill} # tests: a stand-in (kill is a shell builtin)
-RENEW_S=180
-REBOOT_S=900
+RENEW_S=90
+REBOOT_S=180
 
 renew_address() {
 	pid=$(cat "$PIDS/udhcpc.eth0.pid" 2>/dev/null)
@@ -53,6 +56,8 @@ tick() {
 	if [ "$armed" = 0 ]; then
 		if [ $age -lt $RENEW_S ]; then
 			net_done=0
+		elif [ $age -ge $REBOOT_S ] && pidof sysupgrade >/dev/null 2>&1; then
+			: # a firmware update runs: it reboots the camera itself
 		elif [ $age -ge $REBOOT_S ]; then
 			logger -t uhguard "no station for $age s: reboot"
 			uhplanned guard "no station for $age s"

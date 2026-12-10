@@ -23,6 +23,7 @@ STANDINS = {
     "reboot": 'echo "reboot $*" >>"$UHT/calls"\n',
     "sync": 'echo sync >>"$UHT/calls"\n',
     "logread": 'cat "$UHT/log"\n',
+    "pidof": "exit 1\n",  # no firmware update running
     # 0x1F000C04 = PMPOR reg 1 (power stayed), 0x1F006008 = WDT reg 2; values in $UHT/reg_<address>
     "devmem": 'f="$UHT/reg_$1"\nif [ -n "$3" ]; then echo "devmem $*" >>"$UHT/calls"; printf "0x%04X\\n" "$3" >"$f"; exit 0; fi\n'
     '[ -f "$f" ] || exit 1\ncat "$f"\n',
@@ -45,7 +46,7 @@ class Base(unittest.TestCase):
         planned.write_text(f'#!/bin/sh\nexec sh "{(BIN / "uhplanned").as_posix()}" "$@"\n', newline="\n")
         planned.chmod(0o755)
         (self.root / "boot_id").write_text("b00t-1\n")
-        (self.root / "log").write_text("Dec 10 15:24:47 uhguard: no station for 903 s: reboot from 192.0.2.10\n")
+        (self.root / "log").write_text("Dec 10 15:24:47 uhguard: no station for 183 s: reboot from 192.0.2.10\n")
         (self.root / "os-release").write_text('NAME=Uhiles\nVERSION_ID="0.2.19"\n')
         (self.root / "pids" / "udhcpc.eth0.pid").write_text("847\n")
         (self.root / "udhcpc_alive").write_text("")
@@ -93,18 +94,18 @@ class Base(unittest.TestCase):
 
 class GuardTest(Base):
     def test_closed_station_renews_dhcp_once_and_never_takes_eth0_down(self):
-        self.station(seen=1000, now=1183)
+        self.station(seen=1000, now=1093)
         self.run_sh(BIN / "uhguard", "tick")
         calls = self.calls()
         self.assertIn("kill -USR1 847", calls)
         self.assertFalse([c for c in calls if "ifdown" in c or "ifup" in c or "reboot" in c], calls)
-        self.station(seen=1000, now=1300)
+        self.station(seen=1000, now=1150)
         self.run_sh(BIN / "uhguard", "tick")
         self.assertNotIn("kill -USR1 847", self.calls(), "once per absence")
 
     def test_fixed_address_nothing_to_renew(self):
         (self.root / "udhcpc_alive").unlink()
-        self.station(seen=1000, now=1183)
+        self.station(seen=1000, now=1093)
         self.run_sh(BIN / "uhguard", "tick")
         self.assertNotIn("kill -USR1 847", self.calls())
 
@@ -114,17 +115,32 @@ class GuardTest(Base):
         self.assertFalse([c for c in self.calls() if c.startswith(("kill -USR1", "reboot"))])
 
     def test_reboot_is_noted_with_the_log_before_it(self):
-        self.station(seen=1000, now=1903)
+        self.station(seen=1000, now=1183)
         self.run_sh(BIN / "uhguard", "tick")
         calls = self.calls()
         self.assertIn("reboot ", calls)
         self.assertLess(calls.index("sync"), calls.index("reboot "), "noted and synced first")
         note = (self.root / "etc/planned").read_text()
         self.assertIn("by=guard", note)
-        self.assertIn("why=no station for 903 s", note)
+        self.assertIn("why=no station for 183 s", note)
         copy = (self.root / "etc/lastlog.txt").read_text()
-        self.assertIn("no station for 903 s: reboot from x.x.x.x", copy, "the last line reaches the flash, no address")
+        self.assertIn("no station for 183 s: reboot from x.x.x.x", copy, "the last line reaches the flash, no address")
         self.assertFalse((self.root / "uh_station").exists())
+
+    def test_a_short_loss_or_an_armed_drone_never_reboots(self):
+        self.station(seen=1000, now=1170)  # 170 s: under 3 min
+        self.run_sh(BIN / "uhguard", "tick")
+        self.station(seen=1000, now=1400, armed="u")  # unknown = armed
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("reboot ", self.calls())
+
+    def test_no_reboot_while_a_firmware_update_runs(self):
+        pidof = self.root / "bin" / "pidof"
+        pidof.write_text('#!/bin/sh\n[ "$1" = sysupgrade ] && echo 99\n', newline="\n")
+        pidof.chmod(0o755)
+        self.station(seen=1000, now=1183)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("reboot ", self.calls())
 
     def test_first_note_of_a_shutdown_wins(self):
         self.run_sh(BIN / "uhplanned", "guard", "no station for 903 s")
@@ -176,6 +192,12 @@ class ReasonTest(Base):
         self.regs(power=0x0001)
         (self.root / "etc/netwatch.last").write_text("dead=120\n")
         self.assertEqual(self.reason()["reason"], "netwatch")
+
+    def test_the_last_alive_pulse_is_reported(self):
+        self.regs(power=0x0001)
+        (self.root / "etc/alive").write_text("boot=b00t-1 uptime=4700.12\n")
+        self.run_sh(BIN / "uhplanned", "guard", "no station for 183 s")
+        self.assertEqual(self.reason()["alive"], "4700.12")
 
     def test_start_sets_the_power_bit_and_forgets_the_note(self):
         text = (OVERLAY / "etc/init.d/S03uhlastboot").read_text()
