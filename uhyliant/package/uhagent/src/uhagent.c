@@ -8,7 +8,9 @@
  * pilot switched «Керування дроном через станцію» on, on the ground.
  *
  * The station sends the radio's channels (µs) over UDP; the agent passes them to the flight controller's
- * UART 50 times a second (MSP_SET_RAW_RC or MAVLink RC_CHANNELS_OVERRIDE). When the station's frames stop
+ * UART 50 times a second (MSP_SET_RAW_RC, MAVLink RC_CHANNELS_OVERRIDE, or CRSF RC_CHANNELS_PACKED on the flight
+ * controller's receiver port: owner 2026-12-10, «на польотнику режим crsf, тож камера має автоматично це виявити і
+ * посилати сигнал crsf»; the camera's boot scan names that port, rc_port= below). When the station's frames stop
  * for longer than the timeout, the failsafe chosen by the pilot applies, like a radio receiver's:
  *   stop   - send nothing: the flight controller's own failsafe takes over (recommended);
  *   hold   - keep the last channels for hold_ms, then stop;
@@ -52,6 +54,9 @@
  *   key=<32 hex>  udp=5770  control=0|1|2   (2: off until the station's status request switches it on)
  *   port=/dev/ttyS2  baud=115200  protocol=msp|mavlink|crsf   (the flight controller: read on request; written
  *                                                              only with control on and the MSP questions above)
+ *   rc_port=/dev/ttyS3  rc_baud=420000  rc_protocol=crsf|msp|mavlink   (where the channels go when not as `port`'s
+ *                         protocol on `port`: the flight controller's CRSF receiver input the boot scan found. The
+ *                         agent never sets its speed (the scan did, and holds it): at another speed it gets nothing)
  *   failsafe=stop|hold|values  timeout_ms=500  hold_ms=3000  fs=1500,1500,1000,1500,...
  *   metrics=127.0.0.1:80  temp_cmd=ipcinfo --temp      (tests point them elsewhere)
  *   fec=0                     (spares in %, until the station asks otherwise)
@@ -112,6 +117,11 @@ enum { ST_IDLE, ST_ACTIVE, ST_HOLD, ST_FAILSAFE };
 
 static char port[128] = "";
 static int baud = 115200, mavlink = 0, crsf = 0, udp_port = 5770, failsafe = FS_STOP;
+/* Where the channels go: the port, its speed and the protocol (MSP_SET_RAW_RC, MAVLink RC override or CRSF
+ * RC_CHANNELS_PACKED). None in the config = `port` in its own protocol (CRSF on a CRSF port too). */
+enum { RC_MSP, RC_MAVLINK, RC_CRSF };
+static char rc_path[128] = "";
+static int rc_baud = 0, rc_proto = RC_MSP, rc_proto_set = 0;
 /* hold_ms: the pilot's «Тримати останні команди» (owner 2026-12-10: typed in seconds, 3 s recommended, ≤10 s); the
  * station also sends it in every status request (value 11), taken at once: no restart, in the air too. */
 #define HOLD_MAX_MS 10000
@@ -138,6 +148,8 @@ static int enc_port = 80, watch_always = 0;
 static int ircut_pin1 = -1, ircut_pin2 = -1, irled_pin = -1;
 static char fec_to_host[64] = "";
 static char vp_path_conf[128] = "";  /* presets=<file>: where the camera keeps the station's video presets */
+/* auto_good=<file>: «Авто»'s last good rate in this boot (tmpfs: kept across the agent's restarts, gone at a reboot). */
+static char au_good_path[128] = "/tmp/uhauto.good";
 /* encfloor=<file> / encfloor_seen=<file>: the image's Waybeam floor and the one Waybeam fell back to (tests). */
 static char floor_path[128] = "/usr/share/uhyliant/venc-min-kbps";
 static char floor_seen_path[128] = "/tmp/uhvenc-floor";
@@ -211,6 +223,7 @@ static void load_config(const char *path) {
             snprintf(enc_host, sizeof enc_host, "%s", v);
         }
         else if (!strcmp(line, "presets")) snprintf(vp_path_conf, sizeof vp_path_conf, "%s", v);
+        else if (!strcmp(line, "auto_good")) snprintf(au_good_path, sizeof au_good_path, "%s", v);
         else if (!strcmp(line, "encfloor")) snprintf(floor_path, sizeof floor_path, "%s", v);
         else if (!strcmp(line, "encfloor_seen")) snprintf(floor_seen_path, sizeof floor_seen_path, "%s", v);
         else if (!strcmp(line, "mi_proc")) snprintf(mi_proc, sizeof mi_proc, "%s", v);
@@ -225,6 +238,12 @@ static void load_config(const char *path) {
             snprintf(fec_to_host, sizeof fec_to_host, "%s", v);
         }
         else if (!strcmp(line, "baud")) baud = atoi(v);
+        else if (!strcmp(line, "rc_port")) snprintf(rc_path, sizeof rc_path, "%s", v);
+        else if (!strcmp(line, "rc_baud")) rc_baud = atoi(v);
+        else if (!strcmp(line, "rc_protocol")) {
+            rc_proto = !strcmp(v, "mavlink") ? RC_MAVLINK : !strcmp(v, "msp") ? RC_MSP : RC_CRSF;
+            rc_proto_set = 1;
+        }
         else if (!strcmp(line, "protocol")) { mavlink = !strcmp(v, "mavlink"); crsf = !strcmp(v, "crsf"); }
         else if (!strcmp(line, "udp")) udp_port = atoi(v);
         else if (!strcmp(line, "timeout_ms")) timeout_ms = atoi(v);
@@ -249,9 +268,16 @@ static void load_config(const char *path) {
     if (hold_ms > HOLD_MAX_MS) hold_ms = HOLD_MAX_MS;
     if (fec_pct < 0) fec_pct = 0;
     if (fec_pct > 50) fec_pct = 50;
-    if (crsf) control = control_cap = 0;  /* channels go as MSP or MAVLink only */
-    if (!port[0]) control_cap = 0;
-    if (!have_key || (control && !port[0])) { fprintf(stderr, "uhagent: config needs a key (and a port for control)\n"); exit(2); }
+    if (!rc_path[0] && port[0]) {  /* the channels go to the flight controller's own port, in its protocol */
+        snprintf(rc_path, sizeof rc_path, "%s", port);
+        rc_baud = baud;
+        rc_proto = mavlink ? RC_MAVLINK : crsf ? RC_CRSF : RC_MSP;
+    } else if (rc_path[0] && !rc_proto_set) {
+        rc_proto = RC_CRSF;  /* a port of its own for the channels: the flight controller's receiver input */
+    }
+    if (rc_path[0] && rc_baud <= 0) rc_baud = !strcmp(rc_path, port) ? baud : 420000;
+    if (!rc_path[0]) control_cap = 0;
+    if (!have_key || (control && !rc_path[0])) { fprintf(stderr, "uhagent: config needs a key (and a port for control)\n"); exit(2); }
 }
 
 static speed_t speed_of(int b) {
@@ -298,6 +324,47 @@ static int write_msp(int fd, const uint16_t *c, int n) {
     for (int i = 3; i < 5 + size; i++) sum ^= buf[i];
     buf[5 + size] = sum;
     return (int)write(fd, buf, 6 + size);
+}
+
+/* CRSF's CRC-8 (DVB-S2, polynomial 0xD5), over a frame's type and payload. */
+static uint8_t crc8_dvb_s2(uint8_t crc, uint8_t a) {
+    crc ^= a;
+    for (int i = 0; i < 8; i++) crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0xD5) : (uint8_t)(crc << 1);
+    return crc;
+}
+
+/* A channel in µs as CRSF's 11-bit value, so that the flight controller reads the same µs as over MSP: Betaflight,
+ * INAV, ArduPilot and ExpressLRS all take µs = 1500 + (value − 992) · 5/8 (1000 → 192, 1500 → 992, 2000 → 1792).
+ * Kept to CRSF's 172…1811 (988…2012 µs, a radio's ends). */
+static uint16_t crsf_value(uint16_t us) {
+    int d = ((int)us - 1500) * 8;
+    int v = 992 + (d >= 0 ? (d + 2) / 5 : -((-d + 2) / 5));
+    return (uint16_t)(v < 172 ? 172 : v > 1811 ? 1811 : v);
+}
+
+/* CRSF RC_CHANNELS_PACKED (0x16): sync 0xC8 (to the flight controller), length 24, type, 16 channels × 11 bits
+ * little endian, CRC-8 DVB-S2 over type + payload. Channels the station did not send stay in the middle (992). */
+static int crsf_pack(uint8_t *buf, const uint16_t *c, int n) {
+    uint8_t *p = buf + 3;
+    memset(buf, 0, 26);
+    buf[0] = 0xC8; buf[1] = 24; buf[2] = 0x16;
+    uint32_t acc = 0;
+    int bits = 0, at = 0;
+    for (int i = 0; i < 16; i++) {
+        acc |= (uint32_t)(i < n ? crsf_value(c[i]) : 992) << bits;
+        bits += 11;
+        while (bits >= 8) { p[at++] = (uint8_t)(acc & 0xff); acc >>= 8; bits -= 8; }
+    }
+    uint8_t crc = 0;
+    for (int i = 2; i < 25; i++) crc = crc8_dvb_s2(crc, buf[i]);
+    buf[25] = crc;
+    return 26;
+}
+
+static int write_crsf(int fd, const uint16_t *c, int n) {
+    uint8_t buf[26];
+    crsf_pack(buf, c, n);
+    return (int)write(fd, buf, sizeof buf);
 }
 
 static void crc_acc(uint8_t b, uint16_t *crc) {
@@ -1230,6 +1297,83 @@ static void fc_ask(const uint8_t *values, int count, int64_t now) {
     }
 }
 
+/* ---- the port the channels go to ------------------------------------------------------------------------------
+ * The flight controller's own port (MSP / MAVLink, or a CRSF-only one), or its receiver input (CRSF) the camera's boot
+ * scan found beside the telemetry port: the scan set its speed and holds it open; here it is only checked, never set
+ * (a UART driver may note the rate it reached: within 3 %). Opened once, kept open; what the flight controller sends
+ * back on it (CRSF telemetry) is read and dropped, so the kernel's buffer never fills. */
+static int sc_get_speed(int fd);
+static int rc_fd = -1;  /* a port of its own; on the flight controller's own port the channels use fc_fd */
+static int rc_speed_bad = 0, rc_open_failed = 0;
+static int64_t rc_checked_ms = 0;
+
+static int rc_same(void) { return !strcmp(rc_path, port); }
+
+static int rc_speed_ok(int fd) {
+    int got = sc_get_speed(fd);
+    if (got <= 0 || rc_baud <= 0) return 1;  /* unknown (a file in the tests): taken as right */
+    return (got > rc_baud ? got - rc_baud : rc_baud - got) * 100 <= rc_baud * 3;
+}
+
+static int rc_open(int64_t now) {
+    if (rc_same()) {
+        if (fc_fd < 0) fc_fd = open_port();
+        rc_open_failed = fc_fd < 0;
+        if (fc_fd >= 0 && (rc_checked_ms == 0 || now - rc_checked_ms >= 1000)) {
+            rc_speed_bad = fc_speed_bad || !rc_speed_ok(fc_fd);
+            rc_checked_ms = now;
+        }
+        return fc_fd;
+    }
+    if (rc_fd < 0) {
+        rc_fd = open(rc_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        rc_open_failed = rc_fd < 0;
+        if (rc_fd < 0) return -1;
+        struct termios t, raw;
+        if (tcgetattr(rc_fd, &t) == 0) {
+            /* The raw mode only when the scan left it otherwise: every tcsetattr reprograms the camera's UART. */
+            raw = t;
+            cfmakeraw(&raw);
+            raw.c_cflag |= CLOCAL | CREAD;
+            if (raw.c_iflag != t.c_iflag || raw.c_oflag != t.c_oflag || raw.c_lflag != t.c_lflag ||
+                raw.c_cflag != t.c_cflag)
+                tcsetattr(rc_fd, TCSANOW, &raw);
+        }
+        rc_checked_ms = 0;
+    }
+    if (rc_checked_ms == 0 || now - rc_checked_ms >= 1000) {  /* an ioctl only: the UART is not touched */
+        rc_speed_bad = !rc_speed_ok(rc_fd);
+        rc_checked_ms = now;
+    }
+    return rc_fd;
+}
+
+static void rc_close(void) {
+    if (rc_same()) {
+        if (fc_fd >= 0) close(fc_fd);
+        fc_fd = -1;
+    } else if (rc_fd >= 0) {
+        close(rc_fd);
+        rc_fd = -1;
+    }
+    rc_checked_ms = 0;
+}
+
+static void rc_drain(void) {
+    if (rc_fd < 0) return;
+    uint8_t junk[256];
+    for (int i = 0; i < 8; i++) {
+        ssize_t n = read(rc_fd, junk, sizeof junk);
+        if (n < (ssize_t)sizeof junk) break;
+    }
+}
+
+static int rc_write(int fd, const uint16_t *c, int n) {
+    if (rc_proto == RC_CRSF) return write_crsf(fd, c, n);
+    if (rc_proto == RC_MAVLINK) return write_mavlink(fd, c, n);
+    return write_msp(fd, c, n);
+}
+
 static int state_at(int64_t now) {
     if (last_frame_ms < 0) return ST_IDLE;
     int64_t age = now - last_frame_ms;
@@ -1302,6 +1446,16 @@ static int ap_qp = -1;  /* video0.max_qp as the agent set it (-1 not yet) */
 static int share_pct = 0;
 /* «Авто»: its bitrate/frames, the reason of its last step (codes the station turns into words), the trend. */
 static int au_on = 0, au_kbps = 0, au_fps = 0, au_bad = 0, au_good = 0, au_reason = 0, au_why = 0, au_trend = 0;
+/* Where «Авто» starts and how fast it climbs (2.1.5 on the owner's drone, 2026-12-10: every flight began at 0.1 Mbit/s ·
+ * 10 fps and took ~4 minutes to reach 3 Mbit/s). It began from what the encoder held, and the encoder keeps the last
+ * rate set: the lowest after a no-station drop (LINK_OUT_MS, e.g. at «Вийти» or a lost link), then ×1.1 every 10 clean
+ * seconds. Now it starts at the last rate the link was PROVEN good at (au_good_*, kept in au_good_path), else no lower
+ * than the middle of its limits, and climbs quickly while the link stays clean (au_fast): ×2 each clean second up to
+ * that proven rate (after a start or a drop), ×1.25 every 2 clean seconds above it; the first bad second ends the quick
+ * climb (the usual rules from then on). The drop to the lowest without the station stays. */
+static int au_good_k = 0, au_good_f = 0, au_fast = 0, au_target = 0;
+#define AU_FAST_TO_TARGET 2.0  /* up to the proven rate: ×2 each clean second */
+#define AU_FAST_BEYOND 1.25    /* above it (or none proven yet): ×1.25 every 2 clean seconds */
 enum { AR_NONE, AR_START, AR_DOWN, AR_LOWEST, AR_UP, AR_TOP, AR_LIMITS, AR_NO_STATION };
 
 static int vp_parse(const char *text, vpreset *slots, uint32_t *id, int *lim) {
@@ -1625,10 +1779,42 @@ static int fps_ceiling(int kbps, int low, int high) {
 }
 static int round64(double kbps) { return (int)((kbps / 64.0) + 0.5) * 64; }
 
+static void au_good_load(void) {
+    FILE *f = fopen(au_good_path, "r");
+    int k = 0, fr = 0;
+    if (!f) return;
+    if (fscanf(f, "%d %d", &k, &fr) == 2 && k >= 64 && k <= VP_KBPS_CAP && fr >= 1 && fr <= 120) {
+        au_good_k = k;
+        au_good_f = fr;
+    }
+    fclose(f);
+}
+
+/* The link was clean at «Авто»'s present rate long enough: that rate is the one to start (and come back) at. */
+static void au_good_note(void) {
+    if (au_kbps == au_good_k && au_fps == au_good_f) return;
+    au_good_k = au_kbps;
+    au_good_f = au_fps;
+    char tmp[140];
+    snprintf(tmp, sizeof tmp, "%s.t", au_good_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "%d %d\n", au_good_k, au_good_f);
+    fclose(f);
+    rename(tmp, au_good_path);
+}
+
 static void au_start(int kbps, int fps, int w, int h) {
     int high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP;
     int fhigh = lim_max_f < fps_cap_for(w, h) ? lim_max_f : fps_cap_for(w, h);
-    if (kbps <= 0) kbps = (lim_min_k + high) / 2;
+    if (au_good_k > 0) {
+        kbps = au_good_k;  /* the last rate the link was proven good at, in this boot */
+        fps = au_good_f;
+    } else if (kbps < (lim_min_k + high) / 2) {
+        /* None proven yet: never from a lowered leftover (the encoder keeps the lowest of a no-station drop). */
+        kbps = (lim_min_k + high) / 2;
+        fps = 0;
+    }
     if (kbps < lim_min_k) kbps = lim_min_k;
     if (kbps > high) kbps = high;
     au_kbps = round64(kbps);
@@ -1638,6 +1824,8 @@ static void au_start(int kbps, int fps, int w, int h) {
     au_fps = fps < c ? fps : c;
     au_bad = au_good = 0;
     au_reason = AR_START; au_why = 0; au_trend = 0;
+    au_fast = 1;
+    au_target = au_good_k;
     au_on = 1;
 }
 
@@ -1654,6 +1842,7 @@ static void au_second(int w, int h) {
     int good = !why && rep_loss100 < 50 && rep_jitter < 15 && (rep_ping < 0 || rep_ping * 10 < lim_delay * 8);
     au_bad = why ? au_bad + 1 : 0;
     au_good = good ? au_good + 1 : 0;
+    if (why) au_fast = 0;  /* the quick climb ends at the first bad second */
     /* The pilot may have moved the limits: inside them at once. */
     int k0 = au_kbps, f0 = au_fps;
     if (au_kbps < low) au_kbps = low;
@@ -1679,8 +1868,25 @@ static void au_second(int w, int h) {
         }
         au_why = why; au_trend = 1;
         au_reason = (au_kbps != before_k || au_fps != before_f) ? AR_DOWN : AR_LOWEST;
+    } else if (au_fast && good) {
+        /* The quick climb: up to the proven rate ×2 each clean second, above it ×1.25 every 2 clean seconds. */
+        int below = au_target > 0 && au_kbps < au_target;  /* back to a rate proven good */
+        int top = below && au_target < high ? au_target : high;
+        if (au_kbps >= high) {
+            au_fast = 0;
+            au_good_note();
+        } else if (au_good >= (below ? 1 : 2)) {
+            au_good = 0;
+            au_good_note();  /* clean at this rate: proven */
+            int stepped = round64(au_kbps * (below ? AU_FAST_TO_TARGET : AU_FAST_BEYOND));
+            if (stepped <= au_kbps) stepped = au_kbps / 64 * 64 + 64;
+            au_kbps = stepped < top ? stepped : top;
+            au_fps = fps_ceiling(au_kbps, flow, fhigh);
+            au_why = 0; au_reason = AR_UP; au_trend = 2;
+        }
     } else if (au_good >= react[r][1]) {
         au_good = 0;
+        au_good_note();  /* clean at this rate long enough: proven */
         int before_k = au_kbps, before_f = au_fps;
         int c = fps_ceiling(au_kbps, flow, fhigh);
         if (au_fps < c) {
@@ -1718,6 +1924,7 @@ static int vp_share(void) {
 
 static void *vp_loop(void *unused) {
     (void)unused;
+    au_good_load();
     int64_t next_second = 0;
     uint32_t seen = 0;
     int was_sel = 0;
@@ -1763,8 +1970,10 @@ static void *vp_loop(void *unused) {
                     au_reason = AR_NO_STATION; au_why = 0; au_trend = 1; au_bad = au_good = 0;
                 }
             } else if (au_reason == AR_NO_STATION) {
-                au_reason = AR_NONE;  /* heard again: climbs back from the lowest the usual way */
+                au_reason = AR_NONE;  /* heard again: climbs back quickly to the last proven rate while the link is clean */
                 au_trend = 0;
+                au_fast = 1;
+                au_target = au_good_k;
             }
             if (!out && second && rep_valid && rep_count != seen) {
                 seen = rep_count;
@@ -1970,6 +2179,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
              * channels, no failsafe positions, nothing written until the station's next channels. */
             int on = count >= 2 && (b[11] & 2);
             if (on != control) { control = on; last_frame_ms = -1; ch_count = 0; }
+            if (on) rc_open(now);  /* its state (speed, opens) in this very answer */
         }
         if (enc_host[0]) vp_request(b + 9, count, now);
         if (count >= 12) {
@@ -1980,10 +2190,12 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         /* Status (little endian): "UH" version 0x82 seq state frames(u32) rejected(u32) age_ms(u16) failsafe
          * control temp(i16, 0.1 °C) load(u16, ×100) uptime(u32 s) flags(bit 0: /metrics read, bit 1: the video
          * is watched, bit 2: spares go from the video's own port, bit 3: the encoder bridge is there, bit 4: control=2, the
-         * controls are switched by the status request, bit 6: the hold time is taken from the status request)
+         * controls are switched by the status request, bit 6: the hold time is taken from the status request, bit 7:
+         * the channels' port cannot be written: at another speed than the scan's, or it does not open)
          * fec_pct(u8) flows(u8)
          * fec_data(u32) fec_spares(u32) copies(u32), (v5) fc(u8: bit 0 a port in the config, bit 1 the data go out
-         * now, bit 2 the port is at another speed, bit 3 the port does not open, bit 4 MSP, bit 5 MAVLink, bit 6 CRSF)
+         * now, bit 2 the port is at another speed, bit 3 the port does not open, bit 4 MSP, bit 5 MAVLink, bit 6 CRSF,
+         * bit 7 the channels go as CRSF RC_CHANNELS_PACKED)
          * fc_bytes(u32) fc_packets(u32) fc_asks(u32) fc_refused(u32), mlen(u16) then mlen bytes of /metrics lines,
          * then the tag. */
         uint8_t r[63 + METRICS_MAX + VP_BLOCK + MAC_LEN], tag[32];
@@ -1999,12 +2211,14 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         r[21] = t & 0xff; r[22] = t >> 8; r[23] = load_c & 0xff; r[24] = load_c >> 8;
         memcpy(r + 25, &uptime_s, 4);
         r[29] = (uint8_t)((metrics_ok ? 1 : 0) | (fec_sock >= 0 ? 2 : 0) | (fec_raw_ok ? 4 : 0) | (enc_host[0] ? 8 : 0) |
-                          (control_cap ? 16 : 0) | (enc_host[0] ? 32 : 0) | 64);
+                          (control_cap ? 16 : 0) | (enc_host[0] ? 32 : 0) | 64 |
+                          (rc_path[0] && (rc_speed_bad || rc_open_failed) ? 128 : 0));
         r[30] = (uint8_t)fec_pct; r[31] = (uint8_t)fec_flows_live(now);
         memcpy(r + 32, &fec_data, 4); memcpy(r + 36, &fec_spares, 4); memcpy(r + 40, &copies, 4);
         r[44] = (uint8_t)((port[0] ? 1 : 0) | (fc_reading(now) && fc_fd >= 0 && !fc_speed_bad ? 2 : 0) |
                           (fc_speed_bad ? 4 : 0) | (fc_open_failed ? 8 : 0) |
-                          (port[0] ? (mavlink ? 32 : crsf ? 64 : 16) : 0));
+                          (port[0] ? (mavlink ? 32 : crsf ? 64 : 16) : 0) |
+                          (rc_path[0] && rc_proto == RC_CRSF ? 128 : 0));
         memcpy(r + 45, &fc_bytes, 4); memcpy(r + 49, &fc_packets, 4);
         memcpy(r + 53, &fc_asks, 4); memcpy(r + 57, &fc_refused, 4);
         r[61] = mlen & 0xff; r[62] = mlen >> 8;
@@ -2198,11 +2412,6 @@ static int sc_change(sc_port *p, int speed) {
 }
 
 /* --- recognising what streams ---------------------------------------------------------------------------------- */
-static uint8_t crc8_dvb_s2(uint8_t crc, uint8_t a) {
-    crc ^= a;
-    for (int i = 0; i < 8; i++) crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0xD5) : (uint8_t)(crc << 1);
-    return crc;
-}
 
 static const struct { uint32_t id; uint8_t extra; } mav_extra[] = {
     {0, 50},    {1, 124},   {2, 137},   {22, 220},  {24, 24},   {26, 170},  {27, 144},  {29, 115},  {30, 39},
@@ -2266,7 +2475,9 @@ static int sc_mavlink(const uint8_t *b, int n, char *variant) {
     return good;
 }
 
-static int sc_crsf(const uint8_t *b, int n) {
+/* CRSF frames; *rx: some are RC_CHANNELS_PACKED (0x16) or LINK_STATISTICS (0x14), which only a radio receiver sends:
+ * then the port is a receiver's output to the camera, not the flight controller's receiver input (never driven). */
+static int sc_crsf(const uint8_t *b, int n, int *rx) {
     int good = 0;
     for (int i = 0; i + 4 <= n; i++) {
         if (b[i] != 0xC8 && b[i] != 0xEA && b[i] != 0xEE && b[i] != 0xEC) continue;
@@ -2274,7 +2485,11 @@ static int sc_crsf(const uint8_t *b, int n) {
         if (len < 2 || len > 62 || i + 2 + len > n) continue;
         uint8_t c = 0;
         for (int k = 2; k < 1 + len; k++) c = crc8_dvb_s2(c, b[i + k]);
-        if (c == b[i + 1 + len]) { good++; i += 1 + len; }
+        if (c == b[i + 1 + len]) {
+            good++;
+            if (rx && (b[i + 2] == 0x16 || b[i + 2] == 0x14)) *rx = 1;
+            i += 1 + len;
+        }
     }
     return good;
 }
@@ -2321,7 +2536,11 @@ static int sc_sport(const uint8_t *b, int n) {
 static const char *sc_identify(const uint8_t *b, int n, char *variant) {
     if (sc_msp(b, n, variant) >= 1) return "MSP";
     if (sc_mavlink(b, n, variant) >= 1) return "MAVLink";
-    if (sc_crsf(b, n) >= 2) return "CRSF";
+    int rx = 0;
+    if (sc_crsf(b, n, &rx) >= 2) {
+        if (variant) snprintf(variant, 12, "%s", rx ? "RX" : "");
+        return "CRSF";
+    }
     if (sc_ltm(b, n) >= 2) return "LTM";
     if (sc_sport(b, n) >= 2) return "SmartPort";
     return "";
@@ -2463,15 +2682,20 @@ static int sc_main(int argc, char **argv) {
     }
 
     /* 1. The saved flight controller, if it still answers at its speed. */
-    char saved[512], sport[64] = "", sproto[16] = "";
-    int sbaud = 0, quick = 0;
+    char saved[512], sport[64] = "", sproto[16] = "", rcport[64] = "";
+    int sbaud = 0, quick = 0, rcbaud = 0, rcknown = 0;
     sc_read_file(sc_conf, saved, sizeof saved);
     for (char *line = strtok(saved, "\n"); line; line = strtok(NULL, "\n")) {
         if (!strncmp(line, "port=", 5)) snprintf(sport, sizeof sport, "%s", line + 5);
         else if (!strncmp(line, "baud=", 5)) sbaud = atoi(line + 5);
         else if (!strncmp(line, "protocol=", 9)) snprintf(sproto, sizeof sproto, "%s", line + 9);
+        else if (!strncmp(line, "rc=", 3)) {
+            /* «rc=<port> <speed> CRSF»: the flight controller's receiver input; «rc=none»: there was none */
+            rcknown = 1;
+            if (sscanf(line + 3, "%63s %d", rcport, &rcbaud) != 2 || strncmp(rcport, "/dev/", 5)) rcport[0] = 0;
+        }
     }
-    for (int i = 0; i < sc_n && sport[0] && sbaud > 0; i++) {
+    for (int i = 0; i < sc_n && sport[0] && sbaud > 0 && rcknown; i++) {
         sc_port *p = &sc[i];
         if (p->fd < 0 || strcmp(p->path, sport) || sc_is_avoided(p->path, sbaud)) continue;
         if (sc_change(p, sbaud) != 0) break;
@@ -2482,6 +2706,24 @@ static int sc_main(int argc, char **argv) {
         if (p->proto[0] && !strcmp(p->proto, sproto)) { p->done = 1; quick = 1; }
         else p->proto[0] = 0;
         break;
+    }
+    /* The saved receiver input too (only listened to: the flight controller's CRSF telemetry), else a full scan. */
+    if (quick && rcport[0] && strcmp(rcport, sport)) {
+        quick = 0;
+        for (int i = 0; i < sc_n; i++) {
+            sc_port *p = &sc[i];
+            if (p->fd < 0 || strcmp(p->path, rcport) || sc_is_avoided(p->path, rcbaud)) continue;
+            if (sc_change(p, rcbaud) != 0) break;
+            int one[1] = {i};
+            p->len = 0;
+            sc_listen_for(one, 1, 1000);
+            if (!strcmp(p->proto, "CRSF") && strcmp(p->variant, "RX")) { p->done = 1; quick = 1; }
+            else p->proto[0] = 0;
+            break;
+        }
+        if (!quick)
+            for (int i = 0; i < sc_n; i++)  /* the main one is found: the full scan looks only at the others */
+                if (!strcmp(sc[i].path, sport)) sc[i].done = 1;
     }
 
     /* 2. Every port at every speed (the saved one first), unless the saved one answered. */
@@ -2535,15 +2777,30 @@ static int sc_main(int argc, char **argv) {
             sc_add(state, sizeof state, &at, "unknown=%s %d\n", p->path, p->stream);
         if (hold && p->speed > 0) sc_add(list, sizeof list, &lat, "%s %d\n", p->path, p->speed);
     }
+    /* The channels' port: the flight controller's CRSF receiver input (the best one itself when it is CRSF). */
+    int rc = -1;
+    for (int i = 0; i < sc_n; i++) {
+        sc_port *p = &sc[i];
+        if (p->fd < 0 || strcmp(p->proto, "CRSF") || !strcmp(p->variant, "RX")) continue;
+        if (rc < 0 || i == best) rc = i;
+    }
+    char rcline[96] = "none";
+    if (rc >= 0) {
+        snprintf(rcline, sizeof rcline, "%s %d CRSF", sc[rc].path, sc[rc].speed);
+        sc_add(state, sizeof state, &at, "rc=%s\n", rcline);
+    }
     if (hung[0]) sc_add(state, sizeof state, &at, "hung=%s\n", hung);
     if (best >= 0) {
-        /* The flash only when the flight controller changed (a quick boot writes nothing). */
-        char conf[300], same[256], old[512];
+        /* The flash only when the flight controller changed (a quick boot writes nothing). A variant not heard this
+         * time (MSP's name may be late) keeps the saved one. */
+        char conf[400], same[256], old[512], variant[16];
         snprintf(same, sizeof same, "port=%s\nbaud=%d\nprotocol=%s\n", sc[best].path, sc[best].speed, sc[best].proto);
-        snprintf(conf, sizeof conf, "%svariant=%s\n", same, sc[best].variant);
         sc_read_file(sc_conf, old, sizeof old);
-        if (strncmp(old, same, strlen(same)) || (sc[best].variant[0] && strcmp(old, conf)))
-            sc_write_file(sc_conf, conf, 1);
+        snprintf(variant, sizeof variant, "%s", sc[best].variant);
+        char *was = strstr(old, "variant=");
+        if (!variant[0] && !strncmp(old, same, strlen(same)) && was) sscanf(was + 8, "%11[^\n]", variant);
+        snprintf(conf, sizeof conf, "%svariant=%s\nrc=%s\n", same, variant, rcline);
+        if (strcmp(old, conf)) sc_write_file(sc_conf, conf, 1);
     }
     sc_write_file(sc_list, list, 0);
     sc_write_file(sc_state, state, 0);
@@ -2600,6 +2857,7 @@ int main(int argc, char **argv) {
         if (sock < 0 || bind(sock, (struct sockaddr *)&addr4, sizeof addr4) < 0) { perror("uhagent: udp"); return 3; }
     }
     if (fec_start() < 0) { perror("uhagent: fec"); return 3; }
+    if (control) rc_open(now_ms());
     int64_t next = now_ms();
     for (;;) {
         /* Slept to the microsecond: a wait cut to whole milliseconds woke the loop several times a tick for nothing. */
@@ -2649,11 +2907,12 @@ int main(int argc, char **argv) {
         int n = 0;
         if (st == ST_ACTIVE || st == ST_HOLD) { out = ch; n = ch_count; }
         else if (st == ST_FAILSAFE && failsafe == FS_VALUES && fs_count) { out = fs_ch; n = fs_count; }
+        rc_drain();
         if (!control || !out || !n) continue;  /* no control, idle or "stop": nothing to the flight controller */
-        if (fc_fd < 0) fc_fd = open_port();
-        if (fc_fd < 0) continue;
-        int w = mavlink ? write_mavlink(fc_fd, out, n) : write_msp(fc_fd, out, n);
-        if (w < 0 && errno != EAGAIN) { close(fc_fd); fc_fd = -1; }
+        int fd = rc_open(now);
+        if (fd < 0 || rc_speed_bad) continue;  /* at another speed: nothing (never garbage on its receiver input) */
+        int w = rc_write(fd, out, n);
+        if (w < 0 && errno != EAGAIN) rc_close();
         else sent++;
     }
 }
