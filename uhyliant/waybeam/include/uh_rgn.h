@@ -1,0 +1,29 @@
+#ifndef UH_RGN_H
+#define UH_RGN_H
+
+#include <stdint.h>
+
+/*
+ * FPV Uhyliant: MI_RGN overlays on VPE port0 shared by our windows in the one video stream (the USB picture uh_pip,
+ * the zone uh_zone). MI_RGN is one device per process: initialised once, de-initialised when the last user goes.
+ * Layouts as in Waybeam's debug_osd.c (the SigmaStar SDK's). Not used together with Waybeam's debug OSD.
+ */
+
+enum { UH_RGN_ARGB1555 = 0, UH_RGN_RGB565 = 5 };
+
+/* 0 = MI_RGN is there and initialised (counted: every acquire needs a release). */
+int uh_rgn_acquire(void);
+void uh_rgn_release(void);
+
+/* A region `handle` of w×h at x,y on VPE port0, shown, all of it opaque black (rgb565) / opaque black (argb1555).
+ * 0 = shown. */
+int uh_rgn_show(unsigned handle, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int pixfmt);
+/* Moves a shown region without making it again; -1 = this SDK cannot (then hide + show). */
+int uh_rgn_move(unsigned handle, uint32_t x, uint32_t y);
+/* Detached (a frame being composed may still read it: waits a moment) and destroyed. */
+void uh_rgn_hide(unsigned handle);
+/* The region's pixels (16-bit) and its line stride in bytes; 0 = there. */
+int uh_rgn_canvas(unsigned handle, uint8_t **pixels, uint32_t *stride);
+void uh_rgn_update(unsigned handle);
+
+#endif /* UH_RGN_H */

@@ -1,0 +1,25 @@
+#!/bin/sh
+# FPV Uhyliant: Waybeam (S95) starts the encoder only after the flight controller scan (S00uhfc) is done, so no UART
+# speed is ever changed under a running video pipeline. At most 20 s (a scan of every port at every speed ≈ 7 s).
+STATE=${UHFC_STATE:-/tmp/uhfc.state}
+WAIT=${UHFC_WAIT:-200}
+
+case "$1" in
+start)
+	n=0
+	while [ ! -f "$STATE" ] && [ "$n" -lt "$WAIT" ]; do
+		usleep 100000 2>/dev/null || sleep 1
+		n=$((n + 1))
+	done
+	if [ -f "$STATE" ]; then
+		logger -t uhfc "$(tr '\n' ' ' <"$STATE")" 2>/dev/null
+	else
+		logger -t uhfc "the flight controller scan did not finish in time: Waybeam starts anyway" 2>/dev/null
+	fi
+	;;
+stop | restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac

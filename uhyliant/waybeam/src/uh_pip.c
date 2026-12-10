@@ -11,6 +11,8 @@
  */
 #include "uh_pip.h"
 #include "uh_pip_core.h"
+#include "uh_rgn.h"
+#include "uh_zone.h"
 
 #include "star6e.h"
 #include "star6e_vpe_ports.h"
@@ -45,42 +47,11 @@
 #define UH_PIP_PORT_COOLDOWN_MS 500   /* nor reopen it sooner */
 #define UH_PIP_PORT_FIRST_FRAME_MS 1000
 
-/* ── MI_RGN (layouts as in Waybeam's debug_osd.c, the SigmaStar SDK's) ─────────────────────────────────────── */
-enum { RGN_PIXFMT_ARGB1555 = 0 };
-enum { RGN_TYPE_OSD = 0 };
-typedef struct { unsigned int width, height; } RgnSize;
-typedef struct { int type; int pix_fmt; RgnSize size; } RgnCnf;
-typedef struct { int inv_col_on; int lower_than_thresh; unsigned int lum_thresh;
-	unsigned short div_w, div_h; } RgnInv;
-typedef struct { unsigned int layer; int const_alpha_on; unsigned char bg_fg_alpha[2]; RgnInv invert; } RgnOsd;
-typedef struct { unsigned int x, y; } RgnPoint;
-typedef struct { unsigned int layer; RgnSize size; unsigned int color; } RgnCover;
-typedef struct { int show; RgnPoint point; union { RgnCover cover; RgnOsd osd; }; } RgnChn;
-typedef struct { unsigned char alpha, red, green, blue; } RgnPale;
-typedef struct { RgnPale element[256]; } RgnPal;
+/* ── The overlay (MI_RGN through uh_rgn, shared with the zone) ────────────────────────────────────────────── */
 typedef struct {
-	uint64_t phy;
-	unsigned long virt;
-	struct { uint32_t w, h; } size;
-	uint32_t stride;
-	int pix_fmt;
-} RgnCanvas;
-#define RGN_MODID_VPE 0
-
-typedef struct {
-	void *lib;
-	int (*init)(RgnPal *);
-	int (*deinit)(void);
-	int (*create)(unsigned int, RgnCnf *);
-	int (*destroy)(unsigned int);
-	int (*attach)(unsigned int, i6_sys_bind *, RgnChn *);
-	int (*detach)(unsigned int, i6_sys_bind *);
-	int (*canvas)(unsigned int, RgnCanvas *);
-	int (*update)(unsigned int);
-	int inited;
+	int acquired;
 	int attached;
 	UhRect rect;  /* where the region sits in the frame, and its size */
-	i6_sys_bind bind;
 } Rgn;
 
 /* ── MI_SYS output buffers (layout from Waybeam's star6e_luma_tap.c) ───────────────────────────────────────── */
@@ -150,6 +121,37 @@ static int g_worker_started;
 static volatile int g_run;
 static uint32_t g_fw, g_fh;
 static int g_rgn_busy;
+/* For the zone (uh_zone): the USB picture is wanted swapped (port1 is ours then, the zone gives it up: owner
+ * 2026-12-10 «Юсб в приорітеті»), and where the small USB picture is shown (the zone never covers it). */
+static int g_port1_wanted;
+static int g_shown;
+static UhRect g_shown_rect;
+
+int uh_pip_port1_wanted(void)
+{
+	return __atomic_load_n(&g_port1_wanted, __ATOMIC_RELAXED);
+}
+
+int uh_pip_shown_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h)
+{
+	int shown;
+	pthread_mutex_lock(&g_lock);
+	shown = g_shown;
+	*x = g_shown_rect.x;
+	*y = g_shown_rect.y;
+	*w = g_shown_rect.w;
+	*h = g_shown_rect.h;
+	pthread_mutex_unlock(&g_lock);
+	return shown;
+}
+
+static void set_shown(int shown, UhRect r)
+{
+	pthread_mutex_lock(&g_lock);
+	g_shown = shown;
+	g_shown_rect = r;
+	pthread_mutex_unlock(&g_lock);
+}
 
 static uint64_t now_us(void)
 {
@@ -408,37 +410,10 @@ static void usb_stop(Usb *u)
 }
 
 /* ── MI_RGN overlay ─────────────────────────────────────────────────────────────────────────────────────────── */
-static int rgn_load(Rgn *r)
-{
-	if (r->lib)
-		return 0;
-	r->lib = dlopen("libmi_rgn.so", RTLD_LAZY | RTLD_GLOBAL);
-	if (!r->lib)
-		return -1;
-	r->init = (int (*)(RgnPal *))dlsym(r->lib, "MI_RGN_Init");
-	r->deinit = (int (*)(void))dlsym(r->lib, "MI_RGN_DeInit");
-	r->create = (int (*)(unsigned int, RgnCnf *))dlsym(r->lib, "MI_RGN_Create");
-	r->destroy = (int (*)(unsigned int))dlsym(r->lib, "MI_RGN_Destroy");
-	r->attach = (int (*)(unsigned int, i6_sys_bind *, RgnChn *))dlsym(r->lib, "MI_RGN_AttachToChn");
-	r->detach = (int (*)(unsigned int, i6_sys_bind *))dlsym(r->lib, "MI_RGN_DetachFromChn");
-	r->canvas = (int (*)(unsigned int, RgnCanvas *))dlsym(r->lib, "MI_RGN_GetCanvasInfo");
-	r->update = (int (*)(unsigned int))dlsym(r->lib, "MI_RGN_UpdateCanvas");
-	if (!r->init || !r->deinit || !r->create || !r->destroy || !r->attach || !r->detach || !r->canvas ||
-	    !r->update) {
-		dlclose(r->lib);
-		r->lib = NULL;
-		return -1;
-	}
-	return 0;
-}
-
 static void rgn_off(Rgn *r)
 {
 	if (r->attached) {
-		r->detach(UH_PIP_RGN_HANDLE, &r->bind);
-		/* a frame mid-composite may still read the canvas (Waybeam's debug OSD: MMU fault otherwise) */
-		usleep(UH_PIP_RGN_SETTLE_US);
-		r->destroy(UH_PIP_RGN_HANDLE);
+		uh_rgn_hide(UH_PIP_RGN_HANDLE);
 		r->attached = 0;
 	}
 	memset(&r->rect, 0, sizeof(r->rect));
@@ -447,65 +422,27 @@ static void rgn_off(Rgn *r)
 static void rgn_deinit(Rgn *r)
 {
 	rgn_off(r);
-	if (r->inited) {
-		r->deinit();
-		r->inited = 0;
-	}
-	if (r->lib) {
-		dlclose(r->lib);
-		r->lib = NULL;
+	if (r->acquired) {
+		uh_rgn_release();
+		r->acquired = 0;
 	}
 }
 
 /* The overlay at rect (created again only when it moved or changed size). */
 static int rgn_set(Rgn *r, UhRect rect)
 {
-	RgnCnf cnf;
-	RgnChn chn;
-	RgnCanvas cv;
-
 	if (r->attached && !memcmp(&r->rect, &rect, sizeof(rect)))
 		return 0;
 	rgn_off(r);
-	if (rgn_load(r) != 0)
-		return -1;
-	if (!r->inited) {
-		RgnPal pal;
-		memset(&pal, 0, sizeof(pal));
-		if (r->init(&pal) != 0)
+	if (!r->acquired) {
+		if (uh_rgn_acquire() != 0)
 			return -1;
-		r->inited = 1;
+		r->acquired = 1;
 	}
-	memset(&cnf, 0, sizeof(cnf));
-	cnf.type = RGN_TYPE_OSD;
-	cnf.pix_fmt = RGN_PIXFMT_ARGB1555;
-	cnf.size.width = rect.w;
-	cnf.size.height = rect.h;
-	if (r->create(UH_PIP_RGN_HANDLE, &cnf) != 0)
+	if (uh_rgn_show(UH_PIP_RGN_HANDLE, rect.x, rect.y, rect.w, rect.h, UH_RGN_ARGB1555) != 0)
 		return -1;
-	memset(&chn, 0, sizeof(chn));
-	chn.show = 1;
-	chn.point.x = rect.x;
-	chn.point.y = rect.y;
-	chn.osd.layer = 0;
-	chn.osd.const_alpha_on = 0;
-	chn.osd.bg_fg_alpha[0] = 0x00;  /* ARGB1555 alpha bit 0: see-through */
-	chn.osd.bg_fg_alpha[1] = 0xFF;  /* alpha bit 1: opaque */
-	r->bind.module = RGN_MODID_VPE;
-	r->bind.device = 0;
-	r->bind.channel = 0;
-	r->bind.port = 0;
-	if (r->attach(UH_PIP_RGN_HANDLE, &r->bind, &chn) != 0) {
-		r->destroy(UH_PIP_RGN_HANDLE);
-		return -1;
-	}
 	r->attached = 1;
 	r->rect = rect;
-	if (r->canvas(UH_PIP_RGN_HANDLE, &cv) == 0 && cv.virt) {
-		UhRect all = {0, 0, rect.w, rect.h};
-		uh_pip_fill_argb1555((uint8_t *)(uintptr_t)cv.virt, cv.stride, all, UH_PIP_BLACK);
-		r->update(UH_PIP_RGN_HANDLE);
-	}
 	fprintf(stderr, "[uh_pip] overlay %ux%u at %u,%u\n", rect.w, rect.h, rect.x, rect.y);
 	return 0;
 }
@@ -657,8 +594,17 @@ static const char *tap_open(Tap *t, uint32_t w, uint32_t h)
 		usleep((useconds_t)(t->close_us + (uint64_t)UH_PIP_PORT_COOLDOWN_MS * 1000u - now));
 	if (tap_load(t) != 0)
 		return "mi-sys";
-	if (star6e_vpe_port1_claim(UH_PIP_PORT_OWNER) != 0)
-		return "port1-busy";
+	if (star6e_vpe_port1_claim(UH_PIP_PORT_OWNER) != 0) {
+		/* the zone gives port1 up when it sees uh_pip_port1_wanted() (within a frame or two, plus the port's
+		 * minimum open time) */
+		int claimed = 0;
+		for (int i = 0; i < 150 && !claimed; i++) {
+			usleep(20000);
+			claimed = star6e_vpe_port1_claim(UH_PIP_PORT_OWNER) == 0;
+		}
+		if (!claimed)
+			return "port1-busy";
+	}
 	t->claimed = 1;
 	t->w = w;
 	t->h = h;
@@ -721,12 +667,11 @@ static UhRect inner(UhRect r)
 /* One composed picture into the overlay. */
 static void compose(Rgn *r, const Usb *u, const uint8_t *src, int swap, UhRect small)
 {
-	RgnCanvas cv;
+	struct { uint32_t stride; } cv;
 	uint8_t *px;
 
-	if (r->canvas(UH_PIP_RGN_HANDLE, &cv) != 0 || !cv.virt)
+	if (uh_rgn_canvas(UH_PIP_RGN_HANDLE, &px, &cv.stride) != 0)
 		return;
-	px = (uint8_t *)(uintptr_t)cv.virt;
 	if (!swap) {
 		/* the overlay is the small picture itself */
 		UhRect all = {0, 0, r->rect.w, r->rect.h};
@@ -763,7 +708,7 @@ static void compose(Rgn *r, const Usb *u, const uint8_t *src, int swap, UhRect s
 		}
 		uh_pip_frame_argb1555(px, cv.stride, small, UH_PIP_BORDER, UH_PIP_FRAME);
 	}
-	r->update(UH_PIP_RGN_HANDLE);
+	uh_rgn_update(UH_PIP_RGN_HANDLE);
 }
 
 /* ── Worker ─────────────────────────────────────────────────────────────────────────────────────────────────── */
@@ -801,7 +746,10 @@ static void *worker(void *arg)
 		}
 
 		want = set.enabled && u.fd >= 0 && u.fourcc && !g_rgn_busy;
+		__atomic_store_n(&g_port1_wanted, want && set.swap, __ATOMIC_RELAXED);
 		if (!want) {
+			set_shown(0, (UhRect){0, 0, 0, 0});
+			uh_zone_usb_yield(0);
 			tap_close(&g_tap);
 			rgn_off(&rgn);
 			usb_stop(&u);
@@ -825,6 +773,9 @@ static void *worker(void *arg)
 		UhRect region = set.swap ? (UhRect){0, 0, g_fw, g_fh} : small;
 		const char *err = NULL;
 		if (rgn_set(&rgn, region) != 0) {
+			/* the USB picture first: the zone gives its overlay up and this is tried again */
+			if (uh_zone_active())
+				uh_zone_usb_yield(1);
 			err = "overlay";
 			set_error(err);
 			set_active(0, 0);
@@ -867,6 +818,7 @@ static void *worker(void *arg)
 			    now - last_compose >= 1000000u / (set.swap ? UH_PIP_FPS_SWAP : UH_PIP_FPS)) {
 				last_compose = now;
 				compose(&rgn, &u, (const uint8_t *)u.mem[b.index], set.swap, small);
+				set_shown(!set.swap, small);
 				fps_count++;
 			}
 			(void)xioctl(u.fd, VIDIOC_QBUF, &b);
@@ -882,6 +834,8 @@ static void *worker(void *arg)
 	rgn_deinit(&rgn);
 	usb_close(&u);
 	set_active(0, 0);
+	set_shown(0, (UhRect){0, 0, 0, 0});
+	__atomic_store_n(&g_port1_wanted, 0, __ATOMIC_RELAXED);
 	return NULL;
 }
 

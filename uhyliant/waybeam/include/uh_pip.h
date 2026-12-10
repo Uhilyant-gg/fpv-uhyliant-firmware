@@ -22,4 +22,9 @@ void uh_pip_start(uint32_t frame_w, uint32_t frame_h, int rgn_busy);
 /* Pipeline teardown, before the VPE ports are unbound (closes port1, detaches the overlay). Idempotent. */
 void uh_pip_stop(void);
 
+/* For the zone (uh_zone), which yields to the USB picture: 1 = the USB picture wants port1 (swapped). */
+int uh_pip_port1_wanted(void);
+/* 1 = the small USB picture is shown now at x,y w×h (frame px); the zone's window never covers it. */
+int uh_pip_shown_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h);
+
 #endif /* UH_PIP_H */

@@ -31,7 +31,8 @@ REQUIRED = [
     "usr/bin/uhagent",
     "usr/bin/uhguard",
     "usr/bin/uhkeys",
-    "etc/init.d/S00uhuart",
+    "etc/init.d/S00uhfc",
+    "etc/init.d/S94uhfc",
     "etc/init.d/S01uhforget",
     "etc/init.d/S02uhfirstboot",
     "etc/init.d/S99uhguard",
@@ -202,6 +203,8 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
             errors.append("waybeam lacks our bitrate floor (uh_venc_floor.h)")
         if b"/api/v1/pip" not in waybeam_bin:
             errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
+        if b"/api/v1/zone" not in waybeam_bin:
+            errors.append("waybeam has no zone window (/api/v1/zone)")
         if b"/api/v1/flicker" not in waybeam_bin:
             errors.append("waybeam has no anti-flicker (/api/v1/flicker)")
         if b"/api/v1/picture" not in waybeam_bin:
