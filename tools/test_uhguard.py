@@ -1,0 +1,190 @@
+"""uhguard (no station: DHCP renew, then a NOTED reboot), uhplanned and S03uhlastboot's restart reason.
+
+2026-12-10, the owner's camera: the station was closed, uhguard restarted the network after 180 s and rebooted the
+camera after 900 s. The reboot was not noted, its log line never reached the flash copy and the chip's reason read
+«power-on» (SigmaStar's reboot_state reads PMPOR reg 0; the kernel's software reset sets reg 1): it looked like a
+power cut or a hang 12 minutes earlier."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+OVERLAY = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
+BIN = OVERLAY / "usr/bin"
+
+STANDINS = {
+    "logger": 'echo "logger $*" >>"$UHT/calls"\n',
+    "kill": 'echo "kill $*" >>"$UHT/calls"\n[ "$1" = -0 ] && { [ -f "$UHT/udhcpc_alive" ]; exit $?; }\nexit 0\n',
+    "reboot": 'echo "reboot $*" >>"$UHT/calls"\n',
+    "sync": 'echo sync >>"$UHT/calls"\n',
+    "logread": 'cat "$UHT/log"\n',
+    # 0x1F000C04 = PMPOR reg 1 (power stayed), 0x1F006008 = WDT reg 2; values in $UHT/reg_<address>
+    "devmem": 'f="$UHT/reg_$1"\nif [ -n "$3" ]; then echo "devmem $*" >>"$UHT/calls"; printf "0x%04X\\n" "$3" >"$f"; exit 0; fi\n'
+    '[ -f "$f" ] || exit 1\ncat "$f"\n',
+}
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs sh")
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="uhg-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for sub in ("bin", "pids", "etc", "pstore"):
+            (self.root / sub).mkdir()
+        for name, text in STANDINS.items():
+            path = self.root / "bin" / name
+            path.write_text("#!/bin/sh\n" + text, newline="\n")
+            path.chmod(0o755)
+        # uhguard calls uhplanned by name: the real one, pointed at the test folder
+        planned = self.root / "bin" / "uhplanned"
+        planned.write_text(f'#!/bin/sh\nexec sh "{(BIN / "uhplanned").as_posix()}" "$@"\n', newline="\n")
+        planned.chmod(0o755)
+        (self.root / "boot_id").write_text("b00t-1\n")
+        (self.root / "log").write_text("Dec 10 15:24:47 uhguard: no station for 903 s: reboot from 192.0.2.10\n")
+        (self.root / "os-release").write_text('NAME=Uhiles\nVERSION_ID="0.2.19"\n')
+        (self.root / "pids" / "udhcpc.eth0.pid").write_text("847\n")
+        (self.root / "udhcpc_alive").write_text("")
+
+    def env(self):
+        return dict(
+            os.environ,
+            UHT=str(self.root),
+            PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            UHG_NOTE=str(self.root / "uh_station"),
+            UHG_UPTIME=str(self.root / "uptime"),
+            UHG_PIDS=str(self.root / "pids"),
+            UHG_STATE=str(self.root / "guard.state"),
+            UHG_KILL=str(self.root / "bin" / "kill"),
+            UHPL_DIR=str(self.root / "etc"),
+            UHPL_UPTIME=str(self.root / "uptime"),
+            UHPL_BOOT_ID=str(self.root / "boot_id"),
+            UHLB_DIR=str(self.root / "etc"),
+            UHLB_OUT=str(self.root / "lastboot.log"),
+            UHLB_OS_RELEASE=str(self.root / "os-release"),
+            UHLB_PSTORE=str(self.root / "pstore"),
+        )
+
+    def run_sh(self, script, *args):
+        shell = os.environ.get("UHWG_SH", "sh").split()
+        done = subprocess.run([*shell, str(script), *args], capture_output=True, text=True, env=self.env(), timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def calls(self):
+        path = self.root / "calls"
+        out = path.read_text().splitlines() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return out
+
+    def station(self, seen, now, armed=0):
+        (self.root / "uh_station").write_text(f"at={seen}\narmed={armed}\nstation=192.0.2.10\n")
+        (self.root / "uptime").write_text(f"{now}.25 100.00\n")
+
+    def reason(self):
+        text = self.run_sh(OVERLAY / "etc/init.d/S03uhlastboot", "collect")
+        head = dict(line.split("=", 1) for line in text.split("\n---\n")[0].splitlines() if "=" in line)
+        return head
+
+
+class GuardTest(Base):
+    def test_closed_station_renews_dhcp_once_and_never_takes_eth0_down(self):
+        self.station(seen=1000, now=1183)
+        self.run_sh(BIN / "uhguard", "tick")
+        calls = self.calls()
+        self.assertIn("kill -USR1 847", calls)
+        self.assertFalse([c for c in calls if "ifdown" in c or "ifup" in c or "reboot" in c], calls)
+        self.station(seen=1000, now=1300)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("kill -USR1 847", self.calls(), "once per absence")
+
+    def test_fixed_address_nothing_to_renew(self):
+        (self.root / "udhcpc_alive").unlink()
+        self.station(seen=1000, now=1183)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("kill -USR1 847", self.calls())
+
+    def test_armed_never_touched(self):
+        self.station(seen=1000, now=2000, armed=1)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertFalse([c for c in self.calls() if c.startswith(("kill -USR1", "reboot"))])
+
+    def test_reboot_is_noted_with_the_log_before_it(self):
+        self.station(seen=1000, now=1903)
+        self.run_sh(BIN / "uhguard", "tick")
+        calls = self.calls()
+        self.assertIn("reboot ", calls)
+        self.assertLess(calls.index("sync"), calls.index("reboot "), "noted and synced first")
+        note = (self.root / "etc/planned").read_text()
+        self.assertIn("by=guard", note)
+        self.assertIn("why=no station for 903 s", note)
+        copy = (self.root / "etc/lastlog.txt").read_text()
+        self.assertIn("no station for 903 s: reboot from x.x.x.x", copy, "the last line reaches the flash, no address")
+        self.assertFalse((self.root / "uh_station").exists())
+
+    def test_first_note_of_a_shutdown_wins(self):
+        self.run_sh(BIN / "uhplanned", "guard", "no station for 903 s")
+        self.run_sh(BIN / "uhplanned", "system", "reboot command")  # rcK → S03 stop after uhguard's reboot
+        self.assertIn("by=guard", (self.root / "etc/planned").read_text())
+
+
+class ReasonTest(Base):
+    def setUp(self):
+        super().setUp()
+        (self.root / "etc/image").write_text(self.md5_of_image() + "\n")
+
+    def md5_of_image(self):
+        import hashlib
+
+        return hashlib.md5((self.root / "os-release").read_bytes()).hexdigest()
+
+    def regs(self, power, wdt=0x0900):
+        (self.root / "reg_0x1F000C04").write_text(f"0x{power:04X}\n")
+        (self.root / "reg_0x1F006008").write_text(f"0x{wdt:04X}\n")
+
+    def test_owner_camera_2026_12_10_is_uhguard_not_power(self):
+        self.regs(power=0x0001)  # what the owner's camera read after uhguard's reboot
+        self.run_sh(BIN / "uhplanned", "guard", "no station for 903 s")
+        head = self.reason()
+        self.assertEqual(head["reason"], "guard")
+        self.assertEqual(head["by"], "guard")
+        self.assertEqual(head["why"], "no station for 903 s")
+
+    def test_power_cut_clears_the_chip_bit(self):
+        self.regs(power=0x0000)
+        self.assertEqual(self.reason()["reason"], "power-on")
+
+    def test_power_stayed_and_nobody_planned_it_is_a_hang(self):
+        self.regs(power=0x0001)
+        self.assertEqual(self.reason()["reason"], "watchdog")
+
+    def test_reboot_command(self):
+        self.regs(power=0x0001)
+        self.run_sh(BIN / "uhplanned", "system", "reboot command")
+        self.assertEqual(self.reason()["reason"], "reboot")
+
+    def test_new_image_after_a_warm_restart_is_an_update(self):
+        self.regs(power=0x0001)
+        (self.root / "etc/image").write_text("an older image\n")
+        self.assertEqual(self.reason()["reason"], "update")
+
+    def test_netwatch_first(self):
+        self.regs(power=0x0001)
+        (self.root / "etc/netwatch.last").write_text("dead=120\n")
+        self.assertEqual(self.reason()["reason"], "netwatch")
+
+    def test_start_sets_the_power_bit_and_forgets_the_note(self):
+        text = (OVERLAY / "etc/init.d/S03uhlastboot").read_text()
+        start = text.split("start)", 1)[1].split(";;", 1)[0]
+        self.assertLess(start.index("collect >"), start.index('rm -f "$NETWATCH" "$PLANNED"'))
+        self.assertLess(start.index("collect >"), start.index('devmem "$POWER_REG" 16 $((power | 1))'))
+        stop = text.split("stop)", 1)[1].split(";;", 1)[0]
+        self.assertIn('uhplanned system "reboot command"', stop)
+
+
+if __name__ == "__main__":
+    unittest.main()

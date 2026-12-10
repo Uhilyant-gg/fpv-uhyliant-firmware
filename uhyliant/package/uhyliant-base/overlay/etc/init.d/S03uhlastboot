@@ -7,13 +7,32 @@
 #  - after a power cut only the flash copy uhlastlog keeps (at most once a minute, only when the log changed).
 # Then the hardware watchdog is armed (uhlastlog pets it): a hung camera restarts by itself instead of staying dead
 # until someone pulls the power.
+# Why the chip restarted, in this order (2026-12-10: SigmaStar's reboot_state read «power-on» after uhguard's own
+# reboot: it reads PMPOR register 0, the kernel's software reset sets register 1, and the WDT flag is gone after a
+# reset — the owner's camera looked like it lost power or hung 12 minutes before it really restarted):
+#  1. netwatch: uhnetwatch restarted it (its network was dead) — /etc/uhyliant/netwatch.last;
+#  2. a restart the camera made on purpose, noted before it by uhplanned: guard (uhguard: no station 15 min) or
+#     reboot (a reboot/poweroff command: the station, a person — rcK runs our stop, which notes it);
+#  3. update: the image changed since the last start and the power never went (sysupgrade's own reboot);
+#  4. watchdog: the power never went and nobody planned it = the camera hung (or the kernel crashed) and the
+#     hardware watchdog reset it;
+#  5. power-on: the power was cut (or the camera was switched off and on).
+# «The power never went» = PMPOR register 1 bit 0 (0x1F000C04; the chip's power-on domain: kept across any reset,
+# cleared only by a power cut). The kernel sets it at a software reboot; we set it at every start, so a watchdog
+# reset keeps it too. No devmem: SigmaStar's reboot_state as before.
 # The last boots' reports stay on the flash (lastboot.1 newest … lastboot.3): the station that was not running at the
 # camera's next start (2026-12-09: a hung camera powered off and on, the station started later) still finds out why.
-OUT=/tmp/uh-lastboot.log
-FLASH=/etc/uhyliant/lastlog.txt
-NETWATCH=/etc/uhyliant/netwatch.last
-KEEP=/etc/uhyliant/lastboot
-PSTORE=/sys/fs/pstore
+OUT=${UHLB_OUT:-/tmp/uh-lastboot.log}
+D=${UHLB_DIR:-/etc/uhyliant}
+FLASH=$D/lastlog.txt
+NETWATCH=$D/netwatch.last
+PLANNED=$D/planned
+IMAGE=$D/image
+OS_RELEASE=${UHLB_OS_RELEASE:-/usr/lib/os-release}
+POWER_REG=0x1F000C04 # PMPOR reg 1: bit 0 = the power stayed since it was set
+WDT_REG=0x1F006008   # WDT reg 2: bit 0 = watchdog reset (shown only: not seen set on the SSC30KQ)
+KEEP=$D/lastboot
+PSTORE=${UHLB_PSTORE:-/sys/fs/pstore}
 
 section() {
 	# $1 title, $2 file, $3 lines kept (the newest)
@@ -25,11 +44,31 @@ section() {
 
 collect() {
 	reason=unknown
-	case "$(cat /proc/reboot_state/type 2>/dev/null)" in
-	1) reason=watchdog ;;
-	2) reason=reboot ;;
-	3) reason=power-on ;;
-	esac
+	power=$(devmem "$POWER_REG" 16 2>/dev/null)
+	wdt=$(devmem "$WDT_REG" 16 2>/dev/null)
+	by=$(sed -n 's/^by=//p' "$PLANNED" 2>/dev/null)
+	image=$(md5sum <"$OS_RELEASE" 2>/dev/null | cut -d' ' -f1)
+	if [ -s "$NETWATCH" ]; then
+		reason=netwatch
+	elif [ "$by" = guard ]; then
+		reason=guard
+	elif [ -n "$by" ]; then
+		reason=reboot
+	elif [ -n "$power" ]; then
+		if [ $((power & 1)) = 0 ]; then
+			reason=power-on
+		elif [ -n "$image" ] && [ "$image" != "$(cat "$IMAGE" 2>/dev/null)" ]; then
+			reason=update
+		else
+			reason=watchdog
+		fi
+	else
+		case "$(cat /proc/reboot_state/type 2>/dev/null)" in
+		1) reason=watchdog ;;
+		2) reason=reboot ;;
+		3) reason=power-on ;;
+		esac
+	fi
 	ram=0
 	for f in "$PSTORE"/dmesg-ramoops-* "$PSTORE"/console-ramoops* "$PSTORE"/pmsg-ramoops*; do
 		[ -s "$f" ] && ram=1
@@ -41,6 +80,12 @@ collect() {
 	echo "crash=$crash"
 	echo "ram=$ram"
 	echo "flash=$([ -s "$FLASH" ] && echo 1 || echo 0)"
+	echo "chip=power:${power:-?},wdt:${wdt:-?}"
+	if [ -n "$by" ]; then
+		echo "by=$by"
+		echo "why=$(sed -n 's/^why=//p' "$PLANNED")"
+		echo "plannedAt=$(sed -n 's/^uptime=//p' "$PLANNED")"
+	fi
 	# uhnetwatch restarted the camera: its network was dead with the cable in (the reset itself reads «watchdog»).
 	[ -s "$NETWATCH" ] && echo "netwatch=1"
 	echo "---"
@@ -69,7 +114,10 @@ start)
 	fi
 	collect >"$OUT.new" 2>/dev/null
 	mv "$OUT.new" "$OUT"
-	rm -f "$NETWATCH"
+	rm -f "$NETWATCH" "$PLANNED"
+	md5sum <"$OS_RELEASE" 2>/dev/null | cut -d' ' -f1 >"$IMAGE.new" && mv "$IMAGE.new" "$IMAGE"
+	# From now on any reset that keeps the power keeps this bit: the next start tells a hang from a power cut.
+	power=$(devmem "$POWER_REG" 16 2>/dev/null) && devmem "$POWER_REG" 16 $((power | 1)) 2>/dev/null
 	mkdir -p "${KEEP%/*}"
 	mv -f "$KEEP.2" "$KEEP.3" 2>/dev/null
 	mv -f "$KEEP.1" "$KEEP.2" 2>/dev/null
@@ -82,9 +130,12 @@ start)
 	start-stop-daemon -S -b -q -x /usr/bin/uhlastlog
 	;;
 stop)
-	# A planned stop (reboot from the station, sysupgrade): uhlastlog closes the watchdog properly.
+	# A planned stop (reboot from the station, a person): noted with the log up to now (uhguard's own note stays
+	# first); uhlastlog closes the watchdog properly.
+	uhplanned system "reboot command"
 	killall uhlastlog 2>/dev/null
 	;;
+collect) collect ;; # tests: the report only, nothing changed
 restart | reload) ;;
 *)
 	echo "Usage: $0 {start|stop}"
