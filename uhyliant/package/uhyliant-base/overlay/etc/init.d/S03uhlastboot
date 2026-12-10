@@ -11,7 +11,7 @@
 # reboot: it reads PMPOR register 0, the kernel's software reset sets register 1, and the WDT flag is gone after a
 # reset — the owner's camera looked like it lost power or hung 12 minutes before it really restarted):
 #  1. netwatch: uhnetwatch restarted it (its network was dead) — /etc/uhyliant/netwatch.last;
-#  2. a restart the camera made on purpose, noted before it by uhplanned: guard (uhguard: no station 15 min) or
+#  2. a restart the camera made on purpose, noted before it by uhplanned: guard (uhguard: no station 3 min) or
 #     reboot (a reboot/poweroff command: the station, a person — rcK runs our stop, which notes it);
 #  3. update: the image changed since the last start and the power never went (sysupgrade's own reboot);
 #  4. watchdog: the power never went and nobody planned it = the camera hung (or the kernel crashed) and the
@@ -27,6 +27,7 @@ D=${UHLB_DIR:-/etc/uhyliant}
 FLASH=$D/lastlog.txt
 NETWATCH=$D/netwatch.last
 PLANNED=$D/planned
+ALIVE=$D/alive
 IMAGE=$D/image
 OS_RELEASE=${UHLB_OS_RELEASE:-/usr/lib/os-release}
 POWER_REG=0x1F000C04 # PMPOR reg 1: bit 0 = the power stayed since it was set
@@ -80,6 +81,8 @@ collect() {
 	echo "crash=$crash"
 	echo "ram=$ram"
 	echo "flash=$([ -s "$FLASH" ] && echo 1 || echo 0)"
+	# The last pulse of the boot before (uhlastlog, every 5 min while its log stayed the same).
+	[ -s "$ALIVE" ] && echo "alive=$(sed -n 's/.*uptime=//p' "$ALIVE")"
 	echo "chip=power:${power:-?},wdt:${wdt:-?}"
 	if [ -n "$by" ]; then
 		echo "by=$by"
@@ -114,7 +117,7 @@ start)
 	fi
 	collect >"$OUT.new" 2>/dev/null
 	mv "$OUT.new" "$OUT"
-	rm -f "$NETWATCH" "$PLANNED"
+	rm -f "$NETWATCH" "$PLANNED" "$ALIVE"
 	md5sum <"$OS_RELEASE" 2>/dev/null | cut -d' ' -f1 >"$IMAGE.new" && mv "$IMAGE.new" "$IMAGE"
 	# From now on any reset that keeps the power keeps this bit: the next start tells a hang from a power cut.
 	power=$(devmem "$POWER_REG" 16 2>/dev/null) && devmem "$POWER_REG" 16 $((power | 1)) 2>/dev/null

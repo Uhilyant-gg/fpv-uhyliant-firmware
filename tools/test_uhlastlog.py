@@ -63,6 +63,19 @@ class LastLog(unittest.TestCase):
     def test_later_once_a_minute(self):
         self.assertEqual(self.run_it("400.00", loops=1)[0], "sleep 60")
 
+    def test_a_quiet_log_still_leaves_an_alive_pulse_every_5_min(self):
+        """2026-12-10: nothing was logged for 12 min before uhguard's reboot; the copy looked like the camera died."""
+        sleep = self.root / "bin" / "sleep"  # time moves on while it sleeps
+        sleep.write_text(
+            '#!/bin/sh\necho "sleep $*" >>"$UHT/calls"\nset -- $(cat "$UHT/uptime")\n'
+            'echo "$(( ${1%.*} + 60 )).00 1.00" >"$UHT/uptime"\n',
+            newline="\n",
+        )
+        self.run_it("400.00", loops=6)  # copy at 460, then quiet: 520 … 760
+        alive = (self.root / "flash/alive").read_text()
+        self.assertEqual(alive.strip(), "boot=b00t-1 uptime=760.00", "one pulse 5 min after the last copy")
+        self.assertIn("uptime 460.00 s", (self.root / "flash/lastlog.txt").read_text(), "the log copy itself unchanged")
+
     def test_boot_collect_forgets_the_old_copy(self):
         text = (ROOT / "etc/init.d/S03uhlastboot").read_text()
         start = text.split("start)", 1)[1]

@@ -7,6 +7,9 @@
 #    the hung boot left no log), then once a minute; only when the log changed: ≤ 16 KB a write, ≤ 18 + 60 writes an
 #    hour (a few erase cycles a day spread over the 9 MB data partition). Each copy names its boot. The camera
 #    forgets its operator at power-off (S01uhforget): addresses and key prints never reach the flash copy;
+#  - a pulse «alive» (/etc/uhyliant/alive: boot id + uptime, 40 bytes) every 5 min while the log stays unchanged: a
+#    quiet camera's copy no longer looks like it died at its last log line (2026-12-10: the copy said 17:13, it ran to
+#    17:24); S03uhlastboot reports it as «alive=» (≤12 tiny writes an hour);
 #  - /dev/watchdog: armed with a 15 s timeout, petted every 3 s. A hung camera (no ping, no SSH) restarts by
 #    itself instead of staying dead until the power is pulled. NOWAYOUT kernel: once open it cannot be turned off;
 #    sysupgrade's own keeper takes it over while flashing (it looks for whoever holds the device).
@@ -18,6 +21,8 @@ WDT_PET=3
 EARLY_UNTIL=180
 EARLY_EVERY=10
 SAVE_EVERY=60
+ALIVE=${UHLL_ALIVE:-${FLASH%/*}/alive}
+ALIVE_EVERY=300
 LOOPS=${UHLL_LOOPS:-0} # tests only: stop after this many rounds
 
 # The watchdog first, at a higher priority than the video, so a busy camera never resets for nothing.
@@ -35,6 +40,7 @@ mkdir -p "${FLASH%/*}"
 boot=$(cat "$BOOT_ID" 2>/dev/null)
 last=""
 rounds=0
+alive_at=0
 while true; do
 	up=$(cut -d. -f1 "$UPTIME" 2>/dev/null)
 	if [ "${up:-0}" -lt "$EARLY_UNTIL" ] 2>/dev/null; then
@@ -52,6 +58,13 @@ while true; do
 			printf '%s
 ' "$now"
 		} >"$FLASH.new" && mv "$FLASH.new" "$FLASH" && sync
+		alive_at=$(cut -d. -f1 "$UPTIME" 2>/dev/null)
+	else
+		up=$(cut -d. -f1 "$UPTIME" 2>/dev/null)
+		if [ $((${up:-0} - alive_at)) -ge "$ALIVE_EVERY" ] 2>/dev/null; then
+			alive_at=${up:-0}
+			echo "boot=$boot uptime=$(cut -d' ' -f1 "$UPTIME")" >"$ALIVE.new" && mv "$ALIVE.new" "$ALIVE" && sync
+		fi
 	fi
 	[ "$LOOPS" -gt 0 ] && [ "$rounds" -ge "$LOOPS" ] && break
 done
