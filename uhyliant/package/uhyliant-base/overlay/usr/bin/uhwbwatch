@@ -1,0 +1,108 @@
+#!/bin/sh
+# FPV Uhyliant: the video service (Waybeam) comes back by itself when it dies (2026-12-10).
+#
+# On the owner's drone (image 0.2.14) Waybeam died with the «Зона» window on (CPU MMU faults right after the window
+# was resized) and stayed dead: the camera, its network and the agent ran on, nothing started Waybeam again.
+# This looks every STEP seconds:
+#  - alive = any of waybeam, waybeam-resp, waybeam-wd runs (the names S95waybeam itself counts: after an API restart
+#    the running encoder may be the «waybeam-resp» child);
+#  - gone DOWN_S seconds in a row = started again through S95waybeam, the attempts 1, 2, 5, then every 10 s apart,
+#    each one in the system log (uhlastlog copies it to the flash for the next boot's report) together with the last
+#    lines of /tmp/waybeam.log, which a start overwrites;
+#  - running STAY_S after a start = the next death starts the waits from 1 s again.
+# The hardware watchdog is not touched. Nothing in the first GRACE_S seconds unless Waybeam was already seen running
+# (S94uhfc holds it up to 20 s for the flight controller scan), nothing while /tmp/uhwbwatch.off exists (work by
+# hand), nothing during sysupgrade.
+# State: /tmp/uhwbwatch.state (restarts=, last= uptime of the last start, down= seconds gone now).
+#
+#   uhwbwatch          watch (S96uhwbwatch)
+#   uhwbwatch tick     one look (tests)
+RUN=${UHWB_RUN:-/tmp}
+INIT=${UHWB_INIT:-/etc/init.d/S95waybeam}
+LOG=${UHWB_LOG:-/tmp/waybeam.log}
+STEP=${UHWB_STEP:-1}
+GRACE_S=${UHWB_GRACE_S:-60}
+DOWN_S=2
+STAY_S=30
+WAITS="1 2 5 10"
+
+STATE=$RUN/uhwbwatch.state
+WORK=$RUN/uhwbwatch.work
+OFF=$RUN/uhwbwatch.off
+
+say() { logger -t uhwbwatch "$*"; }
+
+num() {
+	case "$1" in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac
+}
+
+uptime_s() {
+	u=$(cut -d. -f1 "${UHWB_UPTIME:-/proc/uptime}" 2>/dev/null)
+	num "$u"
+}
+
+alive() {
+	pidof waybeam waybeam-resp waybeam-wd >/dev/null 2>&1
+}
+
+updating() {
+	pidof sysupgrade >/dev/null 2>&1
+}
+
+# The wait after attempt number $1 (1 = the first).
+wait_after() {
+	n=0 w=1
+	for d in $WAITS; do
+		n=$((n + 1))
+		w=$d
+		[ $n -ge "$1" ] && break
+	done
+	echo "$w"
+}
+
+tick() {
+	seen=0 down=0 wait=0 tries=0 up=0 restarts=0 last=0
+	[ -f "$WORK" ] && . "$WORK" 2>/dev/null
+	seen=$(num "$seen") down=$(num "$down") wait=$(num "$wait") tries=$(num "$tries")
+	up=$(num "$up") restarts=$(num "$restarts") last=$(num "$last")
+	now=$(uptime_s)
+	if alive; then
+		[ $down -gt 0 ] && [ $tries -gt 0 ] && say "the video service runs again (was gone ${down} s)"
+		seen=1 down=0 wait=0
+		up=$((up + STEP))
+		[ $up -ge $STAY_S ] && tries=0
+	elif [ -f "$OFF" ] || updating || { [ $seen = 0 ] && [ "$now" -lt "$GRACE_S" ]; }; then
+		down=0 wait=0 up=0
+	else
+		down=$((down + STEP)) up=0
+		if [ $down -ge $DOWN_S ]; then
+			[ $wait -gt 0 ] && wait=$((wait - STEP))
+			if [ $wait -le 0 ]; then
+				tries=$((tries + 1)) restarts=$((restarts + 1)) last=$now
+				say "the video service is gone (${down} s): starting it again, attempt $tries"
+				# what Waybeam said last (a start overwrites the file)
+				tail -n 8 "$LOG" 2>/dev/null | while IFS= read -r line; do say "waybeam.log: $line"; done
+				"$INIT" start >/dev/null 2>&1
+				wait=$(wait_after "$tries")
+			fi
+		fi
+	fi
+	printf 'seen=%s\ndown=%s\nwait=%s\ntries=%s\nup=%s\nrestarts=%s\nlast=%s\n' \
+		"$seen" "$down" "$wait" "$tries" "$up" "$restarts" "$last" >"$WORK"
+	printf 'restarts=%s\nlast=%s\ndown=%s\n' "$restarts" "$last" "$down" >"$STATE.new" && mv "$STATE.new" "$STATE"
+}
+
+case "$1" in
+tick) tick ;;
+"" | watch)
+	rm -f "$WORK"
+	while :; do
+		sleep "$STEP"
+		tick
+	done
+	;;
+*)
+	echo "Usage: $0 [watch|tick]" >&2
+	exit 2
+	;;
+esac

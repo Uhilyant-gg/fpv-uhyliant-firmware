@@ -1,0 +1,11 @@
+#!/bin/sh
+# FPV Uhyliant: the video service (Waybeam, S95waybeam) is started again when it dies (uhwbwatch).
+case "$1" in
+start) start-stop-daemon -S -b -q -x /usr/bin/uhwbwatch ;;
+stop) killall uhwbwatch 2>/dev/null ;;
+restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac

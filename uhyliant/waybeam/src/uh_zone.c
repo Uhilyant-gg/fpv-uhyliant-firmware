@@ -50,6 +50,7 @@
 #define UH_ZONE_PORT_COOLDOWN_MS 500   /* nor reopen it sooner */
 #define UH_ZONE_PORT_FIRST_FRAME_MS 1000
 #define UH_ZONE_NO_PICTURE_MS 2000     /* frames come but none can be drawn this long: the window goes, not black */
+#define UH_ZONE_RESIZE_SETTLE_MS 600   /* a new window size is made only once it stood this long (dragged sliders) */
 
 /* ── MI_SYS output buffers (layout from Waybeam's star6e_luma_tap.c) ───────────────────────────────────────── */
 typedef struct {
@@ -468,8 +469,9 @@ static void *worker(void *arg)
 	int cur16_x = -1, cur16_y = -1, cur_place = -1, pilot_clear_ms = 0;
 	/* the window is up (port1 + overlay) since / drew last at; it could not draw a picture with these settings */
 	int up = 0, failed = 0;
-	uint64_t drawn_us = 0;
+	uint64_t drawn_us = 0, size_since = 0;
 	UhZoneSettings failed_set = {0};
+	UhZRect size_want = {0, 0, 0, 0};  /* the size asked for that is not made yet, since size_since */
 	int scale_up = access(UH_ZONE_SCALE_UP_FLAG, F_OK) == 0;
 	(void)arg;
 
@@ -533,6 +535,19 @@ static void *worker(void *arg)
 		if (usb_shown)
 			usb = (UhZRect){ux, uy, uw, uh};
 		size = uh_zone_window_size(g_fw, g_fh, set.size);
+		/* A new size means port1 and the overlay made again. The owner's camera died (MMU faults) right after
+		 * several quick resizes: while the size keeps changing the window stays as it is, the new one is made once,
+		 * after it stood UH_ZONE_RESIZE_SETTLE_MS. */
+		if (ov.shown && (size.w != ov.rect.w || size.h != ov.rect.h)) {
+			if (size.w != size_want.w || size.h != size_want.h) {
+				size_want = size;
+				size_since = now;
+			}
+			if (now - size_since < (uint64_t)UH_ZONE_RESIZE_SETTLE_MS * 1000u) {
+				size.w = ov.rect.w;
+				size.h = ov.rect.h;
+			}
+		}
 		fx = (uint32_t)((uint64_t)tx * g_fw / UH_ZONE_UNIT);
 		fy = (uint32_t)((uint64_t)ty * g_fh / UH_ZONE_UNIT);
 		pilot = uh_zone_window_at(g_fw, g_fh, size, set.place, set.wx, set.wy);
