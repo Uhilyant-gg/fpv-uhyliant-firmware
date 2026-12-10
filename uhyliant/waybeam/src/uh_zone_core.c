@@ -495,43 +495,220 @@ static void make_map(uint32_t *idx, uint8_t *frac, uint32_t dn, uint32_t start16
 	}
 }
 
+/* ── One row of YUV into 16-bit pixels ────────────────────────────────────────────────────────────────────────
+ * The camera's CPU is one Cortex-A7 (owner's drone 2026-12-10, image 0.2.16: ≈70 % busy with the zone, >90 % while
+ * resizing). The window's pixels were made one at a time (tables, clamps, dithering): ≈50 instructions a pixel. Now a
+ * row goes through NEON 16 pixels at a time (RGB565 and ARGB1555), with exactly the same arithmetic (the scalar code below is the
+ * reference, tests/test_uh_zone_core.c compares the two bit for bit under qemu in CI), so the picture is the same. */
+
+static inline uint16_t px_scalar(int l, int u, int v, int fmt, unsigned d)
+{
+	int ly = g_ty[l & 255];
+	return pack_dither(c255(ly + g_rv[v & 255]), c255(ly + g_gu[u & 255] + g_gv[v & 255]), c255(ly + g_bu[u & 255]),
+		fmt, d);
+}
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define UH_ZONE_HAVE_NEON 1
+
+/* 8 pixels: c = luma − 16 (already clamped at 0), u, v as they are; d5 the row's dither for red/blue, dg for green
+ * (RGB565: a 6-bit step, ARGB1555: 5-bit). argb = ARGB1555 (the format the owner's camera took, 2026-12-10). */
+static inline uint16x8_t px8_neon(uint8x8_t c, uint8x8_t u, uint8x8_t v, uint8x8_t d5, uint8x8_t dg, int argb)
+{
+	const uint8x8_t k128 = vdup_n_u8(128);
+	int16x8_t cc = vreinterpretq_s16_u16(vmovl_u8(c));
+	int16x8_t du = vreinterpretq_s16_u16(vsubl_u8(u, k128));  /* u − 128 as a signed 16-bit value */
+	int16x8_t dv = vreinterpretq_s16_u16(vsubl_u8(v, k128));
+	int32x4_t base = vdupq_n_s32(128);
+	int32x4_t yl = vmlal_n_s16(base, vget_low_s16(cc), 298), yh = vmlal_n_s16(base, vget_high_s16(cc), 298);
+	int32x4_t rl = vmlal_n_s16(yl, vget_low_s16(dv), 409), rh = vmlal_n_s16(yh, vget_high_s16(dv), 409);
+	int32x4_t gl = vmlal_n_s16(vmlal_n_s16(yl, vget_low_s16(du), -100), vget_low_s16(dv), -208);
+	int32x4_t gh = vmlal_n_s16(vmlal_n_s16(yh, vget_high_s16(du), -100), vget_high_s16(dv), -208);
+	int32x4_t bl = vmlal_n_s16(yl, vget_low_s16(du), 516), bh = vmlal_n_s16(yh, vget_high_s16(du), 516);
+	/* >> 8 and 0..255, as c255() */
+	uint8x8_t r = vqmovn_u16(vcombine_u16(vqshrun_n_s32(rl, 8), vqshrun_n_s32(rh, 8)));
+	uint8x8_t g = vqmovn_u16(vcombine_u16(vqshrun_n_s32(gl, 8), vqshrun_n_s32(gh, 8)));
+	uint8x8_t b = vqmovn_u16(vcombine_u16(vqshrun_n_s32(bl, 8), vqshrun_n_s32(bh, 8)));
+	uint16x8_t o;
+	r = vqadd_u8(r, d5);  /* pack_dither: + the pattern, at most 255 */
+	g = vqadd_u8(g, dg);
+	b = vqadd_u8(b, d5);
+	if (argb) {  /* 1 rrrrr ggggg bbbbb */
+		o = vorrq_u16(vshrq_n_u16(vshll_n_u8(r, 8), 1), vdupq_n_u16(0x8000));
+		o = vsriq_n_u16(o, vshll_n_u8(g, 8), 6);
+	} else {     /* rrrrr gggggg bbbbb */
+		o = vshll_n_u8(r, 8);
+		o = vsriq_n_u16(o, vshll_n_u8(g, 8), 5);
+	}
+	o = vsriq_n_u16(o, vshll_n_u8(b, 8), 11);
+	return o;
+}
+
+static inline void dither_row(unsigned j, int argb, uint8x8_t *d5, uint8x8_t *dg)
+{
+	const uint8_t *b = BAYER4[j & 3];
+	uint8_t a5[8], ag[8];
+	for (int i = 0; i < 8; i++) {
+		a5[i] = (uint8_t)(b[i & 3] >> 1);
+		ag[i] = (uint8_t)(b[i & 3] >> (argb ? 1 : 2));
+	}
+	*d5 = vld1_u8(a5);
+	*dg = vld1_u8(ag);
+}
+#endif
+
+/* Pixels [0, n) of a row with per-pixel luma l[], colour u[], v[] (the scaled path). */
+static void row_yuv(const uint8_t *l, const uint8_t *u, const uint8_t *v, uint16_t *out, uint32_t n, unsigned j,
+	int fmt)
+{
+	const uint8_t *bayer = BAYER4[j & 3];
+	uint32_t i = 0;
+#ifdef UH_ZONE_HAVE_NEON
+	{
+		const int argb = fmt == UH_ZONE_FMT_ARGB1555;
+		const uint8x16_t k16 = vdupq_n_u8(16);
+		uint8x8_t d5, dg;
+		dither_row(j, argb, &d5, &dg);
+		for (; i + 16 <= n; i += 16) {
+			uint8x16_t c = vqsubq_u8(vld1q_u8(l + i), k16), uu = vld1q_u8(u + i), vv = vld1q_u8(v + i);
+			vst1q_u16(out + i, px8_neon(vget_low_u8(c), vget_low_u8(uu), vget_low_u8(vv), d5, dg, argb));
+			vst1q_u16(out + i + 8, px8_neon(vget_high_u8(c), vget_high_u8(uu), vget_high_u8(vv), d5, dg, argb));
+		}
+	}
+#endif
+	for (; i < n; i++)
+		out[i] = px_scalar(l[i], u[i], v[i], fmt, bayer[i & 3]);
+}
+
+/* Pixels [0, n) of a row read 1:1 from NV12: luma y[i], colour pair uv[2 (i / 2)] (the common path: the scaler made
+ * the window's own size, nothing to enlarge). */
+static void row_nv12(const uint8_t *y, const uint8_t *uv, uint16_t *out, uint32_t n, unsigned j, int fmt)
+{
+	const uint8_t *bayer = BAYER4[j & 3];
+	uint32_t i = 0;
+#ifdef UH_ZONE_HAVE_NEON
+	{
+		const int argb = fmt == UH_ZONE_FMT_ARGB1555;
+		const uint8x16_t k16 = vdupq_n_u8(16);
+		uint8x8_t d5, dg;
+		dither_row(j, argb, &d5, &dg);
+		for (; i + 16 <= n; i += 16) {
+			uint8x16_t c = vqsubq_u8(vld1q_u8(y + i), k16);
+			uint8x8x2_t p = vld2_u8(uv + i);  /* 8 pairs: u in val[0], v in val[1] */
+			uint8x8x2_t uu = vzip_u8(p.val[0], p.val[0]), vv = vzip_u8(p.val[1], p.val[1]);
+			vst1q_u16(out + i, px8_neon(vget_low_u8(c), uu.val[0], vv.val[0], d5, dg, argb));
+			vst1q_u16(out + i + 8, px8_neon(vget_high_u8(c), uu.val[1], vv.val[1], d5, dg, argb));
+		}
+	}
+#endif
+	for (; i < n; i++) {
+		const uint8_t *c = uv + (i & ~1u);
+		out[i] = px_scalar(y[i], c[0], c[1], fmt, bayer[i & 3]);
+	}
+}
+
+/* One source row interpolated across: r[x] + (r[x+1] − r[x]) · fx / 256 for each window column. */
+static void hrow_fill(uint8_t *out, const uint8_t *r, const uint32_t *xi, const uint8_t *xf, const uint32_t *xn,
+	uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		int a = r[xi[i]];
+		out[i] = (uint8_t)(a + (((r[xn[i]] - a) * (int)xf[i]) >> 8));
+	}
+}
+
+/* out = top + (bot − top) · fy / 256 (C's >> on a negative value: arithmetic, as gcc and NEON's vshr do). */
+static void vblend(uint8_t *out, const uint8_t *top, const uint8_t *bot, uint32_t fy, uint32_t n)
+{
+	uint32_t i = 0;
+#ifdef UH_ZONE_HAVE_NEON
+	const int16x4_t f = vdup_n_s16((int16_t)fy);
+	for (; i + 8 <= n; i += 8) {
+		uint8x8_t t = vld1_u8(top + i);
+		int16x8_t d = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(bot + i), t));
+		int32x4_t lo = vshrq_n_s32(vmull_s16(vget_low_s16(d), f), 8);
+		int32x4_t hi = vshrq_n_s32(vmull_s16(vget_high_s16(d), f), 8);
+		int16x8_t q = vcombine_s16(vmovn_s32(lo), vmovn_s32(hi));
+		vst1_u8(out + i, vmovn_u16(vreinterpretq_u16_s16(vaddq_s16(q, vreinterpretq_s16_u16(vmovl_u8(t))))));
+	}
+#endif
+	for (; i < n; i++)
+		out[i] = (uint8_t)(top[i] + (((bot[i] - top[i]) * (int)fy) >> 8));
+}
+
 void uh_zone_nv12_to_rgb16(const uint8_t *y, const uint8_t *uv, uint32_t sw, uint32_t sh, uint32_t ystride,
 	uint32_t uvstride, uint32_t sub_x, uint32_t sub_y, uint32_t sub_w, uint32_t sub_h, uint8_t *dst,
 	uint32_t dstride, uint32_t dw, uint32_t dh, int fmt)
 {
-	static uint32_t xi[UH_ZONE_MAX_DIM], yi[UH_ZONE_MAX_DIM];
+	static uint32_t xi[UH_ZONE_MAX_DIM], yi[UH_ZONE_MAX_DIM], cxi[UH_ZONE_MAX_DIM], xn[UH_ZONE_MAX_DIM];
 	static uint8_t xf[UH_ZONE_MAX_DIM], yf[UH_ZONE_MAX_DIM];
+	static uint8_t lrow[UH_ZONE_MAX_DIM], urow[UH_ZONE_MAX_DIM], vrow[UH_ZONE_MAX_DIM];
+	static uint8_t hrow[2][UH_ZONE_MAX_DIM];
 
 	if (!y || !uv || !dst || sw < 2 || sh < 2 || !dw || !dh || dw > UH_ZONE_MAX_DIM || dh > UH_ZONE_MAX_DIM ||
 	    !sub_w || !sub_h)
 		return;
 	tables();
+
+	/* 1:1 (the scaler gave exactly the window: every zoom up to the native one, and swap): no resampling at all.
+	 * Same pixels as the general path below gives for it (each weight 0, colour pair i / 2, row j / 2). */
+	if (sub_x == 0 && sub_y == 0 && sub_w == dw << 16 && sub_h == dh << 16 && dw <= (sw & ~1u) &&
+	    dh <= (sh & ~1u)) {
+		for (uint32_t j = 0; j < dh; j++)
+			row_nv12(y + (size_t)j * ystride, uv + (size_t)(j / 2) * uvstride,
+				(uint16_t *)(void *)(dst + (size_t)j * dstride), dw, j, fmt);
+		return;
+	}
+
+	/* Enlarged (zoom above the native one): luma bilinear, colour nearest. A source row is interpolated across once
+	 * and kept (an enlarged picture uses each source row for several window rows); the window row is then the
+	 * vertical blend of two such rows, and the colour row is kept while its source row stays the same. */
 	make_map(xi, xf, dw, sub_x, sub_w, sw);
 	make_map(yi, yf, dh, sub_y, sub_h, sh);
-	for (uint32_t j = 0; j < dh; j++) {
-		const uint8_t *r0 = y + (size_t)yi[j] * ystride;
-		const uint8_t *r1 = yi[j] + 1 < sh ? r0 + ystride : r0;
-		uint32_t fy = yf[j], cy = (yi[j] + (fy >= 128 ? 1 : 0)) / 2;
-		const uint8_t *crow;
-		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
-		const uint8_t *bayer = BAYER4[j & 3];
-		if (cy > sh / 2 - 1)
-			cy = sh / 2 - 1;
-		crow = uv + (size_t)cy * uvstride;
-		for (uint32_t i = 0; i < dw; i++) {
-			uint32_t x = xi[i], fx = xf[i], x1 = x + 1 < sw ? x + 1 : x, cx;
-			int top = r0[x] + (((r0[x1] - r0[x]) * (int)fx) >> 8);
-			int bot = r1[x] + (((r1[x1] - r1[x]) * (int)fx) >> 8);
-			int l = top + (((bot - top) * (int)fy) >> 8);
-			const uint8_t *c;
-			int ly;
-			cx = (x + (fx >= 128 ? 1 : 0)) & ~1u;
-			if (cx > sw - 2)
-				cx = sw - 2;
-			c = crow + cx;
-			ly = g_ty[l & 255];
-			out[i] = pack_dither(c255(ly + g_rv[c[1]]), c255(ly + g_gu[c[0]] + g_gv[c[1]]), c255(ly + g_bu[c[0]]),
-				fmt, bayer[i & 3]);
+	for (uint32_t i = 0; i < dw; i++) {
+		uint32_t cx = (xi[i] + (xf[i] >= 128 ? 1 : 0)) & ~1u;
+		cxi[i] = cx > sw - 2 ? sw - 2 : cx;
+		xn[i] = xi[i] + 1 < sw ? xi[i] + 1 : xi[i];
+	}
+	{
+		int32_t have[2] = { -1, -1 };  /* the source rows in hrow[0], hrow[1] */
+		int32_t have_c = -1;           /* the colour row in urow/vrow */
+		for (uint32_t j = 0; j < dh; j++) {
+			uint32_t fy = yf[j], cy = (yi[j] + (fy >= 128 ? 1 : 0)) / 2;
+			int32_t want[2] = { (int32_t)yi[j], (int32_t)(yi[j] + 1 < sh ? yi[j] + 1 : yi[j]) };
+			const uint8_t *top, *bot = NULL;
+			int s0 = have[0] == want[0] ? 0 : (have[1] == want[0] ? 1 : -1);
+			if (s0 < 0) {
+				s0 = fy && have[0] == want[1] ? 1 : 0;  /* never over the bottom row still wanted */
+				hrow_fill(hrow[s0], y + (size_t)want[0] * ystride, xi, xf, xn, dw);
+				have[s0] = want[0];
+			}
+			top = hrow[s0];
+			if (fy) {
+				int s1 = have[0] == want[1] ? 0 : (have[1] == want[1] ? 1 : -1);
+				if (s1 < 0) {
+					s1 = 1 - s0;
+					hrow_fill(hrow[s1], y + (size_t)want[1] * ystride, xi, xf, xn, dw);
+					have[s1] = want[1];
+				}
+				bot = hrow[s1];
+			}
+			if (cy > sh / 2 - 1)
+				cy = sh / 2 - 1;
+			if ((int32_t)cy != have_c) {
+				const uint8_t *crow = uv + (size_t)cy * uvstride;
+				for (uint32_t i = 0; i < dw; i++) {
+					urow[i] = crow[cxi[i]];
+					vrow[i] = crow[cxi[i] + 1];
+				}
+				have_c = (int32_t)cy;
+			}
+			if (fy) {
+				vblend(lrow, top, bot, fy, dw);
+				top = lrow;
+			}
+			row_yuv(top, urow, vrow, (uint16_t *)(void *)(dst + (size_t)j * dstride), dw, j, fmt);
 		}
 	}
 }
