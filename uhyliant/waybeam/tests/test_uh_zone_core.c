@@ -1,0 +1,258 @@
+/* Host tests for «Зона» on the camera (run by CI's lint job: gcc, no camera). */
+#include "uh_zone_core.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+
+static void test_query(void)
+{
+	UhZoneSettings s;
+	UhZoneTarget t;
+	char err[64];
+	int m;
+
+	uh_zone_defaults(&s);
+	memset(&t, 0, sizeof(t));
+	CHECK(!s.enabled && s.size == 30 && s.zoom == 40 && s.place == UH_ZONE_PLACE_BR && s.roi == -6);
+	m = uh_zone_apply_query("enabled=1&zoom=55&place=tl", &s, &t, 5, err, sizeof(err));
+	CHECK(m == UH_ZONE_Q_SETTINGS && s.enabled && s.zoom == 55 && s.place == UH_ZONE_PLACE_TL && !t.known);
+	m = uh_zone_apply_query("x=5120&y=4300&vx=-200&vy=35", &s, &t, 1000, err, sizeof(err));
+	CHECK(m == UH_ZONE_Q_TARGET && t.known && t.x == 5120 && t.y == 4300 && t.vx == -200 && t.at_us == 1000);
+	/* the same settings again: nothing changed (nothing written to the flash) */
+	CHECK(uh_zone_apply_query("enabled=1", &s, &t, 1, err, sizeof(err)) == 0);
+	CHECK(uh_zone_apply_query("swap=toggle", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS && s.swap);
+	/* bad values change nothing */
+	CHECK(uh_zone_apply_query("zoom=81", &s, &t, 1, err, sizeof(err)) == -1 && s.zoom == 55 && err[0]);
+	CHECK(uh_zone_apply_query("size=30&x=10001", &s, &t, 1, err, sizeof(err)) == -1 && t.x == 5120 && s.size == 30);
+	CHECK(uh_zone_apply_query("place=middle", &s, &t, 1, err, sizeof(err)) == -1);
+	CHECK(uh_zone_apply_query("nope=1", &s, &t, 1, err, sizeof(err)) == -1);
+	CHECK(uh_zone_apply_query("x", &s, &t, 1, err, sizeof(err)) == -1);
+	/* off forgets the target */
+	CHECK(uh_zone_apply_query("off=1", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_TARGET && !t.known);
+	CHECK(uh_zone_apply_query("off=1", &s, &t, 1, err, sizeof(err)) == 0);
+	/* the longest request the agent passes (64 bytes of path) */
+	CHECK(strlen("/api/v1/zone?x=10000&y=10000&vx=-40000&vy=-40000") <= 64);
+}
+
+static void test_conf(void)
+{
+	UhZoneSettings s, r;
+	const char *path = "/tmp/test_uhzone.conf";
+
+	uh_zone_defaults(&s);
+	s.enabled = 1;
+	s.size = 42;
+	s.zoom = 63;
+	s.place = UH_ZONE_PLACE_FREE;
+	s.wx = 120;
+	s.wy = 640;
+	s.roi = -10;
+	CHECK(uh_zone_settings_save(path, &s) == 0);
+	uh_zone_defaults(&r);
+	CHECK(uh_zone_settings_load(path, &r) == 0);
+	CHECK(!memcmp(&s, &r, sizeof(s)));
+	remove(path);
+	CHECK(uh_zone_settings_load(path, &r) == -1);
+}
+
+static void test_json(void)
+{
+	UhZoneStatus st;
+	char buf[600];
+	int n;
+
+	memset(&st, 0, sizeof(st));
+	uh_zone_defaults(&st.set);
+	st.set.place = UH_ZONE_PLACE_FREE;
+	st.set.wx = st.set.wy = 1000;
+	st.set.roi = -12;
+	st.active = st.target = st.usb_shown = 1;
+	st.fps = 30.0;
+	st.cpu = 100.0;
+	st.win = (UhZRect){1280, 720, 1280, 720};
+	st.frame_w = 3840;
+	st.frame_h = 2160;
+	st.in_w = 2592;
+	st.in_h = 1944;
+	st.native = 999;
+	st.zoom_now = 80;
+	st.crop = (UhZRect){2592, 1944, 2592, 1944};
+	strcpy(st.fmt, "argb1555");
+	strcpy(st.error, "port1-no-frames\"\\");
+	n = uh_zone_status_json(buf, sizeof(buf), &st);
+	CHECK(n > 0 && n < 600);
+	CHECK(strstr(buf, "\"place\":\"free\"") && strstr(buf, "\"active\":true") && !strstr(buf, "\\\""));
+}
+
+static void test_window(void)
+{
+	UhZRect w = uh_zone_window_size(1280, 720, 30), r;
+	CHECK(w.w == 384 && w.h == 216);
+	w = uh_zone_window_size(1280, 720, 50);
+	CHECK(w.w == 640 && w.h == 360);
+	w = uh_zone_window_size(1280, 720, 5);  /* clamped to 15 % */
+	CHECK(w.w == 192 && w.h == 108);
+	w = uh_zone_window_size(1280, 720, 30);
+	for (int p = UH_ZONE_PLACE_TR; p <= UH_ZONE_PLACE_FREE; p++) {
+		r = uh_zone_window_at(1280, 720, w, p, 990, 990);
+		CHECK(r.x % UH_ZONE_ALIGN_X == 0 && r.y % UH_ZONE_ALIGN_Y == 0);
+		CHECK(r.x + r.w <= 1280 && r.y + r.h <= 720);
+	}
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0);
+	CHECK(r.x > 800 && r.y > 450);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TL, 0, 0);
+	CHECK(r.x < 40 && r.y < 40);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 500, 500);
+	CHECK(r.x == 640 && r.y == 360);
+}
+
+static void test_choose(void)
+{
+	UhZRect w = uh_zone_window_size(1280, 720, 30), none = {0, 0, 0, 0}, r, usb;
+	int place = -1;
+
+	/* target in the middle: the pilot's corner */
+	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_BR, 0, &place);
+	CHECK(place == UH_ZONE_PLACE_BR && r.x > 800);
+	/* the target goes under the window: it moves to the farthest clear corner (top-left) */
+	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 1100, 600, none, UH_ZONE_PLACE_BR, 0, &place);
+	CHECK(place == UH_ZONE_PLACE_TL && !uh_zone_covers(r, 1100, 600, 0));
+	/* stays there while it is clear, even when the pilot's corner is clear again for a short while */
+	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_TL, 500, &place);
+	CHECK(place == UH_ZONE_PLACE_TL);
+	/* ... and goes back after UH_ZONE_BACK_MS */
+	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_TL,
+		UH_ZONE_BACK_MS, &place);
+	CHECK(place == UH_ZONE_PLACE_BR);
+	/* never over the USB picture (top-right) */
+	usb = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0);
+	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0, 1, 640, 360, usb, UH_ZONE_PLACE_TR, 0, &place);
+	CHECK(place != UH_ZONE_PLACE_TR && !uh_zone_overlaps(r, usb));
+	/* a target near the bottom-left with the USB picture top-right: top-left or bottom-right, never over either */
+	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BL, 0, 0, 1, 150, 600, usb, UH_ZONE_PLACE_BL, 0, &place);
+	CHECK(!uh_zone_overlaps(r, usb) && !uh_zone_covers(r, 150, 600, 0));
+}
+
+static void test_crop(void)
+{
+	UhZoneCrop c;
+
+	/* the owner's IMX335: 2592 wide, 16:9 field 2592x1458; 30 % window = 384x216 */
+	CHECK(uh_zone_native_zoom(2592, 384) == 67);
+	c = uh_zone_crop(2592, 1458, 1296, 729, 40, 384, 216, 0);
+	CHECK(c.want.w == 648 && c.want.h == 364);
+	CHECK(!memcmp(&c.want, &c.hw, sizeof(c.want)));            /* above the window: the scaler does it all */
+	CHECK(c.sub_x == 0 && c.sub_y == 0 && c.sub_w == 384u << 16 && c.sub_h == 216u << 16);
+	CHECK(c.want.x == 1296 - 324 && c.want.y % 2 == 0);
+	/* 8×: smaller than the window; the scaler takes the window's size, the CPU enlarges the middle */
+	c = uh_zone_crop(2592, 1458, 1296, 729, 80, 384, 216, 0);
+	CHECK(c.want.w == 324 && c.hw.w == 384 && c.hw.h == 216);
+	CHECK(c.sub_w == 324u << 16 && (c.sub_x >> 16) == 30);
+	/* ... unless the scaler may enlarge */
+	c = uh_zone_crop(2592, 1458, 1296, 729, 80, 384, 216, 1);
+	CHECK(!memcmp(&c.want, &c.hw, sizeof(c.want)) && c.sub_w == 384u << 16);
+	/* at the field's edge: kept inside, the target off-centre */
+	c = uh_zone_crop(2592, 1458, 0, 1458, 80, 384, 216, 0);
+	CHECK(c.hw.x == 0 && c.hw.y + c.hw.h == 1458 && c.want.x == 0 && c.want.y + c.want.h <= 1458);
+	CHECK(((c.sub_x + c.sub_w) >> 16) <= 384 && ((c.sub_y + c.sub_h) >> 16) <= 216);
+	c = uh_zone_crop(2592, 1458, 2592, 0, 20, 640, 360, 0);
+	CHECK(c.want.x + c.want.w == 2592 && c.want.y == 0 && c.want.w == 1296);
+	/* swap: the zone is the whole frame (1280x720); 2× is the native one */
+	c = uh_zone_crop(2592, 1458, 1296, 729, 40, 1280, 720, 0);
+	CHECK(c.hw.w == 1280 && c.want.w == 648);
+}
+
+static void test_roi(void)
+{
+	UhZRect r = uh_zone_roi_rect((UhZRect){880, 482, 384, 216}, 1280, 720);
+	CHECK(r.x == 864 && r.y == 480 && r.x + r.w == 1280 && r.y + r.h == 704);
+	r = uh_zone_roi_rect((UhZRect){880, 500, 384, 216}, 1280, 720);
+	CHECK(r.y + r.h == 720);
+}
+
+static void test_motion(void)
+{
+	UhZoneTarget t = {1, 5000, 5000, 1000, -2000, 1000000};
+	int x, y, cx = 0, cy = 0;
+
+	uh_zone_target_now(&t, 1000000, &x, &y);
+	CHECK(x == 5000 && y == 5000);
+	uh_zone_target_now(&t, 1100000, &x, &y);
+	CHECK(x == 5100 && y == 4800);
+	uh_zone_target_now(&t, 9000000, &x, &y);  /* no more than UH_ZONE_EXTRAPOLATE_MS ahead */
+	CHECK(x == 5000 + UH_ZONE_EXTRAPOLATE_MS && y == 5000 - 2 * UH_ZONE_EXTRAPOLATE_MS);
+	t.x = 9990;
+	t.vx = 40000;
+	uh_zone_target_now(&t, 1300000, &x, &y);
+	CHECK(x == UH_ZONE_UNIT);
+	/* a far jump snaps, a small one eases in */
+	uh_zone_ease(&cx, &cy, 5000, 5000, 33000);
+	CHECK(cx == 5000 * 16 && cy == 5000 * 16);
+	uh_zone_ease(&cx, &cy, 5100, 5000, 33000);
+	CHECK(cx > 5000 * 16 && cx < 5100 * 16 && cy == 5000 * 16);
+	for (int i = 0; i < 30; i++)
+		uh_zone_ease(&cx, &cy, 5100, 5000, 33000);
+	CHECK(cx / 16 >= 5098);
+}
+
+static void test_pixels(void)
+{
+	enum { SW = 64, SH = 32 };
+	static uint8_t y[SW * SH], uv[SW * SH / 2];
+	static uint16_t out[SW * SH];
+	uint16_t grey = uh_zone_rgb16(126, 128, 128, UH_ZONE_FMT_RGB565);
+
+	/* neutral grey stays neutral, in both formats */
+	CHECK((grey >> 11) == ((grey & 0x1f)) && ((grey >> 5) & 0x3f) / 2 == (grey & 0x1f));
+	CHECK(uh_zone_rgb16(16, 128, 128, UH_ZONE_FMT_RGB565) == 0x0000);
+	CHECK(uh_zone_rgb16(235, 128, 128, UH_ZONE_FMT_RGB565) == 0xffff);
+	CHECK(uh_zone_rgb16(16, 128, 128, UH_ZONE_FMT_ARGB1555) == 0x8000);
+	CHECK(uh_zone_rgb16(235, 128, 128, UH_ZONE_FMT_ARGB1555) == 0xffff);
+
+	/* 1:1: every pixel its own; left half black, right half white */
+	memset(uv, 128, sizeof(uv));
+	for (int j = 0; j < SH; j++)
+		for (int i = 0; i < SW; i++)
+			y[j * SW + i] = i < SW / 2 ? 16 : 235;
+	uh_zone_nv12_to_rgb16(y, uv, SW, SH, SW, SW, 0, 0, SW << 16, SH << 16, (uint8_t *)out, SW * 2, SW, SH,
+		UH_ZONE_FMT_RGB565);
+	CHECK(out[0] == 0x0000 && out[SW / 2 - 1] == 0x0000 && out[SW / 2] == 0xffff && out[SW * SH - 1] == 0xffff);
+	/* 4× enlargement of the middle: the edge becomes a ramp, the far ends stay black / white */
+	memset(out, 0, sizeof(out));
+	uh_zone_nv12_to_rgb16(y, uv, SW, SH, SW, SW, 28u << 16, 12u << 16, 8u << 16, 4u << 16, (uint8_t *)out, SW * 2, 32,
+		16, UH_ZONE_FMT_RGB565);
+	CHECK(out[0] == 0x0000 && out[31] == 0xffff);
+	{
+		int mid = 0;
+		for (int i = 1; i < 31; i++)
+			if (out[i] != 0x0000 && out[i] != 0xffff)
+				mid++;
+		CHECK(mid >= 2);  /* bilinear, not blocks */
+	}
+	/* the frame */
+	uh_zone_frame16((uint8_t *)out, SW * 2, (UhZRect){0, 0, 32, 16}, 2, UH_ZONE_FMT_RGB565);
+	CHECK(out[0] == out[31] && out[0] != 0 && out[0] != 0xffff);
+}
+
+int main(void)
+{
+	test_query();
+	test_conf();
+	test_json();
+	test_window();
+	test_choose();
+	test_crop();
+	test_roi();
+	test_motion();
+	test_pixels();
+	if (failures) {
+		fprintf(stderr, "%d failure(s)\n", failures);
+		return 1;
+	}
+	printf("uh_zone_core: all good\n");
+	return 0;
+}

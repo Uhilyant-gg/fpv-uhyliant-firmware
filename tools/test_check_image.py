@@ -59,7 +59,7 @@ class CheckImage(unittest.TestCase):
         ipv6.parent.mkdir(parents=True)
         ipv6.write_bytes(b"ko")
         (self.target / "usr/bin/waybeam").write_bytes(
-            b"ELF.../api/v1/pip.../api/v1/flicker.../api/v1/picture...uhyliant...invalid IP address.../tmp/uhvenc-floor..."
+            b"ELF.../api/v1/pip.../api/v1/zone.../api/v1/flicker.../api/v1/picture...uhyliant...invalid IP address.../tmp/uhvenc-floor..."
         )
         (self.target / "etc/openipc_banner").write_text("Uhiles ... built on OpenIPC\n")
 
@@ -126,6 +126,7 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("uvcvideo" in e for e in errors))
         self.assertTrue(any("/api/v1/pip" in e for e in errors))
+        self.assertTrue(any("/api/v1/zone" in e for e in errors), "the zone window in our Waybeam too")
         self.assertTrue(any("/api/v1/flicker" in e for e in errors), "anti-flicker in our Waybeam too")
         self.assertTrue(any("/api/v1/picture" in e for e in errors), "picture settings in our Waybeam too")
 
