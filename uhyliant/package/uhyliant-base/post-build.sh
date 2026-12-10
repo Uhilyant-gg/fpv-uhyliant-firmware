@@ -7,6 +7,7 @@ chmod 600 "$T/etc/shadow"
 chmod 755 "$T/etc/init.d/S00uhfc" "$T/etc/init.d/S94uhfc" "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
 	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S42uhwg" "$T/etc/init.d/S60uhuvc" "$T/etc/init.d/S03uhlastboot" "$T/etc/init.d/S04uhipv6" "$T/usr/bin/uhlastlog" "$T/usr/bin/uhguard" "$T/usr/bin/uhkeys" "$T/usr/bin/uhwg" "$T/usr/bin/uhircut" \
 	"$T/etc/init.d/S38uhmac" "$T/usr/bin/uhmac" "$T/etc/init.d/S41uhnetwatch" "$T/usr/bin/uhnetwatch" \
+	"$T/etc/init.d/S96uhwbwatch" "$T/usr/bin/uhwbwatch" \
 	"$T/usr/share/udhcpc/default.script.d/uhwg"
 # No NTP (the station sets the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
 rm -f "$T/etc/init.d/S49ntpd" "$T/usr/sbin/openipc-claim"

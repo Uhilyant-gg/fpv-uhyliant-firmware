@@ -220,12 +220,12 @@ int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st)
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"zoom\":%d,\"place\":\"%s\",\"wx\":%d,\"wy\":%d,"
 		"\"roi\":%d,\"active\":%s,\"target\":%s,\"usb\":%s,\"fps\":%.1f,\"cpu\":%.1f,"
 		"\"win\":[%u,%u,%u,%u],\"frame\":[%u,%u],\"in\":[%u,%u],\"native\":%d,\"zoomNow\":%d,"
-		"\"crop\":[%u,%u,%u,%u],\"fmt\":\"%s\",\"error\":\"%s\"}",
+		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"error\":\"%s\"}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size, st->set.zoom,
 		uh_zone_place_name(st->set.place), st->set.wx, st->set.wy, st->set.roi, st->active ? "true" : "false",
 		st->target ? "true" : "false", st->usb_shown ? "true" : "false", st->fps, st->cpu, st->win.x, st->win.y,
 		st->win.w, st->win.h, st->frame_w, st->frame_h, st->in_w, st->in_h, st->native, st->zoom_now, st->crop.x,
-		st->crop.y, st->crop.w, st->crop.h, fmt, error);
+		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt, error);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	return len;
@@ -589,4 +589,40 @@ void uh_zone_frame16(uint8_t *dst, uint32_t dstride, UhZRect r, uint32_t px, int
 	uh_zone_fill16(dst, dstride, e, colour);
 	e = (UhZRect){r.x + r.w - px, r.y, px, r.h};
 	uh_zone_fill16(dst, dstride, e, colour);
+}
+
+int uh_zone_planes(const void *va_y, const void *va_uv, uint64_t pa_y, uint64_t pa_uv, uint32_t buf_size,
+	uint32_t ystride, uint32_t uvstride, uint32_t h, UhZonePlanes *out)
+{
+	uint64_t ylen = (uint64_t)ystride * h, uvlen = (uint64_t)uvstride * (h / 2u), base, end;
+
+	memset(out, 0, sizeof(*out));
+	if (!ylen || !uvlen || ylen > UH_ZONE_MAP_MAX || uvlen > UH_ZONE_MAP_MAX)
+		return -1;
+	out->ylen = (uint32_t)ylen;
+	out->uvlen = (uint32_t)uvlen;
+	if (va_y) {
+		if (va_uv) {
+			out->y = (const uint8_t *)va_y;
+			out->uv = (const uint8_t *)va_uv;
+			return 0;
+		}
+		/* the chroma plane in the same mapping, as far into it as into the buffer (only inside a known size) */
+		if (buf_size && pa_y && pa_uv >= pa_y + ylen && pa_uv - pa_y + uvlen <= buf_size) {
+			out->y = (const uint8_t *)va_y;
+			out->uv = (const uint8_t *)va_y + (size_t)(pa_uv - pa_y);
+			return 0;
+		}
+	}
+	if (!pa_y || !pa_uv || pa_uv < pa_y + ylen)
+		return -1;
+	base = pa_y & ~(uint64_t)(UH_ZONE_PAGE - 1u);
+	end = pa_uv + uvlen;
+	if (end - base > UH_ZONE_MAP_MAX)
+		return -1;
+	out->map_phys = base;
+	out->map_len = (uint32_t)(((end - base) + UH_ZONE_PAGE - 1u) & ~(uint64_t)(UH_ZONE_PAGE - 1u));
+	out->y_off = (uint32_t)(pa_y - base);
+	out->uv_off = (uint32_t)(pa_uv - base);
+	return 1;
 }

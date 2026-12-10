@@ -81,11 +81,14 @@ static void test_json(void)
 	st.native = 999;
 	st.zoom_now = 80;
 	st.crop = (UhZRect){2592, 1944, 2592, 1944};
+	st.pics = 4294967295u;
+	st.pic_err = 4294967295u;
 	strcpy(st.fmt, "argb1555");
 	strcpy(st.error, "port1-no-frames\"\\");
 	n = uh_zone_status_json(buf, sizeof(buf), &st);
 	CHECK(n > 0 && n < 600);
 	CHECK(strstr(buf, "\"place\":\"free\"") && strstr(buf, "\"active\":true") && !strstr(buf, "\\\""));
+	CHECK(strstr(buf, "\"pics\":4294967295,\"picErr\":4294967295") != NULL);
 }
 
 static void test_window(void)
@@ -238,6 +241,72 @@ static void test_pixels(void)
 	CHECK(out[0] == out[31] && out[0] != 0 && out[0] != 0xffff);
 }
 
+/* Where the picture of port1 is read (the real SSC30KQ, 2026-12-10: MI_SYS_Mmap of the chroma plane refused → black). */
+static void test_planes(void)
+{
+	static uint8_t buf[8192];
+	UhZonePlanes pl;
+	/* 64 x 32, stride 64: Y 2048 B, UV 1024 B at 2048 */
+	const uint64_t pa = 0x31400000u;
+
+	/* the buffer came mapped: read as given, no MI_SYS_Mmap at all */
+	CHECK(uh_zone_planes(buf, buf + 2048, pa, pa + 2048, 3072, 64, 64, 32, &pl) == 0);
+	CHECK(pl.y == buf && pl.uv == buf + 2048 && pl.ylen == 2048 && pl.uvlen == 1024);
+	/* only the luma plane's address: the chroma plane in the same mapping, inside the buffer's size */
+	CHECK(uh_zone_planes(buf, NULL, pa, pa + 2560, 4096, 64, 64, 32, &pl) == 0);
+	CHECK(pl.y == buf && pl.uv == buf + 2560);
+	/* ... never past it, nor without a size: then one mapped range */
+	CHECK(uh_zone_planes(buf, NULL, pa, pa + 2560, 3000, 64, 64, 32, &pl) == 1);
+	CHECK(uh_zone_planes(buf, NULL, pa, pa + 2560, 0, 64, 64, 32, &pl) == 1);
+	/* no mapping: ONE page-aligned range over both planes (never a map of the chroma plane's own address) */
+	CHECK(uh_zone_planes(NULL, NULL, pa + 0x400, pa + 0x400 + 0x14400, 0, 384, 384, 216, &pl) == 1);
+	CHECK(pl.map_phys == pa && pl.y_off == 0x400 && pl.uv_off == 0x400 + 0x14400);
+	CHECK(pl.map_len % UH_ZONE_PAGE == 0 && pl.map_len >= pl.uv_off + pl.uvlen && pl.map_len < pl.uv_off + pl.uvlen + UH_ZONE_PAGE);
+	/* nonsense: chroma inside the luma plane, no address, nothing to read, a huge span */
+	CHECK(uh_zone_planes(NULL, NULL, pa, pa + 100, 0, 64, 64, 32, &pl) == -1);
+	CHECK(uh_zone_planes(NULL, NULL, 0, 0, 0, 64, 64, 32, &pl) == -1);
+	CHECK(uh_zone_planes(buf, buf, pa, pa, 0, 0, 64, 32, &pl) == -1);
+	CHECK(uh_zone_planes(NULL, NULL, pa, pa + 64u * 1024u * 1024u, 0, 64, 64, 32, &pl) == -1);
+}
+
+/* A frame of port1 (a scene, not flat) drawn into the window the way uh_zone.c does it: the window must show the scene,
+ * not stay one colour (the owner's drone, 2026-12-10: a solid black window). */
+static void test_window_not_black(void)
+{
+	enum { SW = 384, SH = 216, DW = 384, DH = 216 };
+	static uint8_t frame[SW * SH * 3 / 2];
+	static uint16_t canvas[DW * DH];
+	UhZonePlanes pl;
+	int distinct = 0, black = 0;
+	static uint8_t seen[65536];
+	UhZoneCrop c;
+
+	for (int j = 0; j < SH; j++)
+		for (int i = 0; i < SW; i++)
+			frame[j * SW + i] = (uint8_t)(16 + (i * 7 + j * 3) % 220);
+	for (int j = 0; j < SH / 2; j++)
+		for (int i = 0; i < SW; i += 2) {
+			frame[SW * SH + j * SW + i] = (uint8_t)(90 + i % 80);
+			frame[SW * SH + j * SW + i + 1] = (uint8_t)(170 - j % 80);
+		}
+	memset(canvas, 0, sizeof(canvas));  /* the overlay is made black (uh_rgn_show) */
+	CHECK(uh_zone_planes(frame, frame + SW * SH, 0x31400000u, 0x31400000u + SW * SH, SW * SH * 3 / 2, SW, SW, SH,
+		&pl) == 0);
+	c = uh_zone_crop(2560, 1440, 1280, 720, 60, DW, DH, 0);
+	uh_zone_nv12_to_rgb16(pl.y, pl.uv, SW, SH, SW, SW, c.sub_x, c.sub_y, c.sub_w, c.sub_h, (uint8_t *)canvas, DW * 2,
+		DW, DH, UH_ZONE_FMT_RGB565);
+	uh_zone_frame16((uint8_t *)canvas, DW * 2, (UhZRect){0, 0, DW, DH}, UH_ZONE_BORDER, UH_ZONE_FMT_RGB565);
+	for (int k = 0; k < DW * DH; k++) {
+		if (!seen[canvas[k]]) {
+			seen[canvas[k]] = 1;
+			distinct++;
+		}
+		black += canvas[k] == 0;
+	}
+	CHECK(distinct > 200);
+	CHECK(black < DW * DH / 100);
+}
+
 int main(void)
 {
 	test_query();
@@ -249,6 +318,8 @@ int main(void)
 	test_roi();
 	test_motion();
 	test_pixels();
+	test_planes();
+	test_window_not_black();
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);
 		return 1;

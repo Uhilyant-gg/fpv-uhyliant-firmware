@@ -22,7 +22,11 @@ int uh_rgn_show(unsigned handle, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 int uh_rgn_move(unsigned handle, uint32_t x, uint32_t y);
 /* Detached (a frame being composed may still read it: waits a moment) and destroyed. */
 void uh_rgn_hide(unsigned handle);
-/* The region's pixels (16-bit) and its line stride in bytes; 0 = there. */
+/* The region's pixels (16-bit) and its line stride in bytes; 0 = there. The canvas is then LENT to us: every 0 must be
+ * followed by uh_rgn_update(). libmi_rgn maps the canvas into the process at the take and unmaps it at the update
+ * (as read on SigmaStar's library); a canvas never given back keeps that mapping, which a region made again with the
+ * same handle may be handed — the most likely cause of the CPU-write MMU faults that took Waybeam down on the real
+ * SSC30KQ (2026-12-10) right after the zone's window was resized. Take it only once the picture is ready to draw. */
 int uh_rgn_canvas(unsigned handle, uint8_t **pixels, uint32_t *stride);
 void uh_rgn_update(unsigned handle);
 

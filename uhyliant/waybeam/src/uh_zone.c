@@ -7,8 +7,14 @@
  * second thread takes the station's target from UDP 127.0.0.1:5771; the HTTP handler only touches the settings/target
  * under g_lock.
  *
- * NOT verified on a real SSC30KQ yet (test day: the overlay in RGB565, port1's crop at full resolution, the detail
- * limit, CPU and MMA memory with and without the USB picture, the ROI's effect at 100 kbit/s).
+ * Real SSC30KQ, 2026-12-10 (image 0.2.14): the window stayed black — every picture was read by MI_SYS_Mmap per plane
+ * and the kernel refused the chroma plane each time, so nothing was ever drawn — and Waybeam died with CPU MMU faults
+ * after quick resizes (a canvas taken and never given back on that path). Now the picture is read through the
+ * buffer's own mapping (uh_zone_planes), the canvas is taken only to draw and always given back, and a window that
+ * cannot draw for UH_ZONE_NO_PICTURE_MS goes away («no-picture») instead of staying black.
+ *
+ * NOT verified on a real SSC30KQ yet (test day: the picture at ×2…×8, the overlay in RGB565, the detail limit, CPU and
+ * MMA memory with and without the USB picture, the ROI's effect at 100 kbit/s, resizes without MMU faults).
  */
 #include "uh_zone.h"
 #include "uh_zone_core.h"
@@ -43,6 +49,8 @@
 #define UH_ZONE_PORT_MIN_OPEN_MS 750   /* never disable port1 sooner (Waybeam's luma tap: kernel panic otherwise) */
 #define UH_ZONE_PORT_COOLDOWN_MS 500   /* nor reopen it sooner */
 #define UH_ZONE_PORT_FIRST_FRAME_MS 1000
+#define UH_ZONE_NO_PICTURE_MS 2000     /* frames come but none can be drawn this long: the window goes, not black */
+#define UH_ZONE_RESIZE_SETTLE_MS 600   /* a new window size is made only once it stood this long (dragged sliders) */
 
 /* ── MI_SYS output buffers (layout from Waybeam's star6e_luma_tap.c) ───────────────────────────────────────── */
 typedef struct {
@@ -75,6 +83,7 @@ typedef struct {
 	MI_S32 (*put_buf)(MI_S32);
 	MI_S32 (*mmap_fn)(MI_U64, MI_U32, void **, MI_U8);
 	MI_S32 (*munmap_fn)(void *, MI_U32);
+	MI_S32 (*flush_fn)(void *, MI_U32);  /* MI_SYS_FlushInvCache, optional */
 	int claimed, enabled;
 	MI_SYS_ChnPort_t port;
 	MI_S32 fd;
@@ -146,6 +155,7 @@ static int port_load(Port *p)
 	p->put_buf = (MI_S32 (*)(MI_S32))dlsym(p->lib, "MI_SYS_ChnOutputPortPutBuf");
 	p->mmap_fn = (MI_S32 (*)(MI_U64, MI_U32, void **, MI_U8))dlsym(p->lib, "MI_SYS_Mmap");
 	p->munmap_fn = (MI_S32 (*)(void *, MI_U32))dlsym(p->lib, "MI_SYS_Munmap");
+	p->flush_fn = (MI_S32 (*)(void *, MI_U32))dlsym(p->lib, "MI_SYS_FlushInvCache");
 	if (!p->get_buf || !p->put_buf || !p->mmap_fn || !p->munmap_fn)
 		return -1;
 	return 0;
@@ -391,34 +401,53 @@ static int overlay_at(Overlay *o, UhZRect r)
 	return 0;
 }
 
-/* One picture from port1 into the overlay. */
-static void compose(Port *p, Overlay *o, const ZoneFrameData *fr, uint32_t sub_x, uint32_t sub_y, uint32_t sub_w,
+/* One picture from port1 into the overlay. 0 = drawn; -1 = not (the overlay was not touched). The picture is read
+ * through the buffer's own mapping (uh_zone_planes): never MI_SYS_Mmap per plane, which this camera refuses for the
+ * chroma plane. The canvas is taken only once the picture is readable and always given back (uh_rgn.h). */
+static int compose(Port *p, Overlay *o, const ZoneFrameData *fr, uint32_t sub_x, uint32_t sub_y, uint32_t sub_w,
 	uint32_t sub_h)
 {
 	uint32_t ys = fr->u32Stride[0] ? fr->u32Stride[0] : fr->u16Width;
 	uint32_t uvs = fr->u32Stride[1] ? fr->u32Stride[1] : ys;
-	uint32_t ylen = ys * fr->u16Height, uvlen = uvs * (fr->u16Height / 2u);
-	void *yv = NULL, *uvv = NULL;
+	UhZonePlanes pl;
+	void *map = NULL;
+	const uint8_t *y, *uv;
 	uint8_t *px;
 	uint32_t stride;
 	UhZRect all = {0, 0, o->rect.w, o->rect.h};
+	int how;
 
-	if (!fr->phyAddr[0] || !fr->phyAddr[1] || fr->u16Width < 2 || fr->u16Height < 2)
-		return;
-	if (uh_rgn_canvas(UH_ZONE_RGN_HANDLE, &px, &stride) != 0)
-		return;
-	if (p->mmap_fn(fr->phyAddr[0], ylen, &yv, 0) != 0 || !yv)
-		return;
-	if (p->mmap_fn(fr->phyAddr[1], uvlen, &uvv, 0) != 0 || !uvv) {
-		p->munmap_fn(yv, ylen);
-		return;
+	if (fr->u16Width < 2 || fr->u16Height < 2)
+		return -1;
+	how = uh_zone_planes(fr->pVirAddr[0], fr->pVirAddr[1], fr->phyAddr[0], fr->phyAddr[1], fr->u32BufSize, ys, uvs,
+		fr->u16Height, &pl);
+	if (how < 0)
+		return -1;
+	if (how == 0) {
+		y = pl.y;
+		uv = pl.uv;
+		if (p->flush_fn) {  /* the buffer's mapping may be cached: see what the scaler wrote, not old lines */
+			p->flush_fn((void *)(uintptr_t)y, pl.ylen);
+			p->flush_fn((void *)(uintptr_t)uv, pl.uvlen);
+		}
+	} else {
+		if (p->mmap_fn(pl.map_phys, pl.map_len, &map, 0) != 0 || !map)
+			return -1;
+		y = (const uint8_t *)map + pl.y_off;
+		uv = (const uint8_t *)map + pl.uv_off;
 	}
-	uh_zone_nv12_to_rgb16((const uint8_t *)yv, (const uint8_t *)uvv, fr->u16Width, fr->u16Height, ys, uvs, sub_x,
-		sub_y, sub_w, sub_h, px, stride, o->rect.w, o->rect.h, o->fmt);
+	if (uh_rgn_canvas(UH_ZONE_RGN_HANDLE, &px, &stride) != 0) {
+		if (map)
+			p->munmap_fn(map, pl.map_len);
+		return -1;
+	}
+	uh_zone_nv12_to_rgb16(y, uv, fr->u16Width, fr->u16Height, ys, uvs, sub_x, sub_y, sub_w, sub_h, px, stride,
+		o->rect.w, o->rect.h, o->fmt);
 	uh_zone_frame16(px, stride, all, UH_ZONE_BORDER, o->fmt);
-	p->munmap_fn(uvv, uvlen);
-	p->munmap_fn(yv, ylen);
 	uh_rgn_update(UH_ZONE_RGN_HANDLE);
+	if (map)
+		p->munmap_fn(map, pl.map_len);
+	return 0;
 }
 
 /* ── Worker ─────────────────────────────────────────────────────────────────────────────────────────────────── */
@@ -435,9 +464,14 @@ static void *worker(void *arg)
 	Port port = { .fd = -1 };
 	Overlay ov = { .fmt = UH_ZONE_FMT_RGB565 };
 	uint64_t last = now_us(), last_compose = 0, stat_from = last, cpu_from = cpu_us();
-	unsigned fps_count = 0;
+	unsigned fps_count = 0, pics = 0, pic_err = 0;
 	double fps = 0, cpu = 0;
 	int cur16_x = -1, cur16_y = -1, cur_place = -1, pilot_clear_ms = 0;
+	/* the window is up (port1 + overlay) since / drew last at; it could not draw a picture with these settings */
+	int up = 0, failed = 0;
+	uint64_t drawn_us = 0, size_since = 0;
+	UhZoneSettings failed_set = {0};
+	UhZRect size_want = {0, 0, 0, 0};  /* the size asked for that is not made yet, since size_since */
 	int scale_up = access(UH_ZONE_SCALE_UP_FLAG, F_OK) == 0;
 	(void)arg;
 
@@ -460,6 +494,10 @@ static void *worker(void *arg)
 		pthread_mutex_unlock(&g_lock);
 
 		if (!set.enabled)
+			failed = 0;
+		if (failed && memcmp(&set, &failed_set, sizeof(set)))
+			failed = 0;  /* other settings: try again */
+		if (!set.enabled)
 			why = "";
 		else if (!g_in_w || !g_in_h)
 			why = "no-input";
@@ -471,7 +509,10 @@ static void *worker(void *arg)
 			why = "usb-priority";
 		else if (!tgt.known)
 			why = "no-target";
+		else if (failed)
+			why = "no-picture";
 		if (why) {
+			up = 0;
 			stand_down(&port, &ov);
 			set_inactive(why);
 			cur16_x = cur16_y = -1;
@@ -494,6 +535,19 @@ static void *worker(void *arg)
 		if (usb_shown)
 			usb = (UhZRect){ux, uy, uw, uh};
 		size = uh_zone_window_size(g_fw, g_fh, set.size);
+		/* A new size means port1 and the overlay made again. The owner's camera died (MMU faults) right after
+		 * several quick resizes: while the size keeps changing the window stays as it is, the new one is made once,
+		 * after it stood UH_ZONE_RESIZE_SETTLE_MS. */
+		if (ov.shown && (size.w != ov.rect.w || size.h != ov.rect.h)) {
+			if (size.w != size_want.w || size.h != size_want.h) {
+				size_want = size;
+				size_since = now;
+			}
+			if (now - size_since < (uint64_t)UH_ZONE_RESIZE_SETTLE_MS * 1000u) {
+				size.w = ov.rect.w;
+				size.h = ov.rect.h;
+			}
+		}
 		fx = (uint32_t)((uint64_t)tx * g_fw / UH_ZONE_UNIT);
 		fy = (uint32_t)((uint64_t)ty * g_fh / UH_ZONE_UNIT);
 		pilot = uh_zone_window_at(g_fw, g_fh, size, set.place, set.wx, set.wy);
@@ -507,12 +561,14 @@ static void *worker(void *arg)
 
 		why = port_open(&port, win.w, win.h);
 		if (why) {
+			up = 0;
 			stand_down(&port, &ov);
 			set_inactive(why);
 			usleep(500000);
 			continue;
 		}
 		if (overlay_at(&ov, win) != 0) {
+			up = 0;
 			stand_down(&port, &ov);
 			set_inactive("overlay");
 			usleep(500000);
@@ -555,32 +611,64 @@ static void *worker(void *arg)
 			ZoneBufInfo buf;
 			MI_S32 handle = 0;
 			uint32_t stream_fps = g_fps ? *g_fps : 0, rate;
+			int got = 1;
 			if (port.fd >= 0) {
 				fd_set rf;
 				struct timeval tv = {0, 50000};
 				FD_ZERO(&rf);
 				FD_SET(port.fd, &rf);
 				if (select(port.fd + 1, &rf, NULL, NULL, &tv) <= 0)
-					continue;
+					got = 0;
 			}
-			memset(&buf, 0, sizeof(buf));
-			if (port.get_buf(&port.port, &buf, &handle) != 0) {
-				if (port.fd < 0)
-					usleep(5000);
+			if (got) {
+				memset(&buf, 0, sizeof(buf));
+				if (port.get_buf(&port.port, &buf, &handle) != 0) {
+					if (port.fd < 0)
+						usleep(5000);
+					got = 0;
+				}
+			}
+			now = now_us();
+			if (!up) {
+				up = 1;
+				drawn_us = now;
+			}
+			if (got) {
+				rate = stream_fps ? stream_fps : UH_ZONE_FPS_MAX;
+				if (rate > UH_ZONE_FPS_MAX)
+					rate = UH_ZONE_FPS_MAX;
+				if (rate < 5)
+					rate = 5;
+				if (buf.eBufType == ZONE_BUFDATA_FRAME && now - last_compose + 2000u >= 1000000u / rate) {
+					last_compose = now;
+					if (compose(&port, &ov, &buf.stFrameData, sub_x, sub_y, sub_w, sub_h) == 0) {
+						fps_count++;
+						pics++;
+						drawn_us = now;
+					} else {
+						pic_err++;
+					}
+				}
+				port.put_buf(handle);
+			}
+			if (now - drawn_us >= (uint64_t)UH_ZONE_NO_PICTURE_MS * 1000u) {
+				/* no picture drawn for so long (frames not readable, or none come): no black window over the
+				 * video; the station shows its own. Tried again when the pilot changes a setting. */
+				fprintf(stderr, "[uh_zone] no picture for %u ms (%u drawn, %u not): window off\n",
+					UH_ZONE_NO_PICTURE_MS, pics, pic_err);
+				failed = 1;
+				failed_set = set;
+				up = 0;
+				stand_down(&port, &ov);
+				set_inactive("no-picture");
+				pthread_mutex_lock(&g_lock);
+				g_st.pics = pics;
+				g_st.pic_err = pic_err;
+				pthread_mutex_unlock(&g_lock);
 				continue;
 			}
-			rate = stream_fps ? stream_fps : UH_ZONE_FPS_MAX;
-			if (rate > UH_ZONE_FPS_MAX)
-				rate = UH_ZONE_FPS_MAX;
-			if (rate < 5)
-				rate = 5;
-			now = now_us();
-			if (buf.eBufType == ZONE_BUFDATA_FRAME && now - last_compose + 2000u >= 1000000u / rate) {
-				last_compose = now;
-				compose(&port, &ov, &buf.stFrameData, sub_x, sub_y, sub_w, sub_h);
-				fps_count++;
-			}
-			port.put_buf(handle);
+			if (!got)
+				continue;
 		}
 		if (now - stat_from >= 2000000u) {
 			uint64_t c = cpu_us();
@@ -600,6 +688,8 @@ static void *worker(void *arg)
 		g_st.native = native;
 		g_st.zoom_now = zoom_now;
 		g_st.crop = crop_now;
+		g_st.pics = pics;
+		g_st.pic_err = pic_err;
 		snprintf(g_st.fmt, sizeof(g_st.fmt), "%s", ov.fmt == UH_ZONE_FMT_RGB565 ? "rgb565" : "argb1555");
 		g_st.error[0] = '\0';
 		pthread_mutex_unlock(&g_lock);
