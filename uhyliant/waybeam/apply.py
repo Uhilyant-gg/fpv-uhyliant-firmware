@@ -19,7 +19,7 @@ EDITS = [
     (
         "Makefile",
         "STAR6E_ONLY_SRC := src/star6e_output.c",
-        "STAR6E_ONLY_SRC := src/uh_pip.c src/uh_pip_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/star6e_output.c",
+        "STAR6E_ONLY_SRC := src/uh_pip.c src/uh_pip_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/uh_fps.c src/uh_fps_core.c src/star6e_output.c",
     ),
     ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n#include "uh_venc_floor.h"\n'),
     (
@@ -107,6 +107,26 @@ EDITS = [
         "\tuh_flicker_stop();\n"
         "\tuh_picture_stop();\n",
     ),
+    # The sensor's rate (real SSC30KQ 2026-12-10: 5 fps for minutes after a watchdog reboot, the API saying 30): Waybeam
+    # started the sensor at the saved video0.fps and never changed it afterwards (a live video0.fps only thins the
+    # frames VPE→VENC, Waybeam's own model takes the sensor at the mode's most). So the sensor always starts at the
+    # mode's most; the frames a second come from the thinning alone. include/uh_fps_core.h.
+    (
+        "src/sensor_select.c",
+        "\tuint32_t requested_fps = target_fps ? target_fps : 30;\n",
+        "\t/* FPV Uhyliant: the sensor at the mode's most, whatever video0.fps was saved (the bind thins the frames to\n"
+        "\t * it, as for a live change): a start at a low video0.fps left the sensor there for good (uh_fps_core.h). */\n"
+        "\tuint32_t requested_fps = mode->maxFps ? mode->maxFps : (target_fps ? target_fps : 30);\n",
+    ),
+    ("src/star6e_pipeline.c", '#include "uh_venc_floor.h"\n', '#include "uh_venc_floor.h"\n#include "uh_fps.h"\n'),
+    (
+        "src/star6e_pipeline.c",
+        "\tuh_picture_start();\n",
+        "\tuh_picture_start();\n"
+        "\t/* FPV Uhyliant: the sensor kept at its start rate, the intra-refresh wave sized to the delivered frames. */\n"
+        "\tuh_fps_start((int)state->sensor.pad_id, state->sensor.fps, state->venc_channel, state->image_height, vcfg);\n",
+    ),
+    ("src/star6e_pipeline.c", "\tuh_picture_stop();\n", "\tuh_picture_stop();\n\tuh_fps_stop();\n"),
 ]
 
 
@@ -126,6 +146,10 @@ def main(argv):
         "include/uh_picture.h",
         "include/uh_picture_core.h",
         "include/uh_venc_floor.h",
+        "src/uh_fps.c",
+        "src/uh_fps_core.c",
+        "include/uh_fps.h",
+        "include/uh_fps_core.h",
     ):
         shutil.copyfile(HERE / name, root / name)
     for rel, old, new in EDITS:
@@ -135,7 +159,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_flicker, uh_picture, resilience «uhyliant», Opus tuning, bitrate floor 64: added to Waybeam")
+    print("uh_pip, uh_flicker, uh_picture, uh_fps, resilience «uhyliant», Opus tuning, bitrate floor 64: added to Waybeam")
     return 0
 
 
