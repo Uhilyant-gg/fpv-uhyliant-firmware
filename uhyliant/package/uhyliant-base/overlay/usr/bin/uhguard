@@ -2,39 +2,82 @@
 # FPV Uhyliant camera guard (part of the image). The station notes on the camera every 20 s that it is there and
 # whether the drone is armed (/tmp/uh_station: at=<uptime> armed=1|0|u station=<ip>).
 #  - Wi-Fi off while armed, unless the station or the default route comes through it;
-#  - only when the last note said "not armed": no station for 180 s -> network restart, 900 s -> reboot.
-NOTE=/tmp/uh_station
-net_done=0
-wifi_off=0
-while true; do
-  sleep 10
-  [ -f "$NOTE" ] || continue
-  now=$(cut -d. -f1 /proc/uptime)
-  seen=$(sed -n 's/^at=//p' "$NOTE")
-  armed=$(sed -n 's/^armed=//p' "$NOTE")
-  station=$(sed -n 's/^station=//p' "$NOTE")
-  [ -n "$seen" ] && [ -n "$now" ] || continue
-  age=$((now - seen))
-  [ $age -lt 0 ] && age=0
-  if [ -d /sys/class/net/wlan0 ]; then
-    via_wifi=0
-    [ -n "$station" ] && ip route get "$station" 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
-    ip route show default 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
-    if [ "$armed" = 1 ] && [ $via_wifi = 0 ] && [ $wifi_off = 0 ]; then
-      ifconfig wlan0 down && wifi_off=1 && logger -t uhguard "wifi off: armed"
-    elif [ "$armed" = 0 ] && [ $wifi_off = 1 ]; then
-      ifconfig wlan0 up && wifi_off=0 && logger -t uhguard "wifi on: disarmed"
-    fi
-  fi
-  [ "$armed" = 0 ] || continue
-  if [ $age -lt 180 ]; then net_done=0; continue; fi
-  if [ $age -ge 900 ]; then
-    logger -t uhguard "no station for $age s: reboot"
-    rm -f "$NOTE"; sync; reboot; exit 0
-  fi
-  if [ $net_done = 0 ]; then
-    net_done=1
-    logger -t uhguard "no station for $age s: network restart"
-    if [ -x /etc/init.d/S40network ]; then /etc/init.d/S40network restart; else ifdown -a; ifup -a; fi
-  fi
-done
+#  - only when the last note said "not armed": no station for 180 s -> DHCP asked again, 900 s -> reboot.
+# The 180-s step only renews the address (udhcpc USR1): eth0 is never taken down for it. A dead link is uhnetwatch's
+# job (it bounces eth0 and restarts the camera); the old full network restart here (ifdown/ifup) cut WireGuard and
+# the video socket every time the station was simply closed, for nothing.
+# The 900-s reboot is noted first (uhplanned guard): the next start says «станції не було 15 хв» instead of a reason
+# guessed from the chip (2026-12-10: it read «power-on» and looked like a power cut or a hang).
+#
+#   uhguard          watch (S99uhguard)
+#   uhguard tick     one look (tests)
+NOTE=${UHG_NOTE:-/tmp/uh_station}
+UPTIME=${UHG_UPTIME:-/proc/uptime}
+PIDS=${UHG_PIDS:-/var/run}
+STATE=${UHG_STATE:-/tmp/uhguard.state}
+KILL=${UHG_KILL:-kill} # tests: a stand-in (kill is a shell builtin)
+RENEW_S=180
+REBOOT_S=900
+
+renew_address() {
+	pid=$(cat "$PIDS/udhcpc.eth0.pid" 2>/dev/null)
+	if [ -n "$pid" ] && $KILL -0 "$pid" 2>/dev/null; then
+		$KILL -USR1 "$pid" 2>/dev/null
+		logger -t uhguard "no station for $1 s: DHCP renew"
+	else
+		logger -t uhguard "no station for $1 s: fixed address, nothing to renew"
+	fi
+}
+
+tick() {
+	net_done=0 wifi_off=0
+	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
+	[ -f "$NOTE" ] || return 0
+	now=$(cut -d. -f1 "$UPTIME")
+	seen=$(sed -n 's/^at=//p' "$NOTE")
+	armed=$(sed -n 's/^armed=//p' "$NOTE")
+	station=$(sed -n 's/^station=//p' "$NOTE")
+	[ -n "$seen" ] && [ -n "$now" ] || return 0
+	age=$((now - seen))
+	[ $age -lt 0 ] && age=0
+	if [ -d /sys/class/net/wlan0 ]; then
+		via_wifi=0
+		[ -n "$station" ] && ip route get "$station" 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
+		ip route show default 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
+		if [ "$armed" = 1 ] && [ $via_wifi = 0 ] && [ "$wifi_off" = 0 ]; then
+			ifconfig wlan0 down && wifi_off=1 && logger -t uhguard "wifi off: armed"
+		elif [ "$armed" = 0 ] && [ "$wifi_off" = 1 ]; then
+			ifconfig wlan0 up && wifi_off=0 && logger -t uhguard "wifi on: disarmed"
+		fi
+	fi
+	if [ "$armed" = 0 ]; then
+		if [ $age -lt $RENEW_S ]; then
+			net_done=0
+		elif [ $age -ge $REBOOT_S ]; then
+			logger -t uhguard "no station for $age s: reboot"
+			uhplanned guard "no station for $age s"
+			rm -f "$NOTE" "$STATE"
+			reboot
+			return 0
+		elif [ "$net_done" = 0 ]; then
+			net_done=1
+			renew_address "$age"
+		fi
+	fi
+	printf 'net_done=%s\nwifi_off=%s\n' "$net_done" "$wifi_off" >"$STATE"
+}
+
+case "$1" in
+tick) tick ;;
+"" | watch)
+	rm -f "$STATE"
+	while :; do
+		sleep 10
+		tick
+	done
+	;;
+*)
+	echo "Usage: $0 [watch|tick]" >&2
+	exit 2
+	;;
+esac

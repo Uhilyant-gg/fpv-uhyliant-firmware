@@ -77,7 +77,7 @@ export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo loca
 # GITHUB_VERSION («uhiles+<hash>», under the login banner); BUILD_ID/BUILD_OPTION stay «uhyliant» (the station reads them).
 export GIT_BRANCH=uhiles
 export BUILD_ID="uhyliant-$GIT_HASH"
-export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.2.18-$GIT_HASH}
+export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.2.19-$GIT_HASH}
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
