@@ -6,4 +6,4 @@ TOOLCHAIN_URL=https://github.com/OpenIPC/firmware/releases/download/toolchain/to
 TOOLCHAIN_SHA256=0588f40ee8fb193a096b0875b34834c19e72340d9b94bc1a49c1417ef7d73839
 # The camera agent's source (src/agent/uhagent.c) is copied from the station's repository at this commit.
 STATION_REPO=Uhilyant-gg/fpv-uhyliant-updates
-AGENT_COMMIT=51d2aba257400f4a871f010f790d40772bd02539
+AGENT_COMMIT=f3f77f6d6a357022cd573d8750920d2dbefd4b41
