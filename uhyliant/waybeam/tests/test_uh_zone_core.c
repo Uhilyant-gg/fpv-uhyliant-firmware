@@ -26,7 +26,15 @@ static void test_query(void)
 	CHECK(uh_zone_apply_query("enabled=1", &s, &t, 1, err, sizeof(err)) == 0);
 	CHECK(uh_zone_apply_query("swap=toggle", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS && s.swap);
 	/* bad values change nothing */
-	CHECK(uh_zone_apply_query("zoom=81", &s, &t, 1, err, sizeof(err)) == -1 && s.zoom == 55 && err[0]);
+	/* out of range: clamped (owner 2026-12-10: size 20–50 %, zoom ×2–×6) */
+	CHECK(uh_zone_apply_query("zoom=81", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS && s.zoom == 60);
+	CHECK(uh_zone_apply_query("size=15&zoom=55", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS && s.size == 20);
+	/* corners only: an old free place goes to the nearest corner */
+	CHECK(uh_zone_apply_query("place=free&wx=700&wy=20", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS &&
+		s.place == UH_ZONE_PLACE_TR);
+	CHECK(uh_zone_apply_query("place=tl&size=30", &s, &t, 1, err, sizeof(err)) == UH_ZONE_Q_SETTINGS);
+	/* bad values change nothing */
+	CHECK(uh_zone_apply_query("zoom=abc", &s, &t, 1, err, sizeof(err)) == -1 && s.zoom == 55 && err[0]);
 	CHECK(uh_zone_apply_query("size=30&x=10001", &s, &t, 1, err, sizeof(err)) == -1 && t.x == 5120 && s.size == 30);
 	CHECK(uh_zone_apply_query("place=middle", &s, &t, 1, err, sizeof(err)) == -1);
 	CHECK(uh_zone_apply_query("nope=1", &s, &t, 1, err, sizeof(err)) == -1);
@@ -46,8 +54,8 @@ static void test_conf(void)
 	uh_zone_defaults(&s);
 	s.enabled = 1;
 	s.size = 42;
-	s.zoom = 63;
-	s.place = UH_ZONE_PLACE_FREE;
+	s.zoom = 55;
+	s.place = UH_ZONE_PLACE_BL;
 	s.wx = 120;
 	s.wy = 640;
 	s.roi = -10;
@@ -57,6 +65,17 @@ static void test_conf(void)
 	CHECK(!memcmp(&s, &r, sizeof(s)));
 	remove(path);
 	CHECK(uh_zone_settings_load(path, &r) == -1);
+	/* an older camera's conf (15 %, ×8, a dragged place): into the new ranges, the nearest corner */
+	{
+		FILE *f = fopen(path, "w");
+		CHECK(f != NULL);
+		fputs("enabled=1\nsize=15\nzoom=80\nplace=free\nwx=120\nwy=640\n", f);
+		fclose(f);
+		uh_zone_defaults(&r);
+		CHECK(uh_zone_settings_load(path, &r) == 0);
+		CHECK(r.size == 20 && r.zoom == 60 && r.place == UH_ZONE_PLACE_BL);
+		remove(path);
+	}
 }
 
 static void test_json(void)
@@ -89,6 +108,7 @@ static void test_json(void)
 	CHECK(n > 0 && n < 600);
 	CHECK(strstr(buf, "\"place\":\"free\"") && strstr(buf, "\"active\":true") && !strstr(buf, "\\\""));
 	CHECK(strstr(buf, "\"pics\":4294967295,\"picErr\":4294967295") != NULL);
+	CHECK(strstr(buf, "\"roiOn\":false") != NULL);
 }
 
 static void test_window(void)
@@ -97,47 +117,44 @@ static void test_window(void)
 	CHECK(w.w == 384 && w.h == 216);
 	w = uh_zone_window_size(1280, 720, 50);
 	CHECK(w.w == 640 && w.h == 360);
-	w = uh_zone_window_size(1280, 720, 5);  /* clamped to 15 % */
-	CHECK(w.w == 192 && w.h == 108);
+	w = uh_zone_window_size(1280, 720, 5);  /* clamped to 20 % */
+	CHECK(w.w == 256 && w.h == 144);
 	w = uh_zone_window_size(1280, 720, 30);
 	for (int p = UH_ZONE_PLACE_TR; p <= UH_ZONE_PLACE_FREE; p++) {
 		r = uh_zone_window_at(1280, 720, w, p, 990, 990);
 		CHECK(r.x % UH_ZONE_ALIGN_X == 0 && r.y % UH_ZONE_ALIGN_Y == 0);
 		CHECK(r.x + r.w <= 1280 && r.y + r.h <= 720);
 	}
+	/* corners: flush against both edges, no gap (owner 2026-12-10) */
 	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0);
-	CHECK(r.x > 800 && r.y > 450);
+	CHECK(r.x + r.w == 1280 && r.y + r.h == 720);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0);
+	CHECK(r.x + r.w == 1280 && r.y == 0);
 	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TL, 0, 0);
-	CHECK(r.x < 40 && r.y < 40);
-	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 500, 500);
-	CHECK(r.x == 640 && r.y == 360);
-}
-
-static void test_choose(void)
-{
-	UhZRect w = uh_zone_window_size(1280, 720, 30), none = {0, 0, 0, 0}, r, usb;
-	int place = -1;
-
-	/* target in the middle: the pilot's corner */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_BR, 0, &place);
-	CHECK(place == UH_ZONE_PLACE_BR && r.x > 800);
-	/* the target goes under the window: it moves to the farthest clear corner (top-left) */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 1100, 600, none, UH_ZONE_PLACE_BR, 0, &place);
-	CHECK(place == UH_ZONE_PLACE_TL && !uh_zone_covers(r, 1100, 600, 0));
-	/* stays there while it is clear, even when the pilot's corner is clear again for a short while */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_TL, 500, &place);
-	CHECK(place == UH_ZONE_PLACE_TL);
-	/* ... and goes back after UH_ZONE_BACK_MS */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BR, 0, 0, 1, 640, 360, none, UH_ZONE_PLACE_TL,
-		UH_ZONE_BACK_MS, &place);
-	CHECK(place == UH_ZONE_PLACE_BR);
-	/* never over the USB picture (top-right) */
-	usb = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0);
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_TR, 0, 0, 1, 640, 360, usb, UH_ZONE_PLACE_TR, 0, &place);
-	CHECK(place != UH_ZONE_PLACE_TR && !uh_zone_overlaps(r, usb));
-	/* a target near the bottom-left with the USB picture top-right: top-left or bottom-right, never over either */
-	r = uh_zone_choose_place(1280, 720, w, UH_ZONE_PLACE_BL, 0, 0, 1, 150, 600, usb, UH_ZONE_PLACE_BL, 0, &place);
-	CHECK(!uh_zone_overlaps(r, usb) && !uh_zone_covers(r, 150, 600, 0));
+	CHECK(r.x == 0 && r.y == 0);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_BL, 0, 0);
+	CHECK(r.x == 0 && r.y + r.h == 720);
+	/* every size, every usual frame: the corners touch the edges */
+	{
+		static const uint32_t frames[][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {960, 540}, {640, 360}};
+		for (unsigned f = 0; f < sizeof(frames) / sizeof(frames[0]); f++)
+			for (int s = UH_ZONE_SIZE_MIN; s <= UH_ZONE_SIZE_MAX; s++) {
+				uint32_t fw = frames[f][0], fh = frames[f][1];
+				UhZRect sz = uh_zone_window_size(fw, fh, s);
+				r = uh_zone_window_at(fw, fh, sz, UH_ZONE_PLACE_BR, 0, 0);
+				CHECK(r.x + r.w == fw && r.y + r.h == fh);
+				r = uh_zone_window_at(fw, fh, sz, UH_ZONE_PLACE_TR, 0, 0);
+				CHECK(r.x + r.w == fw && r.y == 0);
+			}
+	}
+	/* an old free place: the nearest corner, flush */
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 699, 0);
+	CHECK(r.x + r.w == 1280 && r.y == 0);
+	r = uh_zone_window_at(1280, 720, w, UH_ZONE_PLACE_FREE, 8, 697);
+	CHECK(r.x == 0 && r.y + r.h == 720);
+	/* a frame width with no aligned flush place (1288 - 384 = 904): the nearest aligned one inside */
+	r = uh_zone_window_at(1288, 720, w, UH_ZONE_PLACE_BR, 0, 0);
+	CHECK(r.x == 896 && r.y + r.h == 720);
 }
 
 static void test_crop(void)
@@ -236,9 +253,23 @@ static void test_pixels(void)
 				mid++;
 		CHECK(mid >= 2);  /* bilinear, not blocks */
 	}
-	/* the frame */
-	uh_zone_frame16((uint8_t *)out, SW * 2, (UhZRect){0, 0, 32, 16}, 2, UH_ZONE_FMT_RGB565);
-	CHECK(out[0] == out[31] && out[0] != 0 && out[0] != 0xffff);
+	/* a flat grey between two RGB565 steps: dithered into both (fine grain, not one flat band), its mean kept */
+	memset(y, 120, sizeof(y));
+	uh_zone_nv12_to_rgb16(y, uv, SW, SH, SW, SW, 0, 0, SW << 16, SH << 16, (uint8_t *)out, SW * 2, SW, SH,
+		UH_ZONE_FMT_RGB565);
+	{
+		int lo = 255, hi = 0;
+		long sum = 0;
+		for (int k = 0; k < 16 * SW; k++) {
+			int r5 = out[k] >> 11;
+			lo = r5 < lo ? r5 : lo;
+			hi = r5 > hi ? r5 : hi;
+			sum += r5;
+		}
+		/* Y 120 → about 120 of 255 → 14.8 of 31 */
+		CHECK(hi == lo + 1);
+		CHECK(sum * 100 / (16 * SW) > 1440 && sum * 100 / (16 * SW) < 1520);
+	}
 }
 
 /* Where the picture of port1 is read (the real SSC30KQ, 2026-12-10: MI_SYS_Mmap of the chroma plane refused → black). */
@@ -295,7 +326,6 @@ static void test_window_not_black(void)
 	c = uh_zone_crop(2560, 1440, 1280, 720, 60, DW, DH, 0);
 	uh_zone_nv12_to_rgb16(pl.y, pl.uv, SW, SH, SW, SW, c.sub_x, c.sub_y, c.sub_w, c.sub_h, (uint8_t *)canvas, DW * 2,
 		DW, DH, UH_ZONE_FMT_RGB565);
-	uh_zone_frame16((uint8_t *)canvas, DW * 2, (UhZRect){0, 0, DW, DH}, UH_ZONE_BORDER, UH_ZONE_FMT_RGB565);
 	for (int k = 0; k < DW * DH; k++) {
 		if (!seen[canvas[k]]) {
 			seen[canvas[k]] = 1;
@@ -313,7 +343,6 @@ int main(void)
 	test_conf();
 	test_json();
 	test_window();
-	test_choose();
 	test_crop();
 	test_roi();
 	test_motion();

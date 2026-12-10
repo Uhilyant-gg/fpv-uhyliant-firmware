@@ -7,7 +7,8 @@
  * Owner, 2026-12-10: the camera itself crops the chosen ground from the sensor at full resolution and composes it as
  * a window INTO the main video, like the USB picture-in-picture: one stream, so the zone is in the recording and the
  * broadcast too. The station chooses the target (right click), its tracker follows the point and sends where it is;
- * the camera moves the crop every frame and moves the window away so it never covers the target.
+ * the camera moves the crop every frame. The window itself stays where the pilot put it (owner 2026-12-10: «щоб воно
+ * не гуляло по екрану»): a corner flush against the frame's edges, or the place dragged while arranging the OSD.
  *
  * Coordinates the station sends: the target in the main picture, 0..10000 across and down (UH_ZONE_UNIT), and how
  * fast it moves there (units a second), so the camera keeps the crop moving smoothly between two commands.
@@ -17,18 +18,17 @@
 #include <stdint.h>
 
 #define UH_ZONE_UNIT 10000      /* the main picture's width/height in the station's coordinates */
-#define UH_ZONE_SIZE_MIN 15     /* window width, % of the frame's */
+#define UH_ZONE_SIZE_MIN 20     /* window width, % of the frame's (owner 2026-12-10: 20–50 %) */
 #define UH_ZONE_SIZE_MAX 50
 #define UH_ZONE_SIZE_DEFAULT 30
-#define UH_ZONE_ZOOM_MIN 20     /* zoom × 10: 2× .. 8× of the main picture */
-#define UH_ZONE_ZOOM_MAX 80
+#define UH_ZONE_ZOOM_MIN 20     /* zoom × 10: 2× .. 6× of the main picture */
+#define UH_ZONE_ZOOM_MAX 60     /* ×6 (owner 2026-12-10: ×2–×6) */
 #define UH_ZONE_ZOOM_DEFAULT 40
 #define UH_ZONE_ROI_MIN -12     /* the encoder's QP change inside the window (fewer = more bits there) */
 #define UH_ZONE_ROI_MAX 0
 #define UH_ZONE_ROI_DEFAULT -6
 #define UH_ZONE_ALIGN_X 16      /* MI_RGN on Infinity6E: x and width in steps of 16 px, y and height of 2 */
 #define UH_ZONE_ALIGN_Y 2
-#define UH_ZONE_BORDER 2        /* px of a light frame around the window */
 #define UH_ZONE_ROI_ALIGN 32    /* the encoder's ROI rect: whole H.265 CTUs */
 #define UH_ZONE_VEL_MAX 40000   /* units a second (4 picture widths a second: more is a bad match) */
 #define UH_ZONE_EXTRAPOLATE_MS 300  /* past the last command the crop stops moving on its own */
@@ -45,8 +45,9 @@ typedef struct {
 	int swap;     /* 1 = the zone fills the frame, the whole field small in the window */
 	int size;     /* window width, % of the frame (UH_ZONE_SIZE_MIN..MAX) */
 	int zoom;     /* × 10 (UH_ZONE_ZOOM_MIN..MAX) */
-	int place;    /* UH_ZONE_PLACE_*: the pilot's corner, or FREE at (wx, wy) */
-	int wx, wy;   /* FREE: the window's top-left, ‰ of the frame */
+	int place;    /* UH_ZONE_PLACE_*: the pilot's corner (FREE only in an old /etc/uhzone.conf or query: turned into
+	               * the corner nearest to wx, wy) */
+	int wx, wy;   /* an old FREE place: the window's top-left, ‰ of the frame (kept only to choose that corner) */
 	int roi;      /* QP change for the window (UH_ZONE_ROI_MIN..MAX) */
 } UhZoneSettings;
 
@@ -77,6 +78,7 @@ typedef struct {
 	int zoom_now;         /* × 10: the zoom really shown (swap may be capped) */
 	UhZRect crop;         /* the crop now, in VPE input px */
 	char fmt[10];         /* the overlay's pixel format: "rgb565" / "argb1555" */
+	int roi_on;           /* the encoder took the window's ROI (more bits there): 0 = refused or none */
 	char error[24];       /* why it is not active, "" = no problem */
 } UhZoneStatus;
 
@@ -86,7 +88,8 @@ void uh_zone_sanitize(UhZoneSettings *s);
 /* "enabled=1&zoom=40&x=5120&y=4300" (any subset, any order) onto *s and *t (t->at_us = now_us when the target
  * changed). Returns a mask of UH_ZONE_Q_* that changed (0 = nothing), -1 on a bad key or value (err says which;
  * nothing changed then). "off=1" forgets the target. Keys: enabled swap(0|1|toggle) size zoom place(tr|tl|br|bl|
- * free) wx wy roi x y vx vy off. */
+ * free) wx wy roi x y vx vy off. size and zoom out of their ranges are clamped into them (an older station's or an
+ * older conf's 15 % / ×8 too); place=free goes to the corner nearest to wx, wy (owner 2026-12-10: corners only). */
 int uh_zone_apply_query(const char *query, UhZoneSettings *s, UhZoneTarget *t, uint64_t now_us, char *err,
 	size_t errlen);
 
@@ -103,19 +106,11 @@ int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st);
 /* The window's size for a frame (width = size %, the frame's own shape), aligned for MI_RGN, at most half the
  * frame high. x/y = 0. */
 UhZRect uh_zone_window_size(uint32_t frame_w, uint32_t frame_h, int size_pct);
-/* The window placed at a corner (margins as the USB picture's) or, for FREE, at (wx, wy) ‰ kept inside. */
+/* The window in the pilot's corner and nowhere else (it is never moved aside by itself, owner 2026-12-10), flush
+ * against the frame's two edges, no margin («прибрати щілинки»). An old FREE place: the corner nearest to it. */
 UhZRect uh_zone_window_at(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy);
-/* 1 when the window covers the target (frame px) with a margin around it. */
-int uh_zone_covers(UhZRect win, uint32_t tx, uint32_t ty, uint32_t margin);
-int uh_zone_overlaps(UhZRect a, UhZRect b);
-
-/* Where the window goes: the pilot's place (place, wx, wy) unless it covers the target (tx, ty) or the USB picture
- * (usb.w = 0: none), else the corner farthest from the target that is clear. `cur` = where it is now (keeps it
- * there while that is clear, so it does not jump about); `pilot_clear_ms` = how long the pilot's place has been
- * clear (it goes back there after UH_ZONE_BACK_MS). Returns the chosen place in *out_place. */
-#define UH_ZONE_BACK_MS 1500
-UhZRect uh_zone_choose_place(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy,
-	int have_target, uint32_t tx, uint32_t ty, UhZRect usb, int cur_place, int pilot_clear_ms, int *out_place);
+/* The corner nearest to a window whose top-left is (wx, wy) ‰ and whose width is size_pct % of the frame. */
+int uh_zone_nearest_corner(int wx, int wy, int size_pct);
 
 /* The crop: what the window shows, cut from the VPE input (in_w × in_h, the main picture's whole field), centred on
  * the target (cx, cy in input px, clamped inside), `zoom10` × 10 the main picture's, shaped like the window (ww × wh).
@@ -149,8 +144,6 @@ void uh_zone_nv12_to_rgb16(const uint8_t *y, const uint8_t *uv, uint32_t sw, uin
 	uint32_t uvstride, uint32_t sub_x, uint32_t sub_y, uint32_t sub_w, uint32_t sub_h, uint8_t *dst,
 	uint32_t dstride, uint32_t dw, uint32_t dh, int fmt);
 uint16_t uh_zone_rgb16(int y, int u, int v, int fmt);
-/* A border of `px` inside rect r of a 16-bit canvas, light grey. */
-void uh_zone_frame16(uint8_t *dst, uint32_t dstride, UhZRect r, uint32_t px, int fmt);
 void uh_zone_fill16(uint8_t *dst, uint32_t dstride, UhZRect r, uint16_t colour);
 
 /* Where the CPU reads an NV12 picture of port1 (an MI_SYS output buffer). MI_SYS_ChnOutputPortGetBuf maps the whole

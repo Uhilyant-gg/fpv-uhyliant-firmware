@@ -30,10 +30,12 @@ void uh_zone_sanitize(UhZoneSettings *s)
 	s->swap = s->swap ? 1 : 0;
 	s->size = clampi(s->size, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX);
 	s->zoom = clampi(s->zoom, UH_ZONE_ZOOM_MIN, UH_ZONE_ZOOM_MAX);
-	if (s->place < UH_ZONE_PLACE_TR || s->place > UH_ZONE_PLACE_FREE)
-		s->place = UH_ZONE_PLACE_BR;
 	s->wx = clampi(s->wx, 0, 1000);
 	s->wy = clampi(s->wy, 0, 1000);
+	if (s->place == UH_ZONE_PLACE_FREE)
+		s->place = uh_zone_nearest_corner(s->wx, s->wy, s->size);
+	if (s->place < UH_ZONE_PLACE_TR || s->place >= UH_ZONE_PLACE_FREE)
+		s->place = UH_ZONE_PLACE_BR;
 	s->roi = clampi(s->roi, UH_ZONE_ROI_MIN, UH_ZONE_ROI_MAX);
 }
 
@@ -103,9 +105,9 @@ int uh_zone_apply_query(const char *query, UhZoneSettings *s, UhZoneTarget *t, u
 			else
 				bad = parse_flag(val, &next.swap);
 		} else if (!strcmp(key, "size"))
-			bad = parse_int(val, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX, &next.size);
+			bad = parse_int(val, 0, 1000, &next.size);  /* clamped below */
 		else if (!strcmp(key, "zoom"))
-			bad = parse_int(val, UH_ZONE_ZOOM_MIN, UH_ZONE_ZOOM_MAX, &next.zoom);
+			bad = parse_int(val, 0, 1000, &next.zoom);
 		else if (!strcmp(key, "place")) {
 			bad = -1;
 			for (int i = 0; i <= UH_ZONE_PLACE_FREE; i++)
@@ -144,6 +146,10 @@ int uh_zone_apply_query(const char *query, UhZoneSettings *s, UhZoneTarget *t, u
 			return -1;
 		}
 	}
+	next.size = clampi(next.size, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX);
+	next.zoom = clampi(next.zoom, UH_ZONE_ZOOM_MIN, UH_ZONE_ZOOM_MAX);
+	if (next.place == UH_ZONE_PLACE_FREE)
+		next.place = uh_zone_nearest_corner(next.wx, next.wy, next.size);
 	if (memcmp(&next, s, sizeof(next))) {
 		*s = next;
 		mask |= UH_ZONE_Q_SETTINGS;
@@ -165,6 +171,7 @@ int uh_zone_settings_load(const char *path, UhZoneSettings *s)
 {
 	FILE *f = fopen(path, "r");
 	char line[64];
+	int free_place = 0;  /* an older conf's dragged place: its corner is chosen once wx, wy are read too */
 
 	if (!f)
 		return -1;
@@ -175,10 +182,17 @@ int uh_zone_settings_load(const char *path, UhZoneSettings *s)
 		memset(&none, 0, sizeof(none));
 		if (nl)
 			*nl = '\0';
-		if (line[0] && line[0] != '#' && !strchr(line, '&'))
+		if (!strcmp(line, "place=free"))
+			free_place = 1;
+		else if (line[0] && line[0] != '#' && !strchr(line, '&')) {
+			if (!strncmp(line, "place=", 6))
+				free_place = 0;
 			(void)uh_zone_apply_query(line, s, &none, 0, err, sizeof(err));
+		}
 	}
 	fclose(f);
+	if (free_place)
+		s->place = UH_ZONE_PLACE_FREE;
 	uh_zone_sanitize(s);
 	return 0;
 }
@@ -220,12 +234,13 @@ int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st)
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"zoom\":%d,\"place\":\"%s\",\"wx\":%d,\"wy\":%d,"
 		"\"roi\":%d,\"active\":%s,\"target\":%s,\"usb\":%s,\"fps\":%.1f,\"cpu\":%.1f,"
 		"\"win\":[%u,%u,%u,%u],\"frame\":[%u,%u],\"in\":[%u,%u],\"native\":%d,\"zoomNow\":%d,"
-		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"error\":\"%s\"}",
+		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"roiOn\":%s,\"error\":\"%s\"}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size, st->set.zoom,
 		uh_zone_place_name(st->set.place), st->set.wx, st->set.wy, st->set.roi, st->active ? "true" : "false",
 		st->target ? "true" : "false", st->usb_shown ? "true" : "false", st->fps, st->cpu, st->win.x, st->win.y,
 		st->win.w, st->win.h, st->frame_w, st->frame_h, st->in_w, st->in_h, st->native, st->zoom_now, st->crop.x,
-		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt, error);
+		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt,
+		st->roi_on ? "true" : "false", error);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	return len;
@@ -260,94 +275,32 @@ UhZRect uh_zone_window_size(uint32_t frame_w, uint32_t frame_h, int size_pct)
 	return r;
 }
 
+int uh_zone_nearest_corner(int wx, int wy, int size_pct)
+{
+	/* the window's middle, ‰ of the frame (its height is the same share of the frame's height as its width) */
+	int half = clampi(size_pct, UH_ZONE_SIZE_MIN, UH_ZONE_SIZE_MAX) * 5;
+	int left = clampi(wx, 0, 1000) + half < 500, top = clampi(wy, 0, 1000) + half < 500;
+
+	return top ? (left ? UH_ZONE_PLACE_TL : UH_ZONE_PLACE_TR) : (left ? UH_ZONE_PLACE_BL : UH_ZONE_PLACE_BR);
+}
+
 UhZRect uh_zone_window_at(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy)
 {
 	UhZRect r = size;
-	uint32_t mx = align_down(frame_w * 2 / 100, UH_ZONE_ALIGN_X), my = align_down(frame_h * 3 / 100, UH_ZONE_ALIGN_Y);
-	uint32_t right, bottom;
+	/* the far edge: right/bottom flush when the frame's size allows an aligned position there (1280, 1920, 2560,
+	 * 960, 640 wide all do); else the nearest aligned position inside */
+	uint32_t xmax = frame_w > r.w ? frame_w - r.w : 0, ymax = frame_h > r.h ? frame_h - r.h : 0;
+	uint32_t right = xmax - xmax % UH_ZONE_ALIGN_X, bottom = ymax - ymax % UH_ZONE_ALIGN_Y;
 
-	if (mx < UH_ZONE_ALIGN_X)
-		mx = UH_ZONE_ALIGN_X;
-	right = frame_w > r.w + mx ? align_down(frame_w - r.w - mx, UH_ZONE_ALIGN_X) : 0;
-	bottom = frame_h > r.h + my ? align_down(frame_h - r.h - my, UH_ZONE_ALIGN_Y) : 0;
+	if (place == UH_ZONE_PLACE_FREE)
+		place = uh_zone_nearest_corner(wx, wy, frame_w ? (int)(r.w * 100 / frame_w) : UH_ZONE_SIZE_DEFAULT);
 	switch (place) {
-	case UH_ZONE_PLACE_TR: r.x = right; r.y = my; break;
-	case UH_ZONE_PLACE_TL: r.x = mx; r.y = my; break;
-	case UH_ZONE_PLACE_BL: r.x = mx; r.y = bottom; break;
-	case UH_ZONE_PLACE_FREE: {
-		uint32_t x = align_down((uint32_t)clampi(wx, 0, 1000) * frame_w / 1000, UH_ZONE_ALIGN_X);
-		uint32_t y = align_down((uint32_t)clampi(wy, 0, 1000) * frame_h / 1000, UH_ZONE_ALIGN_Y);
-		uint32_t xmax = frame_w > r.w ? align_down(frame_w - r.w, UH_ZONE_ALIGN_X) : 0;
-		uint32_t ymax = frame_h > r.h ? align_down(frame_h - r.h, UH_ZONE_ALIGN_Y) : 0;
-		r.x = x > xmax ? xmax : x;
-		r.y = y > ymax ? ymax : y;
-		break;
-	}
+	case UH_ZONE_PLACE_TR: r.x = right; r.y = 0; break;
+	case UH_ZONE_PLACE_TL: r.x = 0; r.y = 0; break;
+	case UH_ZONE_PLACE_BL: r.x = 0; r.y = bottom; break;
 	default: r.x = right; r.y = bottom; break;  /* BR */
 	}
 	return r;
-}
-
-int uh_zone_covers(UhZRect win, uint32_t tx, uint32_t ty, uint32_t margin)
-{
-	int64_t x0 = (int64_t)win.x - margin, y0 = (int64_t)win.y - margin;
-	int64_t x1 = (int64_t)win.x + win.w + margin, y1 = (int64_t)win.y + win.h + margin;
-	return (int64_t)tx >= x0 && (int64_t)tx < x1 && (int64_t)ty >= y0 && (int64_t)ty < y1;
-}
-
-int uh_zone_overlaps(UhZRect a, UhZRect b)
-{
-	if (!a.w || !a.h || !b.w || !b.h)
-		return 0;
-	return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-}
-
-static uint64_t dist2(UhZRect r, uint32_t tx, uint32_t ty)
-{
-	int64_t dx = (int64_t)r.x + r.w / 2 - tx, dy = (int64_t)r.y + r.h / 2 - ty;
-	return (uint64_t)(dx * dx + dy * dy);
-}
-
-UhZRect uh_zone_choose_place(uint32_t frame_w, uint32_t frame_h, UhZRect size, int place, int wx, int wy,
-	int have_target, uint32_t tx, uint32_t ty, UhZRect usb, int cur_place, int pilot_clear_ms, int *out_place)
-{
-	uint32_t margin = frame_w * 4 / 100;
-	UhZRect pilot = uh_zone_window_at(frame_w, frame_h, size, place, wx, wy);
-	UhZRect best = pilot;
-	int best_place = place, best_ok = 0;
-	uint64_t best_d = 0;
-#define UH_ZONE_CLEAR(r) (!(have_target && uh_zone_covers((r), tx, ty, margin)) && !uh_zone_overlaps((r), usb))
-
-	if (UH_ZONE_CLEAR(pilot) && (cur_place == place || pilot_clear_ms >= UH_ZONE_BACK_MS)) {
-		*out_place = place;
-		return pilot;
-	}
-	if (cur_place != place && cur_place >= UH_ZONE_PLACE_TR && cur_place < UH_ZONE_PLACE_FREE) {
-		UhZRect cur = uh_zone_window_at(frame_w, frame_h, size, cur_place, wx, wy);
-		if (UH_ZONE_CLEAR(cur)) {
-			*out_place = cur_place;
-			return cur;
-		}
-	}
-	if (UH_ZONE_CLEAR(pilot)) {
-		*out_place = place;
-		return pilot;
-	}
-	/* the clear corner farthest from the target; none clear: the farthest one */
-	for (int p = UH_ZONE_PLACE_TR; p < UH_ZONE_PLACE_FREE; p++) {
-		UhZRect r = uh_zone_window_at(frame_w, frame_h, size, p, wx, wy);
-		int ok = UH_ZONE_CLEAR(r);
-		uint64_t d = have_target ? dist2(r, tx, ty) : 0;
-		if (p == UH_ZONE_PLACE_TR || (ok && !best_ok) || (ok == best_ok && d > best_d)) {
-			best = r;
-			best_place = p;
-			best_ok = ok;
-			best_d = d;
-		}
-	}
-#undef UH_ZONE_CLEAR
-	*out_place = best_place;
-	return best;
 }
 
 int uh_zone_native_zoom(uint32_t in_w, uint32_t ww)
@@ -493,6 +446,22 @@ static inline uint16_t pack(int r, int g, int b, int fmt)
 	return (uint16_t)(((unsigned)(r >> 3) << 11) | ((unsigned)(g >> 2) << 5) | (unsigned)(b >> 3));
 }
 
+/* Ordered (4×4 Bayer) dithering into 5/6-bit colour (owner 2026-12-10: «чітке, не замазане»): RGB565 alone turns
+ * the sky and soft ground into flat bands; a fixed pattern spreads the lost bits as fine grain instead, steady from
+ * frame to frame (no flicker the encoder would spend bits on). Pure black and white stay pure. */
+static const uint8_t BAYER4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
+static inline uint16_t pack_dither(int r, int g, int b, int fmt, unsigned d)
+{
+	int d5 = (int)(d >> 1), d6 = (int)(d >> 2);  /* 0..7 under a 5-bit step, 0..3 under a 6-bit one */
+	r = r + d5 > 255 ? 255 : r + d5;
+	b = b + d5 > 255 ? 255 : b + d5;
+	g = g + (fmt == UH_ZONE_FMT_ARGB1555 ? d5 : d6);
+	if (g > 255)
+		g = 255;
+	return pack(r, g, b, fmt);
+}
+
 uint16_t uh_zone_rgb16(int y, int u, int v, int fmt)
 {
 	tables();
@@ -545,6 +514,7 @@ void uh_zone_nv12_to_rgb16(const uint8_t *y, const uint8_t *uv, uint32_t sw, uin
 		uint32_t fy = yf[j], cy = (yi[j] + (fy >= 128 ? 1 : 0)) / 2;
 		const uint8_t *crow;
 		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		const uint8_t *bayer = BAYER4[j & 3];
 		if (cy > sh / 2 - 1)
 			cy = sh / 2 - 1;
 		crow = uv + (size_t)cy * uvstride;
@@ -560,7 +530,8 @@ void uh_zone_nv12_to_rgb16(const uint8_t *y, const uint8_t *uv, uint32_t sw, uin
 				cx = sw - 2;
 			c = crow + cx;
 			ly = g_ty[l & 255];
-			out[i] = pack(c255(ly + g_rv[c[1]]), c255(ly + g_gu[c[0]] + g_gv[c[1]]), c255(ly + g_bu[c[0]]), fmt);
+			out[i] = pack_dither(c255(ly + g_rv[c[1]]), c255(ly + g_gu[c[0]] + g_gv[c[1]]), c255(ly + g_bu[c[0]]),
+				fmt, bayer[i & 3]);
 		}
 	}
 }
@@ -572,23 +543,6 @@ void uh_zone_fill16(uint8_t *dst, uint32_t dstride, UhZRect r, uint16_t colour)
 		for (uint32_t i = r.x; i < r.x + r.w; i++)
 			out[i] = colour;
 	}
-}
-
-void uh_zone_frame16(uint8_t *dst, uint32_t dstride, UhZRect r, uint32_t px, int fmt)
-{
-	uint16_t colour = pack(235, 235, 235, fmt);
-	UhZRect e;
-
-	if (r.w < 2 * px || r.h < 2 * px)
-		return;
-	e = (UhZRect){r.x, r.y, r.w, px};
-	uh_zone_fill16(dst, dstride, e, colour);
-	e = (UhZRect){r.x, r.y + r.h - px, r.w, px};
-	uh_zone_fill16(dst, dstride, e, colour);
-	e = (UhZRect){r.x, r.y, px, r.h};
-	uh_zone_fill16(dst, dstride, e, colour);
-	e = (UhZRect){r.x + r.w - px, r.y, px, r.h};
-	uh_zone_fill16(dst, dstride, e, colour);
 }
 
 int uh_zone_planes(const void *va_y, const void *va_uv, uint64_t pa_y, uint64_t pa_uv, uint32_t buf_size,

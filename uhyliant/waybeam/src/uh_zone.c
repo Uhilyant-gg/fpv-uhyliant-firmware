@@ -45,7 +45,7 @@
 #define UH_ZONE_ROI_INDEX 7       /* Waybeam's own ROI bands use 0..3 */
 #define UH_ZONE_PORT 1
 #define UH_ZONE_PORT_OWNER "zone"
-#define UH_ZONE_FPS_MAX 30
+#define UH_ZONE_FPS_MAX 60  /* the window takes every frame of the stream (owner 2026-12-10: sharp, not smeared) */
 #define UH_ZONE_PORT_MIN_OPEN_MS 750   /* never disable port1 sooner (Waybeam's luma tap: kernel panic otherwise) */
 #define UH_ZONE_PORT_COOLDOWN_MS 500   /* nor reopen it sooner */
 #define UH_ZONE_PORT_FIRST_FRAME_MS 1000
@@ -135,6 +135,7 @@ static void set_inactive(const char *error)
 	g_st.active = 0;
 	g_st.fps = 0;
 	g_st.usb_shown = 0;
+	g_st.roi_on = 0;
 	memset(&g_st.win, 0, sizeof(g_st.win));
 	snprintf(g_st.error, sizeof(g_st.error), "%s", error ? error : "");
 	pthread_mutex_unlock(&g_lock);
@@ -414,7 +415,6 @@ static int compose(Port *p, Overlay *o, const ZoneFrameData *fr, uint32_t sub_x,
 	const uint8_t *y, *uv;
 	uint8_t *px;
 	uint32_t stride;
-	UhZRect all = {0, 0, o->rect.w, o->rect.h};
 	int how;
 
 	if (fr->u16Width < 2 || fr->u16Height < 2)
@@ -443,7 +443,6 @@ static int compose(Port *p, Overlay *o, const ZoneFrameData *fr, uint32_t sub_x,
 	}
 	uh_zone_nv12_to_rgb16(y, uv, fr->u16Width, fr->u16Height, ys, uvs, sub_x, sub_y, sub_w, sub_h, px, stride,
 		o->rect.w, o->rect.h, o->fmt);
-	uh_zone_frame16(px, stride, all, UH_ZONE_BORDER, o->fmt);
 	uh_rgn_update(UH_ZONE_RGN_HANDLE);
 	if (map)
 		p->munmap_fn(map, pl.map_len);
@@ -466,7 +465,7 @@ static void *worker(void *arg)
 	uint64_t last = now_us(), last_compose = 0, stat_from = last, cpu_from = cpu_us();
 	unsigned fps_count = 0, pics = 0, pic_err = 0;
 	double fps = 0, cpu = 0;
-	int cur16_x = -1, cur16_y = -1, cur_place = -1, pilot_clear_ms = 0;
+	int cur16_x = -1, cur16_y = -1;
 	/* the window is up (port1 + overlay) since / drew last at; it could not draw a picture with these settings */
 	int up = 0, failed = 0;
 	uint64_t drawn_us = 0, size_since = 0;
@@ -478,11 +477,11 @@ static void *worker(void *arg)
 	while (g_run) {
 		UhZoneSettings set;
 		UhZoneTarget tgt;
-		int yield, tx, ty, place = 0, usb_shown;
+		int yield, tx, ty, usb_shown;
 		uint64_t now = now_us();
-		uint32_t dt = (uint32_t)(now - last), ux, uy, uw, uh, fx, fy;
+		uint32_t dt = (uint32_t)(now - last), ux, uy, uw, uh;
 		const char *why = NULL;
-		UhZRect usb = {0, 0, 0, 0}, size, win, pilot, crop_now;
+		UhZRect size, win, crop_now;
 		uint32_t sub_x, sub_y, sub_w, sub_h;
 		int zoom_now, native;
 		last = now;
@@ -516,7 +515,6 @@ static void *worker(void *arg)
 			stand_down(&port, &ov);
 			set_inactive(why);
 			cur16_x = cur16_y = -1;
-			cur_place = -1;
 			usleep(100000);
 			continue;
 		}
@@ -530,10 +528,9 @@ static void *worker(void *arg)
 			uh_zone_ease(&cur16_x, &cur16_y, tx, ty, dt);
 		}
 
-		/* where the window goes: never over the target (it is in the middle when swapped) nor the USB picture */
+		/* the window stays where the pilot put it, even over the target or the USB picture (owner 2026-12-10: it must
+		 * not wander about the screen; the pilot moves it) */
 		usb_shown = uh_pip_shown_rect(&ux, &uy, &uw, &uh);
-		if (usb_shown)
-			usb = (UhZRect){ux, uy, uw, uh};
 		size = uh_zone_window_size(g_fw, g_fh, set.size);
 		/* A new size means port1 and the overlay made again. The owner's camera died (MMU faults) right after
 		 * several quick resizes: while the size keeps changing the window stays as it is, the new one is made once,
@@ -548,16 +545,7 @@ static void *worker(void *arg)
 				size.h = ov.rect.h;
 			}
 		}
-		fx = (uint32_t)((uint64_t)tx * g_fw / UH_ZONE_UNIT);
-		fy = (uint32_t)((uint64_t)ty * g_fh / UH_ZONE_UNIT);
-		pilot = uh_zone_window_at(g_fw, g_fh, size, set.place, set.wx, set.wy);
-		if ((set.swap || !uh_zone_covers(pilot, fx, fy, g_fw * 4 / 100)) && !uh_zone_overlaps(pilot, usb))
-			pilot_clear_ms += (int)(dt / 1000u);
-		else
-			pilot_clear_ms = 0;
-		win = uh_zone_choose_place(g_fw, g_fh, size, set.place, set.wx, set.wy, !set.swap, fx, fy, usb, cur_place,
-			pilot_clear_ms, &place);
-		cur_place = place;
+		win = uh_zone_window_at(g_fw, g_fh, size, set.place, set.wx, set.wy);
 
 		why = port_open(&port, win.w, win.h);
 		if (why) {
@@ -691,6 +679,7 @@ static void *worker(void *arg)
 		g_st.pics = pics;
 		g_st.pic_err = pic_err;
 		snprintf(g_st.fmt, sizeof(g_st.fmt), "%s", ov.fmt == UH_ZONE_FMT_RGB565 ? "rgb565" : "argb1555");
+		g_st.roi_on = g_roi_on;
 		g_st.error[0] = '\0';
 		pthread_mutex_unlock(&g_lock);
 	}
