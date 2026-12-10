@@ -98,9 +98,28 @@ EDITS = [
         "\t\t\tctl(opus->encoder, 4010 /* OPUS_SET_COMPLEXITY */, (int32_t)3);\n"
         "\t\t\tctl(opus->encoder, 4012 /* OPUS_SET_INBAND_FEC */, (int32_t)1);\n"
         "\t\t\tctl(opus->encoder, 4014 /* OPUS_SET_PACKET_LOSS_PERC */, (int32_t)10);\n"
+        "\t\t\t/* DTX: no sound (no microphone, a quiet room) = a comfort-noise packet about every 400 ms instead\n"
+        "\t\t\t * of 50 a second; real sound goes out again from its first 20 ms. */\n"
+        "\t\t\tctl(opus->encoder, 4016 /* OPUS_SET_DTX */, (int32_t)1);\n"
         "\t\t}\n"
         "\t}\n"
         "\treturn 0;\n}\n",
+    ),
+    (
+        # Silence costs (almost) nothing on the link (owner 2026-12-10: «вимикається сам і вмикається сам, якщо є
+        # звук»). With DTX libopus returns 2 bytes or less for a frame that need not be sent; Waybeam would send it
+        # anyway (a board without a microphone cost ≈19 kbit/s on a LAN, ≈43 over WireGuard). Such a frame is not
+        # sent, its 20 ms still move the RTP time on (RFC 7587); the sequence stays unbroken: the station sees no loss.
+        "src/star6e_audio.c",
+        "\t\t\t\tif (!state->stream_disabled)\n"
+        "\t\t\t\t\t(void)star6e_audio_output_send(&state->output,\n"
+        "\t\t\t\t\t\tenc_buf, (size_t)encoded,\n",
+        "\t\t\t\tif (encoded <= 2) {\n"
+        "\t\t\t\t\t/* FPV Uhyliant: an Opus DTX frame, nothing to send (its time still passes). */\n"
+        "\t\t\t\t\tstate->rtp.timestamp += state->rtp_frame_ticks;\n"
+        "\t\t\t\t} else if (!state->stream_disabled)\n"
+        "\t\t\t\t\t(void)star6e_audio_output_send(&state->output,\n"
+        "\t\t\t\t\t\tenc_buf, (size_t)encoded,\n",
     ),
     (
         "src/star6e_pipeline.c",
@@ -171,7 +190,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_zone, uh_flicker, uh_picture, uh_fps, resilience «uhyliant», Opus tuning, bitrate floor 64: added to Waybeam")
+    print("uh_pip, uh_zone, uh_flicker, uh_picture, uh_fps, resilience «uhyliant», Opus tuning + DTX, bitrate floor 64: added to Waybeam")
     return 0
 
 
