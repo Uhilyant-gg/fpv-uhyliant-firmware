@@ -41,6 +41,7 @@ jobs:
           /tmp/test_uh_zone_core
       - name: Zone window core on ARM with NEON (the camera's Cortex-A7, under qemu)
         run: |
+          sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-arm-linux-gnueabihf qemu-user-static
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -o /tmp/test_uh_zone_core_arm uhyliant/waybeam/tests/test_uh_zone_core.c uhyliant/waybeam/src/uh_zone_core.c
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Os -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -S -o - uhyliant/waybeam/src/uh_zone_core.c | grep -q 'vqshrun' || { echo 'NEON rows not built'; exit 1; }
