@@ -234,12 +234,13 @@ int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st)
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"zoom\":%d,\"place\":\"%s\",\"wx\":%d,\"wy\":%d,"
 		"\"roi\":%d,\"active\":%s,\"target\":%s,\"usb\":%s,\"fps\":%.1f,\"cpu\":%.1f,"
 		"\"win\":[%u,%u,%u,%u],\"frame\":[%u,%u],\"in\":[%u,%u],\"native\":%d,\"zoomNow\":%d,"
-		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"error\":\"%s\"}",
+		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"roiOn\":%s,\"error\":\"%s\"}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size, st->set.zoom,
 		uh_zone_place_name(st->set.place), st->set.wx, st->set.wy, st->set.roi, st->active ? "true" : "false",
 		st->target ? "true" : "false", st->usb_shown ? "true" : "false", st->fps, st->cpu, st->win.x, st->win.y,
 		st->win.w, st->win.h, st->frame_w, st->frame_h, st->in_w, st->in_h, st->native, st->zoom_now, st->crop.x,
-		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt, error);
+		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt,
+		st->roi_on ? "true" : "false", error);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	return len;
@@ -445,6 +446,22 @@ static inline uint16_t pack(int r, int g, int b, int fmt)
 	return (uint16_t)(((unsigned)(r >> 3) << 11) | ((unsigned)(g >> 2) << 5) | (unsigned)(b >> 3));
 }
 
+/* Ordered (4×4 Bayer) dithering into 5/6-bit colour (owner 2026-12-10: «чітке, не замазане»): RGB565 alone turns
+ * the sky and soft ground into flat bands; a fixed pattern spreads the lost bits as fine grain instead, steady from
+ * frame to frame (no flicker the encoder would spend bits on). Pure black and white stay pure. */
+static const uint8_t BAYER4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
+static inline uint16_t pack_dither(int r, int g, int b, int fmt, unsigned d)
+{
+	int d5 = (int)(d >> 1), d6 = (int)(d >> 2);  /* 0..7 under a 5-bit step, 0..3 under a 6-bit one */
+	r = r + d5 > 255 ? 255 : r + d5;
+	b = b + d5 > 255 ? 255 : b + d5;
+	g = g + (fmt == UH_ZONE_FMT_ARGB1555 ? d5 : d6);
+	if (g > 255)
+		g = 255;
+	return pack(r, g, b, fmt);
+}
+
 uint16_t uh_zone_rgb16(int y, int u, int v, int fmt)
 {
 	tables();
@@ -497,6 +514,7 @@ void uh_zone_nv12_to_rgb16(const uint8_t *y, const uint8_t *uv, uint32_t sw, uin
 		uint32_t fy = yf[j], cy = (yi[j] + (fy >= 128 ? 1 : 0)) / 2;
 		const uint8_t *crow;
 		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		const uint8_t *bayer = BAYER4[j & 3];
 		if (cy > sh / 2 - 1)
 			cy = sh / 2 - 1;
 		crow = uv + (size_t)cy * uvstride;
@@ -512,7 +530,8 @@ void uh_zone_nv12_to_rgb16(const uint8_t *y, const uint8_t *uv, uint32_t sw, uin
 				cx = sw - 2;
 			c = crow + cx;
 			ly = g_ty[l & 255];
-			out[i] = pack(c255(ly + g_rv[c[1]]), c255(ly + g_gu[c[0]] + g_gv[c[1]]), c255(ly + g_bu[c[0]]), fmt);
+			out[i] = pack_dither(c255(ly + g_rv[c[1]]), c255(ly + g_gu[c[0]] + g_gv[c[1]]), c255(ly + g_bu[c[0]]),
+				fmt, bayer[i & 3]);
 		}
 	}
 }

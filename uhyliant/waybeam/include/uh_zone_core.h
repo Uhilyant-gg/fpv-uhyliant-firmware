@@ -78,6 +78,7 @@ typedef struct {
 	int zoom_now;         /* × 10: the zoom really shown (swap may be capped) */
 	UhZRect crop;         /* the crop now, in VPE input px */
 	char fmt[10];         /* the overlay's pixel format: "rgb565" / "argb1555" */
+	int roi_on;           /* the encoder took the window's ROI (more bits there): 0 = refused or none */
 	char error[24];       /* why it is not active, "" = no problem */
 } UhZoneStatus;
 

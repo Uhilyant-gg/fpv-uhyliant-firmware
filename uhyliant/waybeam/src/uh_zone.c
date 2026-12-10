@@ -45,7 +45,7 @@
 #define UH_ZONE_ROI_INDEX 7       /* Waybeam's own ROI bands use 0..3 */
 #define UH_ZONE_PORT 1
 #define UH_ZONE_PORT_OWNER "zone"
-#define UH_ZONE_FPS_MAX 30
+#define UH_ZONE_FPS_MAX 60  /* the window takes every frame of the stream (owner 2026-12-10: sharp, not smeared) */
 #define UH_ZONE_PORT_MIN_OPEN_MS 750   /* never disable port1 sooner (Waybeam's luma tap: kernel panic otherwise) */
 #define UH_ZONE_PORT_COOLDOWN_MS 500   /* nor reopen it sooner */
 #define UH_ZONE_PORT_FIRST_FRAME_MS 1000
@@ -135,6 +135,7 @@ static void set_inactive(const char *error)
 	g_st.active = 0;
 	g_st.fps = 0;
 	g_st.usb_shown = 0;
+	g_st.roi_on = 0;
 	memset(&g_st.win, 0, sizeof(g_st.win));
 	snprintf(g_st.error, sizeof(g_st.error), "%s", error ? error : "");
 	pthread_mutex_unlock(&g_lock);
@@ -678,6 +679,7 @@ static void *worker(void *arg)
 		g_st.pics = pics;
 		g_st.pic_err = pic_err;
 		snprintf(g_st.fmt, sizeof(g_st.fmt), "%s", ov.fmt == UH_ZONE_FMT_RGB565 ? "rgb565" : "argb1555");
+		g_st.roi_on = g_roi_on;
 		g_st.error[0] = '\0';
 		pthread_mutex_unlock(&g_lock);
 	}

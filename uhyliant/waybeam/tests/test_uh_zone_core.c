@@ -108,6 +108,7 @@ static void test_json(void)
 	CHECK(n > 0 && n < 600);
 	CHECK(strstr(buf, "\"place\":\"free\"") && strstr(buf, "\"active\":true") && !strstr(buf, "\\\""));
 	CHECK(strstr(buf, "\"pics\":4294967295,\"picErr\":4294967295") != NULL);
+	CHECK(strstr(buf, "\"roiOn\":false") != NULL);
 }
 
 static void test_window(void)
@@ -251,6 +252,23 @@ static void test_pixels(void)
 			if (out[i] != 0x0000 && out[i] != 0xffff)
 				mid++;
 		CHECK(mid >= 2);  /* bilinear, not blocks */
+	}
+	/* a flat grey between two RGB565 steps: dithered into both (fine grain, not one flat band), its mean kept */
+	memset(y, 120, sizeof(y));
+	uh_zone_nv12_to_rgb16(y, uv, SW, SH, SW, SW, 0, 0, SW << 16, SH << 16, (uint8_t *)out, SW * 2, SW, SH,
+		UH_ZONE_FMT_RGB565);
+	{
+		int lo = 255, hi = 0;
+		long sum = 0;
+		for (int k = 0; k < 16 * SW; k++) {
+			int r5 = out[k] >> 11;
+			lo = r5 < lo ? r5 : lo;
+			hi = r5 > hi ? r5 : hi;
+			sum += r5;
+		}
+		/* Y 120 → about 120 of 255 → 14.8 of 31 */
+		CHECK(hi == lo + 1);
+		CHECK(sum * 100 / (16 * SW) > 1440 && sum * 100 / (16 * SW) < 1520);
 	}
 }
 
