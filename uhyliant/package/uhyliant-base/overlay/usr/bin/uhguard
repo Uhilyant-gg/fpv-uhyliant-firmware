@@ -2,10 +2,13 @@
 # FPV Uhyliant camera guard (part of the image). The station notes on the camera every 20 s that it is there and
 # whether the drone is armed (/tmp/uh_station: at=<uptime> armed=1|0|u station=<ip>).
 #  - Wi-Fi off while armed, unless the station or the default route comes through it;
-#  - only when the last note said "not armed": no station for 90 s -> DHCP asked again, 180 s -> reboot (owner
-#    2026-12-10: «перезавантажувати через 3 хв»; was 900 s). Never while the drone was last seen armed («u» = unknown
-#    counts as armed) and never while a firmware update runs. The station notes every 20 s, so only a station that is
-#    gone (closed, or no link at all for 3 min on the ground) counts; a short loss in flight is armed = never.
+#  - only when the last note said "not armed": no station for 90 s -> DHCP asked again, 900 s -> reboot (2026-12-11:
+#    15 min; 3 min since 2026-12-10 was too short while a camera far away finds the PC again through the rendezvous). Never while the drone was last seen armed («u» = unknown counts as
+#    armed) and never while a firmware update runs. The station notes every 20 s, so only a station that is gone
+#    (closed, or no link at all for 15 min on the ground) counts; a short loss in flight is armed = never.
+#  - the station is there also while its agent gets signed status requests: uhagent notes the last one in
+#    /tmp/uhagent.heard (at=<uptime>, at most every few seconds). The note over SSH can fail while the agent's UDP
+#    still gets through (a slow or lossy link), and the station is plainly there then.
 # The 90-s step only renews the address (udhcpc USR1): eth0 is never taken down for it. A dead link is uhnetwatch's
 # job (it bounces eth0 and restarts the camera); the old full network restart here (ifdown/ifup) cut WireGuard and
 # the video socket every time the station was simply closed, for nothing.
@@ -15,12 +18,13 @@
 #   uhguard          watch (S99uhguard)
 #   uhguard tick     one look (tests)
 NOTE=${UHG_NOTE:-/tmp/uh_station}
+AGENT=${UHG_AGENT:-/tmp/uhagent.heard}
 UPTIME=${UHG_UPTIME:-/proc/uptime}
 PIDS=${UHG_PIDS:-/var/run}
 STATE=${UHG_STATE:-/tmp/uhguard.state}
 KILL=${UHG_KILL:-kill} # tests: a stand-in (kill is a shell builtin)
 RENEW_S=90
-REBOOT_S=180
+REBOOT_S=900
 
 renew_address() {
 	pid=$(cat "$PIDS/udhcpc.eth0.pid" 2>/dev/null)
@@ -41,6 +45,8 @@ tick() {
 	armed=$(sed -n 's/^armed=//p' "$NOTE")
 	station=$(sed -n 's/^station=//p' "$NOTE")
 	[ -n "$seen" ] && [ -n "$now" ] || return 0
+	heard=$(sed -n 's/^at=\([0-9]*\).*/\1/p' "$AGENT" 2>/dev/null | head -n 1)
+	[ -n "$heard" ] && [ "$heard" -gt "$seen" ] && [ "$heard" -le "$now" ] && seen=$heard
 	age=$((now - seen))
 	[ $age -lt 0 ] && age=0
 	if [ -d /sys/class/net/wlan0 ]; then

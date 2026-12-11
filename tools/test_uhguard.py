@@ -46,7 +46,7 @@ class Base(unittest.TestCase):
         planned.write_text(f'#!/bin/sh\nexec sh "{(BIN / "uhplanned").as_posix()}" "$@"\n', newline="\n")
         planned.chmod(0o755)
         (self.root / "boot_id").write_text("b00t-1\n")
-        (self.root / "log").write_text("Dec 10 15:24:47 uhguard: no station for 183 s: reboot from 192.0.2.10\n")
+        (self.root / "log").write_text("Dec 10 15:24:47 uhguard: no station for 903 s: reboot from 192.0.2.10\n")
         (self.root / "os-release").write_text('NAME=Uhiles\nVERSION_ID="0.2.19"\n')
         (self.root / "pids" / "udhcpc.eth0.pid").write_text("847\n")
         (self.root / "udhcpc_alive").write_text("")
@@ -57,6 +57,7 @@ class Base(unittest.TestCase):
             UHT=str(self.root),
             PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
             UHG_NOTE=str(self.root / "uh_station"),
+            UHG_AGENT=str(self.root / "uhagent.heard"),
             UHG_UPTIME=str(self.root / "uptime"),
             UHG_PIDS=str(self.root / "pids"),
             UHG_STATE=str(self.root / "guard.state"),
@@ -115,22 +116,22 @@ class GuardTest(Base):
         self.assertFalse([c for c in self.calls() if c.startswith(("kill -USR1", "reboot"))])
 
     def test_reboot_is_noted_with_the_log_before_it(self):
-        self.station(seen=1000, now=1183)
+        self.station(seen=1000, now=1903)
         self.run_sh(BIN / "uhguard", "tick")
         calls = self.calls()
         self.assertIn("reboot ", calls)
         self.assertLess(calls.index("sync"), calls.index("reboot "), "noted and synced first")
         note = (self.root / "etc/planned").read_text()
         self.assertIn("by=guard", note)
-        self.assertIn("why=no station for 183 s", note)
+        self.assertIn("why=no station for 903 s", note)
         copy = (self.root / "etc/lastlog.txt").read_text()
-        self.assertIn("no station for 183 s: reboot from x.x.x.x", copy, "the last line reaches the flash, no address")
+        self.assertIn("no station for 903 s: reboot from x.x.x.x", copy, "the last line reaches the flash, no address")
         self.assertFalse((self.root / "uh_station").exists())
 
     def test_a_short_loss_or_an_armed_drone_never_reboots(self):
-        self.station(seen=1000, now=1170)  # 170 s: under 3 min
+        self.station(seen=1000, now=1890)  # 890 s: under 15 min
         self.run_sh(BIN / "uhguard", "tick")
-        self.station(seen=1000, now=1400, armed="u")  # unknown = armed
+        self.station(seen=1000, now=2400, armed="u")  # unknown = armed
         self.run_sh(BIN / "uhguard", "tick")
         self.assertNotIn("reboot ", self.calls())
 
@@ -138,9 +139,33 @@ class GuardTest(Base):
         pidof = self.root / "bin" / "pidof"
         pidof.write_text('#!/bin/sh\n[ "$1" = sysupgrade ] && echo 99\n', newline="\n")
         pidof.chmod(0o755)
+        self.station(seen=1000, now=1903)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("reboot ", self.calls())
+
+    def test_3_min_without_the_note_is_no_reason_to_reboot(self):
+        # 0.2.20 rebooted after 180 s; 2026-12-11: 15 min
         self.station(seen=1000, now=1183)
         self.run_sh(BIN / "uhguard", "tick")
         self.assertNotIn("reboot ", self.calls())
+
+    def test_the_agent_hearing_the_station_counts_as_the_station(self):
+        # The note over SSH stopped (20 min old) but the agent still gets the station's signed status requests.
+        self.station(seen=1000, now=2200)
+        (self.root / "uhagent.heard").write_text("at=2195\n")
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertFalse([c for c in self.calls() if c.startswith(("kill -USR1", "reboot"))])
+        # The agent quiet for 15 min too: rebooted, and the age is the agent's
+        self.station(seen=1000, now=3100)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertIn("reboot ", self.calls())
+        self.assertIn("why=no station for 905 s", (self.root / "etc/planned").read_text())
+
+    def test_an_agent_note_from_the_future_or_garbage_is_ignored(self):
+        self.station(seen=1000, now=1903)
+        (self.root / "uhagent.heard").write_text("at=99999\n")
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertIn("reboot ", self.calls())
 
     def test_first_note_of_a_shutdown_wins(self):
         self.run_sh(BIN / "uhplanned", "guard", "no station for 903 s")

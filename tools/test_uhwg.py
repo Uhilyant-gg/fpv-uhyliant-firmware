@@ -62,6 +62,7 @@ case "$*" in
 "link del dev wg0") rmdir "$UHWG_ROOT/sys/class/net/wg0" 2>/dev/null || exit 1 ;;
 "-4 route show dev eth0") cat "$UHWG_ROOT/route" 2>/dev/null ;;
 "-4 route get "*) cat "$UHWG_ROOT/routeto_$4" 2>/dev/null ;;
+"-6 -o address show scope global") cat "$UHWG_ROOT/v6addr" 2>/dev/null ;;
 esac
 exit 0
 """
@@ -238,6 +239,70 @@ class UhwgTest(unittest.TestCase):
         # Sent again only when it changed or after a while (not at every turn).
         self.run_uhwg("meet-tick", "0")
         self.assertEqual(self.meet.puts.count(CAMERA_ID), 1)
+
+    # --- both address families (2026-12-11: drone on Starlink, PC on a phone hotspot with IPv4 only) ---------------
+    def curl_families(self):
+        """curl that notes the family flag it got; with the file no_v4 there is no IPv4 (curl -4 fails)."""
+        real = shutil.which("curl").replace("\\", "/")
+        path = self.bin / "curl"
+        path.write_text(
+            '#!/bin/sh\necho "$1" >>"$UHWG_ROOT/curl.log"\n'
+            '[ "$1" = -4 ] && [ -e "$UHWG_ROOT/no_v4" ] && exit 7\n'
+            '[ "$1" = -6 ] && shift\n'  # the test rendezvous listens on 127.0.0.1: «over IPv6» goes there all the same
+            f'exec "{real}" "$@"\n',
+            newline="\n",
+        )
+        path.chmod(0o755)
+
+    def families(self):
+        path = self.root / "curl.log"
+        out = path.read_text().split() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return out
+
+    def test_record_goes_over_ipv4_first_and_over_ipv6_only_without_ipv4(self):
+        # The rendezvous keeps the address a record came from: sent over IPv4 it has the camera's public IPv4, and
+        # the IPv6 addresses are in the record itself.
+        self.curl_families()
+        self.put("v6addr", "2: eth0    inet6 2001:db8:5::20/64 scope global dynamic \\       valid_lft 86000sec")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up")
+        self.run_uhwg("meet-tick", "0")
+        self.assertEqual(self.meet.records[CAMERA_ID]["v6"], ["2001:db8:5::20"])
+        self.assertEqual([f for f in self.families() if f in ("-4", "-6")][-1:], ["-4"], "PUT over IPv4")
+        (self.root / "no_v4").write_text("")
+        (self.root / "var/run/uhwg.meetstate").unlink()
+        self.meet.records.pop(CAMERA_ID)
+        self.run_uhwg("meet-tick", "0")
+        self.assertIn(CAMERA_ID, self.meet.records, "no IPv4: sent over IPv6")
+        self.assertEqual(self.families()[-2:], ["-4", "-6"])
+
+    def test_hub_ipv6_first_when_the_camera_has_ipv6(self):
+        self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "v6": ["2001:db8::7"], "lan": ["192.168.8.20"]}
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up")
+        self.put("v6addr", "2: eth0    inet6 2001:db8:5::20/64 scope global dynamic")
+        self.run_uhwg("meet-tick", "1")
+        found = (self.root / "var/run/uhwg.meet").read_text().split()
+        self.assertEqual(found, ["[2001:db8::7]:51847", "203.0.113.5:51847", "192.168.8.20:51847"])
+        self.assertEqual(self.state("endpoint"), "[2001:db8::7]:51847")
+
+    def test_lost_link_publishes_at_once_then_every_10_s(self):
+        # The drone's dish restarted: the camera's public address is new. Sent at the loss, not ≤60 s later.
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), 1, "published once while the link lived (t=100)")
+        self.put("hub_at", "")  # gone, and not in the rendezvous
+        for t in range(103, 105):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), 1, "not lost yet")
+        self.run_uhwg("watch-turn", clock=105)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), 2, "lost at 105: published at once")
+        for t in range(106, 126):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), 4, "then at 115 and 125")
 
     def test_a_hostile_record_gives_no_strange_address(self):
         self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "lan": ["1.2.3.4;reboot", "$(reboot)", "10.0.0.1"]}
