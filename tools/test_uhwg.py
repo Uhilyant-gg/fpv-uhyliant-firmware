@@ -63,6 +63,8 @@ case "$*" in
 "-4 route show dev eth0") cat "$UHWG_ROOT/route" 2>/dev/null ;;
 "-4 route get "*) cat "$UHWG_ROOT/routeto_$4" 2>/dev/null ;;
 "-6 -o address show scope global") cat "$UHWG_ROOT/v6addr" 2>/dev/null ;;
+"-o address show scope global") cat "$UHWG_ROOT/addrs" 2>/dev/null ;;
+"route show default") cat "$UHWG_ROOT/defroute" 2>/dev/null ;;
 esac
 exit 0
 """
@@ -295,14 +297,88 @@ class UhwgTest(unittest.TestCase):
         self.heartbeat(100, 3)
         self.assertEqual(self.meet.puts.count(CAMERA_ID), 1, "published once while the link lived (t=100)")
         self.put("hub_at", "")  # gone, and not in the rendezvous
-        for t in range(103, 105):
-            self.run_uhwg("watch-turn", clock=t)
+        self.run_uhwg("watch-turn", clock=103)
         self.assertEqual(self.meet.puts.count(CAMERA_ID), 1, "not lost yet")
-        self.run_uhwg("watch-turn", clock=105)
-        self.assertEqual(self.meet.puts.count(CAMERA_ID), 2, "lost at 105: published at once")
-        for t in range(106, 126):
+        self.run_uhwg("watch-turn", clock=104)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), 2, "lost at 104: published at once")
+        for t in range(105, 125):
             self.run_uhwg("watch-turn", clock=t)
-        self.assertEqual(self.meet.puts.count(CAMERA_ID), 4, "then at 115 and 125")
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), 4, "then at 114 and 124")
+
+    # --- how fast (owner 2026-12-11: «максимально швидке з’єднання після зміни IP на іншого провайдера чи Starlink»)
+    def back_after(self, start, limit=10):
+        """Turns from `start` until the camera points at the hub's new place (a packet goes there in that turn): the
+        seconds it took."""
+        for t in range(start, start + limit):
+            self.run_uhwg("watch-turn", clock=t)
+            if self.state("endpoint") == (self.root / "hub_at").read_text().strip():
+                return t - start
+        self.fail("not found")
+
+    def test_hub_pc_on_another_provider_back_within_5_s(self):
+        # The PC (hub) moved to another provider at t=103: its heartbeat stops, it publishes its new place at once.
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config(extra="endpoint=198.51.100.9:51847\n"))
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "v6": ["2001:db8::7"]}
+        self.put("hub_at", "203.0.113.5:51847")  # the new provider's IPv4 (the camera has no IPv6)
+        took = self.back_after(103)
+        print(f"\n  hub PC on another provider (IPv4): the camera points at it {took} s after the change")
+        self.assertLessEqual(took, 3)
+
+    def test_both_on_ipv6_the_hubs_ipv6_first_back_within_5_s(self):
+        self.put("v6addr", "2: eth0    inet6 2001:db8:5::20/64 scope global dynamic")
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "v6": ["2001:db8::7"], "lan": ["192.168.8.20"]}
+        self.put("hub_at", "[2001:db8::7]:51847")
+        took = self.back_after(103)
+        print(f"\n  hub PC on another Starlink (IPv6 both sides): {took} s")
+        self.assertLessEqual(took, 3)
+
+    def test_the_hubs_ipv6_unreachable_its_ipv4_next_second(self):
+        # IPv6 first, but the hub's router drops incoming IPv6: its IPv4 gets the next second
+        self.put("v6addr", "2: eth0    inet6 2001:db8:5::20/64 scope global dynamic")
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "v6": ["2001:db8::7"]}
+        self.put("hub_at", "203.0.113.5:51847")
+        took = self.back_after(103)
+        print(f"\n  hub's IPv6 closed, IPv4 next: {took} s")
+        self.assertLessEqual(took, 4)
+
+    def test_cameras_own_new_address_is_published_and_the_hub_poked_in_the_same_second(self):
+        # The drone's network changed (another Starlink, a new IPv6 prefix, another gateway): no DHCP hook for IPv6
+        self.put("addrs", "2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\n"
+                          "2: eth0    inet6 2001:db8:5::20/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec")
+        self.put("defroute", "default via 192.168.1.1 dev eth0")
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 6)
+        puts = self.meet.puts.count(CAMERA_ID)
+        pokes = self.state("keepalive").split().count("0")
+        # only the lifetime changed: not a new network
+        self.put("addrs", "2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\n"
+                          "2: eth0    inet6 2001:db8:5::20/64 scope global dynamic mngtmpaddr \\       valid_lft 85990sec")
+        self.put("rx", "2000")
+        self.run_uhwg("watch-turn", clock=106)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), puts)
+        self.put("addrs", "2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\n"
+                          "2: eth0    inet6 2001:db8:9::20/64 scope global dynamic mngtmpaddr")
+        self.put("rx", "2001")
+        self.run_uhwg("watch-turn", clock=107)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), puts + 1, "published in the same second")
+        self.assertEqual(self.state("keepalive").split().count("0"), pokes + 1, "and a packet to the hub at once")
+        self.put("defroute", "default via 192.168.100.1 dev eth0")
+        self.put("rx", "2002")
+        self.run_uhwg("watch-turn", clock=108)
+        self.assertEqual(self.meet.puts.count(CAMERA_ID), puts + 2, "another gateway: published again")
 
     def test_a_hostile_record_gives_no_strange_address(self):
         self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "lan": ["1.2.3.4;reboot", "$(reboot)", "10.0.0.1"]}
@@ -338,7 +414,7 @@ class UhwgTest(unittest.TestCase):
             self.put("rx", str(1000 + t))
             self.run_uhwg("watch-turn", clock=t)
 
-    def test_hub_moved_is_found_3_seconds_after_its_heartbeat_stopped(self):
+    def test_hub_moved_is_found_2_seconds_after_its_heartbeat_stopped(self):
         self.put("hub_at", "192.0.2.1:51847")
         self.run_uhwg("set", stdin=self.config())
         self.run_uhwg("up", clock=100)
@@ -348,22 +424,24 @@ class UhwgTest(unittest.TestCase):
         self.meet.records[HUB_ID] = {"v": 1, "port": 51847}
         self.put("hub_at", "203.0.113.5:51847")
         self.run_uhwg("watch-turn", clock=104)
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847", "1 s of quiet: not lost yet")
         self.run_uhwg("watch-turn", clock=105)
-        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847", "2 s of quiet: not lost yet")
-        self.run_uhwg("watch-turn", clock=106)
-        self.assertEqual(self.state("endpoint"), "203.0.113.5:51847", "3 s of quiet: the new place at once")
+        self.assertEqual(self.state("endpoint"), "203.0.113.5:51847", "2 s of quiet: the new place at once")
         self.assertEqual(self.meet.gets, [HUB_ID])
 
-    def test_lost_hub_is_asked_for_every_2_s_and_each_address_gets_3_s(self):
+    def test_lost_hub_is_asked_for_every_1_s_and_each_address_gets_1_s(self):
         self.put("hub_at", "192.0.2.1:51847")
         self.run_uhwg("set", stdin=self.config(extra="endpoint=198.51.100.9:51847\n"))
         self.run_uhwg("up", clock=100)
         self.heartbeat(100, 3)
         self.put("hub_at", "203.0.113.5:51847")  # not published yet
+        tried = []
         for t in range(103, 112):
             self.run_uhwg("watch-turn", clock=t)
-        self.assertEqual(self.meet.gets.count(HUB_ID), 4, "at 105, 107, 109, 111")
-        self.assertNotEqual(self.state("endpoint"), "192.0.2.1:51847", "the other address was tried")
+            tried.append(self.state("endpoint"))
+        self.assertEqual(self.meet.gets.count(HUB_ID), 8, "every second from 104 to 111")
+        self.assertEqual(tried[:4], ["192.0.2.1:51847", "198.51.100.9:51847", "192.0.2.1:51847", "198.51.100.9:51847"],
+                         "lost at 104: the next address at once, then each 1 s")
         self.meet.records[HUB_ID] = {"v": 1, "port": 51847}
         self.run_uhwg("watch-turn", clock=113)
         self.assertEqual(self.state("endpoint"), "203.0.113.5:51847")
@@ -493,15 +571,15 @@ class UhwgTest(unittest.TestCase):
         self.run_uhwg("up", clock=100)
         self.heartbeat(100, 3)
         self.put("hub_at", "203.0.113.99:51847")
-        for t in range(103, 135):
+        for t in range(103, 134):  # lost at 104 (2 s without the heartbeat)
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(self.got([]), [], "silent under 30 s: not yet")
-        self.run_uhwg("watch-turn", clock=135)
+        self.run_uhwg("watch-turn", clock=134)
         self.assertEqual(self.got(["USR2", "USR1"]), ["USR2", "USR1"])
-        for t in range(136, 254, 4):
+        for t in range(135, 253, 4):
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(len(self.got([])), 2, "not again before 2 min")
-        self.run_uhwg("watch-turn", clock=255)
+        self.run_uhwg("watch-turn", clock=254)
         self.assertEqual(self.got(["USR2", "USR1"] * 2), ["USR2", "USR1"] * 2)
 
     def test_hub_silent_but_the_gateway_answers_the_network_is_left_alone(self):
@@ -534,10 +612,11 @@ class UhwgTest(unittest.TestCase):
         self.put("hub_at", "192.0.2.1:51847")
         self.run_uhwg("set", stdin=self.config())
         self.run_uhwg("up", clock=100)
+        after_up = self.state("keepalive").split()  # set, and a packet to the hub at once (poke)
         self.heartbeat(100, 60)
         self.assertEqual(self.got([]), [])
         self.assertEqual(self.started(), [])
-        self.assertEqual(self.state("keepalive").split(), ["15"])
+        self.assertEqual(self.state("keepalive").split(), after_up, "a live link: no packets forced")
 
 
 if __name__ == "__main__":
