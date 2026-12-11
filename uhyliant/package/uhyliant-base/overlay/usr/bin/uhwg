@@ -267,6 +267,13 @@ hub_endpoints() {
 		if (v6first && /^\[/) print; else rest[++r] = $0
 	}
 	END { for (i = 1; i <= r; i++) print rest[i] }'
+	# Both ends behind carrier NAT (drone on Starlink/SIM, PC on a phone): the hub opened a Cloudflare TURN relay
+	# for this camera (the station's turn_relay.py) and named it in its record, «relay»: {<this camera's id>:
+	# "ip:port"}. An ordinary address for WireGuard; tried last, after the hub's own ones.
+	id=$(own_id)
+	[ -n "$id" ] && echo "$json" | sed -n "s/.*\"relay\":{[^}]*\"$id\":\"\([0-9.]*:[0-9]*\)\".*/\1/p" |
+		awk '/^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$/ { print; exit }'
+	return 0
 }
 
 meet_tick() {
