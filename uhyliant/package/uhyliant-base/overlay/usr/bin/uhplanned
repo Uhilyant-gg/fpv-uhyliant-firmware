@@ -5,7 +5,7 @@
 # its log line never reached the flash copy (taken once a minute) and the chip's reason read «power-on», so it looked
 # like a power cut or a hang 12 minutes earlier.
 #
-#   uhplanned <by> <why>     by: guard (uhguard, 3 min without the station), system (a reboot/poweroff command: the station, sysupgrade, a person)
+#   uhplanned <by> <why>     by: guard (uhguard, 15 min without the station), system (a reboot/poweroff command: the station, sysupgrade, a person)
 #
 # Only the first note of a shutdown counts (uhguard notes «guard», then its reboot runs rcK → S03 «system»).
 # The system log up to this second goes to the flash copy too (uhlastlog's copy may be up to a minute old).

@@ -11,6 +11,11 @@
 # Starlink) the addresses in wg.conf are old. The hub publishes where it is now (id = sha256 of its public key); the
 # camera publishes its own public address and port the same way, so the hub sends toward the camera while the camera
 # sends toward the hub (both NATs open at once). No relay: behind two strict NATs the direct link may still fail.
+# The rendezvous keeps the address a record came FROM (one per record). The camera sends its record over IPv4 first
+# (its global IPv6 addresses are in the record's v6 anyway), over IPv6 only when IPv4 fails: so the hub learns both
+# families (2026-12-11, drone on Starlink, PC on a phone hotspot with IPv4 only: the record sent over IPv6 had no
+# IPv4 at all and the hub never found the camera). When the camera has IPv6 itself, the hub's IPv6 is tried before
+# its IPv4 (two CGNATs on IPv4 rarely let a direct link through; IPv6 has no NAT).
 # Nothing there is secret (WireGuard proves who is at the other end); the camera's write token
 # /etc/uhyliant/meet.token is made here once and kept with the key.
 #
@@ -27,8 +32,11 @@
 # Fast return after the hub PC changed network (owner, 2026-12-08: video back in under 10 s). A handshake happens
 # only every 2 minutes, so its age says too late that the hub is gone. The station sends a small packet through the
 # tunnel every second (wireguard_hub heartbeat), so the bytes received grow every second while the hub is there: a
-# link that was getting them and goes quiet for LOST_S is lost now. Then the rendezvous is asked every FAST_GET_S and
-# each address gets FAST_TRY_S, for FAST_S; after that the old slow pace. A link that never got the heartbeat (an
+# link that was getting them and goes quiet for LOST_S is lost now (2026-12-11, owner: «максимально швидке
+# з’єднання після зміни IP»: 2 s, the rendezvous every 1 s, each address 1 s with a packet sent there at once, IPv6
+# first; the camera's own new address is seen within 1 s and published at once). Then the camera's own record is sent at once and
+# every FAST_PUT_S (its public address may have changed: the drone's dish restarted), the rendezvous is asked every
+# FAST_GET_S and each address gets FAST_TRY_S, for FAST_S; after that the old slow pace. A link that never got the heartbeat (an
 # older station) is judged by the handshake only, as before: an idle tunnel is never taken for a lost one.
 #
 # The cable (owner, 2026-12-08: the cable moved from the home router to a Starlink one without a power cycle; the
@@ -65,14 +73,16 @@ MEET_STATE=$RUN/uhwg.meetstate
 TRY_S=20       # a new address gets this long for its first handshake
 STALE_S=150    # WireGuard shakes hands every 2 minutes while the link lives (keepalive keeps it alive)
 RX=$RUN/uhwg.rx # <bytes received> <when they last grew> <when they grew before that> <lost since, 0 = not lost>
-LOST_S=3       # a link getting the station's heartbeat (every 1 s) that is quiet this long is lost
+LOST_S=2       # a link getting the station's heartbeat (every 1 s) that is quiet this long is lost
 FAST_S=60      # how long after a loss the fast pace lasts
-FAST_GET_S=2   # … the rendezvous asked this often
-FAST_TRY_S=3   # … each address tried this long
+FAST_GET_S=1   # … the rendezvous asked this often
+FAST_TRY_S=1   # … each address tried this long (a packet goes there at once: see poke; 6 s with old keys)
 PUT_S=300      # the camera's own record: sent this often (the rendezvous writes it only when it changed, or 6 h)
 PUT_STALE_S=60 # … while the link is down (the camera's public address may just have changed)
+FAST_PUT_S=10  # … in the fast pace after a loss (and once at once)
 GET_S=30       # the hub's record: asked this often while the link is down
 ETH=eth0
+NETSIG=$RUN/uhwg.netsig  # the camera's own addresses and default routes at the last look (a change = kick)
 LINK=$RUN/uhwg.link      # <carrier at the last look> <hub silent since, 0 = not> <DHCP not asked again before>
 KICK=$RUN/uhwg.kick      # udhcpc's hook: the camera's address changed (watch takes it at its next turn)
 LEASE=$RUN/uhwg.ip       # … the last address it saw
@@ -156,6 +166,17 @@ use() {
 	e=$(endpoint_at "$1") || return 1
 	echo "$1 $(uptime_s)" >"$INDEX"
 	wg set "$DEV" peer "$(value hub_key)" endpoint "$e" 2>/dev/null
+	poke
+}
+
+poke() {
+	# a packet to the hub now (setting the keepalive sends one at once), not at the next keepalive (up to 15 s): while
+	# the session's keys are fresh (WireGuard renews them every 2 min) it is an ordinary data packet, so the hub takes
+	# the camera's new address from it at once (WireGuard roaming); an old session starts a handshake (at most one per
+	# 5 s, WireGuard's own limit)
+	wg set "$DEV" peer "$(value hub_key)" persistent-keepalive 0 2>/dev/null
+	ka=$(value keepalive)
+	wg set "$DEV" peer "$(value hub_key)" persistent-keepalive "${ka:-15}" 2>/dev/null
 }
 
 handshake_age() {
@@ -197,18 +218,27 @@ meet_put() {
 	(umask 077 && printf 'Authorization: Bearer %s\n' "$(token)" >"$hdr")
 	ca=
 	[ -s "$CA" ] && ca="--cacert $CA"
-	# shellcheck disable=SC2086
-	curl -fsS -m 10 $ca -X PUT -H @"$hdr" -H 'content-type: application/json' --data-binary "$2" "$url" >/dev/null 2>&1
-	ok=$?
+	# over IPv4 first: the rendezvous then knows the camera's public IPv4 (its IPv6 is in the record); IPv6 only when
+	# there is no IPv4 (or it does not get through)
+	ok=1
+	for f in -4 -6; do
+		# shellcheck disable=SC2086
+		curl $f -fsS -m "${PUT_WAIT:-10}" $ca -X PUT -H @"$hdr" -H 'content-type: application/json' \
+			--data-binary "$2" "$url" >/dev/null 2>&1 && { ok=0; break; }
+	done
 	rm -f "$hdr"
 	return $ok
 }
 
+own_v6() {
+	# the camera's global IPv6 addresses, JSON-quoted, comma-separated (at most 4)
+	ip -6 -o address show scope global 2>/dev/null |
+		awk '{sub(/\/.*/, "", $4); if ($4 ~ /^[0-9a-fA-F:]+$/ && n < 4) { printf "%s\"%s\"", (n++ ? "," : ""), $4 }}'
+}
+
 own_record() {
 	lp=$(value listen)
-	v6=$(ip -6 -o address show scope global 2>/dev/null |
-		awk '{sub(/\/.*/, "", $4); if ($4 ~ /^[0-9a-fA-F:]+$/ && n < 4) { printf "%s\"%s\"", (n++ ? "," : ""), $4 }}')
-	printf '{"v":1,"port":%s,"v6":[%s]}' "${lp:-0}" "$v6"
+	printf '{"v":1,"port":%s,"v6":[%s]}' "${lp:-0}" "$(own_v6)"
 }
 
 hub_endpoints() {
@@ -231,11 +261,17 @@ hub_endpoints() {
 				esac
 			done
 		done
-	} | awk '/^(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$/ && n < 8 { print; n++ }'
+	} | awk -v v6first="$([ -n "$(own_v6)" ] && echo 1)" '
+	/^(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$/ && n < 8 {
+		n++
+		if (v6first && /^\[/) print; else rest[++r] = $0
+	}
+	END { for (i = 1; i <= r; i++) print rest[i] }'
 }
 
 meet_tick() {
-	# $1 = 1 when the link is down. State file: <last put> <last get> <record sent>
+	# $1 = 1 when the link is down. State file: <last put> <last get> <record sent>. PUT_EVERY: send the record this
+	# often (default PUT_S, PUT_STALE_S when down); PUT_SINCE: send it now when it was last sent before this time.
 	meet_on || return 0
 	stale=$1
 	now=$(uptime_s)
@@ -244,12 +280,15 @@ meet_tick() {
 	rec=$(own_record)
 	every=$PUT_S
 	[ "$stale" = 1 ] && every=$PUT_STALE_S
-	if [ "$rec" != "$sent" ] || [ $((now - put)) -ge $every ]; then
+	every=${PUT_EVERY:-$every}
+	if [ "$rec" != "$sent" ] || [ $((now - put)) -ge $every ] || [ "$put" -lt "${PUT_SINCE:-$put}" ]; then
 		id=$(own_id)
 		if [ -n "$id" ] && meet_put "$id" "$rec"; then
 			put=$now sent=$rec
 		else
-			put=$((now - every + 30)) # try again in 30 s
+			again=30
+			[ $every -lt $again ] && again=$every
+			put=$((now - every + again)) # try again in 30 s (sooner in the fast pace)
 		fi
 	fi
 	if [ "$stale" = 1 ] && [ $((now - got)) -ge "${GET_EVERY:-$GET_S}" ]; then
@@ -290,10 +329,13 @@ lost_now() {
 
 turn() {
 	KICKED=
+	net_turn
+	# the rendezvous' pace for this turn (plain variables: `VAR=x function` leaks the value in some shells)
+	GET_EVERY= GET_WAIT= PUT_EVERY= PUT_SINCE= PUT_WAIT=
 	link_turn
 	if [ -e "$KICK" ]; then
 		rm -f "$KICK"
-		kick
+		[ -n "$KICKED" ] || kick
 	fi
 	[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || return 0
 	set -- $(cat "$INDEX" 2>/dev/null)
@@ -301,15 +343,21 @@ turn() {
 	since=${2:-0}
 	if ! lost_now; then
 		hub_silent 0
-		# the camera's own record: looked at every 5 s, and at once after the network changed
+		# the camera's own record: looked at every 5 s, and at once (short waits) after the network changed
+		[ -n "$KICKED" ] && PUT_WAIT=4
 		{ [ -n "$KICKED" ] || [ $(($(uptime_s) % 5)) = 0 ]; } && meet_tick 0
 		return 0
 	fi
 	hub_silent 1
 	try=$TRY_S
 	if [ $(($(uptime_s) - LOST_AT)) -lt $FAST_S ]; then
-		GET_EVERY=$FAST_GET_S GET_WAIT=3 meet_tick 1
+		# the camera's own record at once after the loss, then every FAST_PUT_S; short waits (a turn is 1 s)
+		GET_EVERY=$FAST_GET_S GET_WAIT=2 PUT_EVERY=$FAST_PUT_S PUT_SINCE=$LOST_AT PUT_WAIT=4
+		meet_tick 1
 		try=$FAST_TRY_S
+		# keys older than WireGuard's 180 s: only a handshake gets through, and WireGuard sends one at most every 5 s,
+		# so each address keeps it 6 s (with 1 s the handshakes could all land on one address)
+		{ [ "$age" -lt 0 ] || [ "$age" -ge 170 ]; } && try=6
 	else
 		meet_tick 1
 	fi
@@ -403,9 +451,23 @@ kick() {
 	[ -n "${4:-}" ] && [ "$4" != 0 ] && echo "$1 $2 $3 $(uptime_s)" >"$RX"
 	[ -d "$NET/$DEV" ] || return 0
 	logger -t uhwg "network changed: publishing, waking the tunnel"
-	wg set "$DEV" peer "$(value hub_key)" persistent-keepalive 0 2>/dev/null
-	ka=$(value keepalive)
-	wg set "$DEV" peer "$(value hub_key)" persistent-keepalive "${ka:-15}" 2>/dev/null
+	poke
+}
+
+net_turn() {
+	# every second: the camera's own addresses (IPv4 and IPv6, not the tunnel's) and default routes. A change (a new
+	# lease, a new IPv6 prefix from the router, another gateway) = another network under the camera: kick at once,
+	# not when the hub's heartbeat is missed. Lifetimes and flags are left out (they change every second).
+	sig=$({
+		ip -o address show scope global 2>/dev/null | awk '$2 != "'"$DEV"'" { print $2, $4 }'
+		ip route show default 2>/dev/null
+		ip -6 route show default 2>/dev/null
+	} | awk '{ for (i = 1; i <= NF; i++) if ($i == "via" || $i == "dev") { printf "%s %s ", $i, $(i + 1); n = 1 }
+		if (!n) printf "%s", $0; print ""; n = 0 }' | cksum)
+	old=$(cat "$NETSIG" 2>/dev/null)
+	[ "$sig" = "$old" ] && return 0
+	echo "$sig" >"$NETSIG"
+	[ -n "$old" ] && { logger -t uhwg "own address or route changed"; kick; }
 }
 
 dhcp_event() {
