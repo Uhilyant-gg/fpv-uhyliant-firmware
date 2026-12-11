@@ -449,6 +449,44 @@ class UhwgTest(unittest.TestCase):
         self.run_uhwg("watch-turn", clock=114)
         self.assertEqual(self.state("endpoint"), "203.0.113.5:51847")
 
+    def test_both_behind_carrier_nat_the_hubs_relay_is_tried_last_and_kept(self):
+        # Drone on Starlink, PC on a phone (2026-12-11): no direct path. The hub opened a Cloudflare TURN relay for
+        # this camera (station turn_relay.py) and named it in its record; another camera's relay is not ours.
+        other = "f" * 32
+        self.meet.records[HUB_ID] = {
+            "v": 1, "port": 51847, "lan": ["192.168.8.20"],
+            "relay": {other: "141.101.90.7:40001", CAMERA_ID: "141.101.90.7:40002"},
+        }  # fmt: skip
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.put("hub_at", "141.101.90.7:40002")  # only the relay answers now
+        tried = []
+        for t in range(103, 112):
+            self.run_uhwg("watch-turn", clock=t)
+            tried.append(self.state("endpoint"))
+        found = (self.root / "var/run/uhwg.meet").read_text().split()
+        self.assertEqual(found[-1], "141.101.90.7:40002", "our relay, last")
+        self.assertNotIn("141.101.90.7:40001", found)
+        self.assertIn("141.101.90.7:40002", tried)
+        while self.state("endpoint") != "141.101.90.7:40002":
+            t += 1
+            self.run_uhwg("watch-turn", clock=t)
+            self.assertLess(t, 130, tried)
+        self.put("rx", "9000")  # the hub's heartbeat through the relay: found, kept
+        for t in range(t + 1, t + 4):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.state("endpoint"), "141.101.90.7:40002")
+
+    def test_a_relay_that_is_not_a_plain_address_is_ignored(self):
+        self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "relay": {CAMERA_ID: "$(reboot):1"}}
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up")
+        self.run_uhwg("meet-tick", "1")
+        found = (self.root / "var/run/uhwg.meet").read_text().split()
+        self.assertTrue(found and all("reboot" not in f for f in found), found)
+
     def test_an_idle_tunnel_without_heartbeat_is_never_taken_for_a_lost_one(self):
         # An older station sends nothing through the tunnel: only the handshake says the link lives (as before).
         self.put("hub_at", "192.0.2.1:51847")
