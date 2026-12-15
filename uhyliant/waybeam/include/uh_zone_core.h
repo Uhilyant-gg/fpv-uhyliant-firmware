@@ -80,7 +80,31 @@ typedef struct {
 	char fmt[10];         /* the overlay's pixel format: "rgb565" / "argb1555" */
 	int roi_on;           /* the encoder took the window's ROI (more bits there): 0 = refused or none */
 	char error[24];       /* why it is not active, "" = no problem */
+	/* the camera's own target tracker (uh_track_core.h, owner 2026-12-15) */
+	int trk;              /* UH_TRACK_*: 0 none, 1 holds, 2 searches, 3 out of the frame */
+	int trk_x, trk_y;     /* the target, UH_ZONE_UNIT */
+	int trk_q;            /* the match, % */
+	double trk_cpu;       /* % of one CPU core the tracker took (its budget: UH_ZONE_TRK_BUDGET_PCT) */
+	double trk_fps;       /* frames tracked a second */
+	char trk_mode[4];     /* "w" = whole-field frames, "m" = shared with the window (every other frame), "" = off */
+	char trk_err[16];     /* why it cannot track: "usb-swap", "no-input", "flat" (nothing to follow at the click) */
 } UhZoneStatus;
+
+/* The tracker's own commands in the station's query (owner 2026-12-15): "lock=1&x=..&y=..&age=<ms>" = capture the
+ * object at (x, y) on the frame the pilot saw `age` ms ago (the window opens there at once: x, y stay in `rest`);
+ * "arm=1" = a capture may come (keep a short history of frames, UH_ZONE_ARM_MS); "off=1" (kept in `rest` too) also
+ * releases the tracker. Everything else is copied to `rest` for uh_zone_apply_query. Returns 1 when a tracker key was
+ * there, 0 when not, -1 on a bad value (err says which). */
+#define UH_ZONE_ARM_MS 3000
+#define UH_ZONE_AGE_MAX 2000
+#define UH_ZONE_TRK_BUDGET_PCT 10
+typedef struct {
+	int lock, arm, release;
+	int x, y, age_ms;
+} UhZoneTrackCmd;
+int uh_zone_track_split(const char *query, UhZoneTrackCmd *cmd, char *rest, size_t restlen, char *err, size_t errlen);
+/* The tracker's line for the agent (one datagram a tracked frame): "trk s=1 x=5120 y=4300 q=93 n=17". */
+int uh_zone_track_report(char *buf, size_t n, int state, int x, int y, int q, unsigned seq);
 
 void uh_zone_defaults(UhZoneSettings *s);
 void uh_zone_sanitize(UhZoneSettings *s);
