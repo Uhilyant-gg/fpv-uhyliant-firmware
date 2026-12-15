@@ -104,43 +104,11 @@ static void test_json(void)
 	st.pic_err = 4294967295u;
 	strcpy(st.fmt, "argb1555");
 	strcpy(st.error, "port1-no-frames\"\\");
-	st.trk = 2;
-	st.trk_x = 10000;
-	st.trk_y = 10000;
-	st.trk_q = -100;
-	st.trk_cpu = 100.0;
-	st.trk_fps = 60.0;
-	strcpy(st.trk_mode, "m");
-	strcpy(st.trk_err, "no-input-and-mo");
 	n = uh_zone_status_json(buf, sizeof(buf), &st);
 	CHECK(n > 0 && n < 600);
 	CHECK(strstr(buf, "\"place\":\"free\"") && strstr(buf, "\"active\":true") && !strstr(buf, "\\\""));
 	CHECK(strstr(buf, "\"pics\":4294967295,\"picErr\":4294967295") != NULL);
 	CHECK(strstr(buf, "\"roiOn\":false") != NULL);
-	CHECK(strstr(buf, "\"trk\":{\"s\":2,\"x\":10000,\"y\":10000,\"q\":-100,\"cpu\":100.0,\"fps\":60.0,\"m\":\"m\"") != NULL);
-}
-
-/* The camera's own tracker (owner 2026-12-15): its keys are taken out of the station's query, the rest goes on. */
-static void test_track_split(void)
-{
-	UhZoneTrackCmd c;
-	char rest[256], err[64], line[80];
-
-	CHECK(uh_zone_track_split("lock=1&x=5120&y=4300&age=180", &c, rest, sizeof(rest), err, sizeof(err)) == 1);
-	CHECK(c.lock && c.arm && !c.release && c.x == 5120 && c.y == 4300 && c.age_ms == 180);
-	CHECK(!strcmp(rest, "x=5120&y=4300"));  /* the window opens at the click at once */
-	CHECK(uh_zone_track_split("arm=1", &c, rest, sizeof(rest), err, sizeof(err)) == 1 && c.arm && !c.lock);
-	CHECK(rest[0] == '\0');
-	CHECK(uh_zone_track_split("off=1", &c, rest, sizeof(rest), err, sizeof(err)) == 1 && c.release);
-	CHECK(!strcmp(rest, "off=1"));
-	CHECK(uh_zone_track_split("x=1&y=2&vx=0&vy=0", &c, rest, sizeof(rest), err, sizeof(err)) == 0);
-	CHECK(!strcmp(rest, "x=1&y=2&vx=0&vy=0") && !c.lock && !c.arm);
-	CHECK(uh_zone_track_split("lock=1&x=1&y=2&age=99999", &c, rest, sizeof(rest), err, sizeof(err)) == 1);
-	CHECK(c.age_ms == UH_ZONE_AGE_MAX);
-	CHECK(uh_zone_track_split("lock=1", &c, rest, sizeof(rest), err, sizeof(err)) == -1);  /* where? */
-	CHECK(uh_zone_track_split("lock=maybe&x=1&y=1", &c, rest, sizeof(rest), err, sizeof(err)) == -1);
-	CHECK(uh_zone_track_report(line, sizeof(line), 1, 12000, -5, 93, 17) > 0);
-	CHECK(!strcmp(line, "trk s=1 x=10000 y=0 q=93 n=17"));
 }
 
 static void test_window(void)
@@ -485,7 +453,6 @@ int main(void)
 	test_query();
 	test_conf();
 	test_json();
-	test_track_split();
 	test_window();
 	test_crop();
 	test_roi();
