@@ -20,6 +20,7 @@
 #include "uh_zone_core.h"
 #include "uh_pip.h"
 #include "uh_rgn.h"
+#include "uh_track_core.h"
 
 #include "star6e.h"
 #include "star6e_vpe_ports.h"
@@ -52,6 +53,9 @@
 #define UH_ZONE_NO_PICTURE_MS 2000     /* frames come but none can be drawn this long: the window goes, not black */
 #define UH_ZONE_RESIZE_SETTLE_MS 600   /* a new window size is made only once it stood this long (dragged sliders) */
 #define UH_ZONE_SAVE_SETTLE_MS 1500    /* settings are written to flash once they stood this long (see take_query) */
+#define UH_ZONE_TRK_OFF_FLAG "/etc/uhtrack-off"  /* test day: the camera's own tracker off (the station tracks) */
+#define UH_ZONE_TRK_WHOLE_W 640        /* port1 for the tracker alone (no window): the whole field this wide */
+#define UH_ZONE_TRK_STEPS 8            /* a capture on an older frame catches up in at most this many steps */
 
 /* ── MI_SYS output buffers (layout from Waybeam's star6e_luma_tap.c) ───────────────────────────────────────── */
 typedef struct {
@@ -116,6 +120,13 @@ static int g_roi_on;
 static UhZRect g_roi_rect;
 static int g_roi_qp;
 static uint64_t g_save_due;     /* settings changed: write them at this time (0 = nothing to write), under g_lock */
+/* the camera's own tracker: the station's commands (under g_lock) and where its lines go (the agent) */
+static UhZoneTrackCmd g_cmd_lock;
+static int g_cmd_lock_pending, g_cmd_release;
+static uint64_t g_arm_until;
+static int g_udp_sock = -1;
+static struct sockaddr_in g_reply;
+static int g_reply_set;
 
 static uint64_t now_us(void)
 {
@@ -487,10 +498,269 @@ static void stand_down(Port *p, Overlay *o)
 	overlay_off(o);
 }
 
+/* ── The camera's own target tracker (owner 2026-12-15, uh_track_core.h) ─────────────────────────────────────── *
+ * port1 is the camera's only picture the CPU can read. Its whole field (scaled by the SCL) feeds the tracker:
+ *   - no window wanted (mark only, or the zone off): port1 shows the whole field all the time ("w");
+ *   - the window shown: port1 alternates between the whole field and the window's crop ("m"). Which picture a frame
+ *     carries is not certain (a crop asked for applies to the next frame or the one after): each frame is compared
+ *     with what the last whole field and the asked crop of it look like (uh_track_signature).
+ * While a capture may come (the station's arm=1) the newest frames are kept (UH_TRACK_HISTORY): the pilot's click is
+ * captured on the frame he saw (`age` ms old) and followed up to now. The tracker keeps to its CPU budget (a token
+ * bucket of UH_ZONE_TRK_BUDGET_PCT % of one core): frames are skipped rather than the encoder starved. */
+#define TRK_WHOLE 1
+#define TRK_CROP 0
+
+typedef struct {
+	UhTrack t;
+	UhTrackRing ring;
+	int ready, failed;
+	int ww, wh;
+	uint8_t *work;
+	uint64_t out_since, tok_at, stat_from, cpu_sum;
+	double tokens, cpu, fps;
+	unsigned steps, seq;
+	int asked[3];            /* mux: the kinds asked for, [0] the newest */
+	int boot;                /* mux: whole fields asked for in a row at its start */
+	int have_whole;          /* work holds a whole field */
+	UhZRect last_crop;       /* mux: the crop asked for last (VPE input px) */
+	char err[16];
+} Trk;
+
+static int trk_ready(Trk *k)
+{
+	if (k->ready)
+		return 1;
+	if (k->failed || !g_in_w || !g_in_h)
+		return 0;
+	k->ww = UH_TRACK_W;
+	k->wh = (int)((uint64_t)UH_TRACK_W * g_in_h / g_in_w) & ~1;
+	if (k->wh > UH_TRACK_H_MAX)
+		k->wh = UH_TRACK_H_MAX;
+	k->work = malloc((size_t)k->ww * (size_t)k->wh);
+	if (!k->work || uh_track_init(&k->t, k->ww, k->wh) != 0 || uh_track_ring_init(&k->ring, k->ww, k->wh) != 0) {
+		free(k->work);
+		k->work = NULL;
+		k->failed = 1;
+		fprintf(stderr, "[uh_zone] tracker: no memory\n");
+		return 0;
+	}
+	k->ready = 1;
+	fprintf(stderr, "[uh_zone] tracker ready: %dx%d working picture\n", k->ww, k->wh);
+	return 1;
+}
+
+/* The tracker's target in the station's units (0 when none). */
+static void trk_unit(const Trk *k, int *x, int *y)
+{
+	*x = k->ready ? (int)(k->t.x * UH_ZONE_UNIT / (float)k->ww + 0.5f) : 0;
+	*y = k->ready ? (int)(k->t.y * UH_ZONE_UNIT / (float)k->wh + 0.5f) : 0;
+}
+
+static void trk_publish(Trk *k, int mode)
+{
+	int x, y;
+	trk_unit(k, &x, &y);
+	pthread_mutex_lock(&g_lock);
+	g_st.trk = k->ready ? k->t.state : 0;
+	g_st.trk_x = x;
+	g_st.trk_y = y;
+	g_st.trk_q = k->ready ? (int)(k->t.score_now * 100.0f) : 0;
+	g_st.trk_cpu = k->cpu;
+	g_st.trk_fps = k->fps;
+	snprintf(g_st.trk_mode, sizeof(g_st.trk_mode), "%s", mode == 1 ? "w" : mode == 2 ? "m" : "");
+	snprintf(g_st.trk_err, sizeof(g_st.trk_err), "%s", k->err);
+	pthread_mutex_unlock(&g_lock);
+}
+
+/* One line to the agent (it passes it to the pilot's station at once). */
+static void trk_report(Trk *k)
+{
+	char line[80];
+	struct sockaddr_in to;
+	int have, s, x, y, n;
+	pthread_mutex_lock(&g_lock);
+	have = g_reply_set;
+	to = g_reply;
+	s = g_udp_sock;
+	pthread_mutex_unlock(&g_lock);
+	if (!have || s < 0)
+		return;
+	trk_unit(k, &x, &y);
+	n = uh_zone_track_report(line, sizeof(line), k->ready ? k->t.state : 0, x, y,
+		k->ready ? (int)(k->t.score_now * 100.0f) : 0, ++k->seq);
+	if (n > 0)
+		(void)sendto(s, line, (size_t)n, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof(to));
+}
+
+static void trk_release(Trk *k, int forget_target)
+{
+	if (k->ready)
+		uh_track_release(&k->t);
+	k->out_since = 0;
+	if (forget_target) {
+		pthread_mutex_lock(&g_lock);
+		g_target.known = 0;
+		g_st.target = 0;
+		pthread_mutex_unlock(&g_lock);
+	}
+}
+
+/* Where port1's picture can be read (the buffer's own mapping first, uh_zone_planes); *map to be unmapped after. */
+static int frame_planes(Port *p, const ZoneFrameData *fr, const uint8_t **y, const uint8_t **uv, uint32_t *ys,
+	uint32_t *uvs, void **map, uint32_t *map_len)
+{
+	UhZonePlanes pl;
+	int how;
+	*ys = fr->u32Stride[0] ? fr->u32Stride[0] : fr->u16Width;
+	*uvs = fr->u32Stride[1] ? fr->u32Stride[1] : *ys;
+	*map = NULL;
+	if (fr->u16Width < 2 || fr->u16Height < 2)
+		return -1;
+	how = uh_zone_planes(fr->pVirAddr[0], fr->pVirAddr[1], fr->phyAddr[0], fr->phyAddr[1], fr->u32BufSize, *ys,
+		*uvs, fr->u16Height, &pl);
+	if (how < 0)
+		return -1;
+	if (how == 0) {
+		*y = pl.y;
+		*uv = pl.uv;
+		if (p->flush_fn) {  /* the buffer's mapping may be cached: see what the scaler wrote, not old lines */
+			p->flush_fn((void *)(uintptr_t)pl.y, pl.ylen);
+			p->flush_fn((void *)(uintptr_t)pl.uv, pl.uvlen);
+		}
+		return 0;
+	}
+	if (p->mmap_fn(pl.map_phys, pl.map_len, map, 0) != 0 || !*map) {
+		*map = NULL;
+		return -1;
+	}
+	*map_len = pl.map_len;
+	*y = (const uint8_t *)*map + pl.y_off;
+	*uv = (const uint8_t *)*map + pl.uv_off;
+	return 0;
+}
+
+/* mux: does this frame carry the whole field or the window's crop? Compared with what each looks like now (from the
+ * last whole field); unsure = as asked one frame before (the crop applies to the next frame). */
+static int trk_kind(Trk *k, const uint8_t *y, uint32_t w, uint32_t h, uint32_t ys)
+{
+	int16_t sig[UH_TRACK_SIG], sw[UH_TRACK_SIG], sc[UH_TRACK_SIG];
+	int guess = k->asked[1];
+	float aw, ac;
+	if (k->boot < 3 || !k->have_whole)
+		return guess;
+	uh_track_signature(y, (int)w, (int)h, (int)ys, sig);
+	uh_track_signature(k->work, k->ww, k->wh, k->ww, sw);
+	{
+		/* the asked crop as the last whole field shows it */
+		int cx = (int)((uint64_t)k->last_crop.x * (uint32_t)k->ww / g_in_w);
+		int cy = (int)((uint64_t)k->last_crop.y * (uint32_t)k->wh / g_in_h);
+		int cw = (int)((uint64_t)k->last_crop.w * (uint32_t)k->ww / g_in_w);
+		int ch = (int)((uint64_t)k->last_crop.h * (uint32_t)k->wh / g_in_h);
+		static uint8_t small[64 * 36];
+		if (cw < 8 || ch < 8)
+			return guess;
+		if (cx + cw > k->ww)
+			cw = k->ww - cx;
+		if (cy + ch > k->wh)
+			ch = k->wh - cy;
+		uh_track_resample(k->work, k->ww, cx, cy, cw, ch, small, 64, 36);
+		uh_track_signature(small, 64, 36, 64, sc);
+	}
+	aw = uh_track_signature_alike(sig, sw);
+	ac = uh_track_signature_alike(sig, sc);
+	if (aw - ac >= 0.15f && aw >= 0.5f)
+		return TRK_WHOLE;
+	if (ac - aw >= 0.15f && ac >= 0.5f)
+		return TRK_CROP;
+	return guess;
+}
+
+/* A whole-field frame: kept (armed), the click captured, the target followed. Returns 1 when tracked. */
+static int trk_frame(Trk *k, Port *p, const ZoneFrameData *fr, uint64_t now, int keep, UhZoneTrackCmd *lock,
+	int *lock_pending)
+{
+	const uint8_t *y, *uv;
+	uint32_t ys, uvs, map_len = 0;
+	void *map = NULL;
+	uint64_t c0;
+	int active = k->t.state != UH_TRACK_NONE, tracked = 0;
+
+	if (!trk_ready(k))
+		return 0;
+	/* the CPU budget: UH_ZONE_TRK_BUDGET_PCT % of the time since, at most 60 ms saved up; a capture always runs */
+	if (k->tok_at)
+		k->tokens += (double)(now - k->tok_at) * UH_ZONE_TRK_BUDGET_PCT / 100.0;
+	k->tok_at = now;
+	if (k->tokens > 60000.0)
+		k->tokens = 60000.0;
+	if (k->tokens < 0 && !*lock_pending)
+		return 0;
+	c0 = cpu_us();
+	if (frame_planes(p, fr, &y, &uv, &ys, &uvs, &map, &map_len) != 0)
+		return 0;
+	uh_track_resample(y, (int)ys, 0, 0, fr->u16Width, fr->u16Height, k->work, k->ww, k->wh);
+	if (map)
+		p->munmap_fn(map, map_len);
+	k->have_whole = 1;
+	if (keep || active || *lock_pending)
+		uh_track_ring_push(&k->ring, k->work, k->ww, now);
+	if (*lock_pending) {
+		float x = (float)lock->x * (float)k->ww / UH_ZONE_UNIT, yy = (float)lock->y * (float)k->wh / UH_ZONE_UNIT;
+		int from = uh_track_ring_find(&k->ring, now - (uint64_t)lock->age_ms * 1000u);
+		int s = from >= 0 ? uh_track_lock_past(&k->t, &k->ring, from, x, yy, UH_ZONE_TRK_STEPS) : -1;
+		*lock_pending = 0;
+		k->out_since = 0;
+		snprintf(k->err, sizeof(k->err), "%s", s < 0 ? "flat" : "");
+		if (s < 0)
+			uh_track_release(&k->t);
+		fprintf(stderr, "[uh_zone] capture at %d,%d (%d ms ago, %d frames back): %s\n", lock->x, lock->y,
+			lock->age_ms, from >= 0 ? k->ring.count - 1 - from : -1, s < 0 ? "nothing to follow" : "held");
+		tracked = 1;
+	} else if (active) {
+		uh_track_frame(&k->t, k->work, k->ww);
+		(void)uh_track_step(&k->t);
+		tracked = 1;
+	}
+	if (tracked) {
+		uint64_t spent = cpu_us() - c0;
+		k->tokens -= (double)spent;
+		k->cpu_sum += spent;
+		k->steps++;
+		/* out of the frame UH_TRACK_OUT_MS = released (owner 2026-12-11), here too: the link may be gone */
+		if (k->t.state == UH_TRACK_OUT) {
+			if (!k->out_since)
+				k->out_since = now;
+			else if (now - k->out_since >= (uint64_t)UH_TRACK_OUT_MS * 1000u) {
+				fprintf(stderr, "[uh_zone] target out of the frame %d ms: released\n", UH_TRACK_OUT_MS);
+				trk_release(k, 1);
+			}
+		} else {
+			k->out_since = 0;
+		}
+		trk_report(k);
+	}
+	return tracked;
+}
+
+static void trk_stats(Trk *k, uint64_t now, int mode)
+{
+	if (!k->stat_from)
+		k->stat_from = now;
+	if (now - k->stat_from >= 1000000u) {
+		k->cpu = (double)k->cpu_sum * 100.0 / (double)(now - k->stat_from);
+		k->fps = k->steps * 1e6 / (double)(now - k->stat_from);
+		k->cpu_sum = 0;
+		k->steps = 0;
+		k->stat_from = now;
+		trk_publish(k, mode);
+	}
+}
+
 static void *worker(void *arg)
 {
 	Port port = { .fd = -1 };
 	Overlay ov = { .fmt = UH_ZONE_FMT_RGB565 };
+	Trk trk;
 	uint64_t last = now_us(), last_compose = 0, stat_from = last, cpu_from = cpu_us();
 	unsigned fps_count = 0, pics = 0, pic_err = 0;
 	double fps = 0, cpu = 0;
@@ -501,18 +771,25 @@ static void *worker(void *arg)
 	UhZoneSettings failed_set = {0};
 	UhZRect size_want = {0, 0, 0, 0};  /* the size asked for that is not made yet, since size_since */
 	int scale_up = access(UH_ZONE_SCALE_UP_FLAG, F_OK) == 0;
+	int trk_off = access(UH_ZONE_TRK_OFF_FLAG, F_OK) == 0;
+	UhZoneTrackCmd lock = {0};
+	int lock_pending = 0;
 	(void)arg;
+
+	memset(&trk, 0, sizeof(trk));
+	if (trk_off)
+		fprintf(stderr, "[uh_zone] tracker off (%s)\n", UH_ZONE_TRK_OFF_FLAG);
 
 	while (g_run) {
 		UhZoneSettings set;
 		UhZoneTarget tgt;
-		int yield, tx, ty, usb_shown;
+		int yield, tx, ty, usb_shown, armed, release, mode, active;
 		uint64_t now = now_us();
 		uint32_t dt = (uint32_t)(now - last), ux, uy, uw, uh;
 		const char *why = NULL;
-		UhZRect size, win, crop_now;
-		uint32_t sub_x, sub_y, sub_w, sub_h;
-		int zoom_now, native;
+		UhZRect size, win, crop_now = {0, 0, 0, 0};
+		uint32_t sub_x = 0, sub_y = 0, sub_w = 0, sub_h = 0;
+		int zoom_now = 0, native = 0;
 		last = now;
 
 		save_settled(0);
@@ -520,7 +797,23 @@ static void *worker(void *arg)
 		set = g_st.set;
 		tgt = g_target;
 		yield = g_yield;
+		armed = now < g_arm_until;
+		release = g_cmd_release;
+		g_cmd_release = 0;
+		if (g_cmd_lock_pending) {
+			lock = g_cmd_lock;
+			lock_pending = 1;
+			g_cmd_lock_pending = 0;
+		}
 		pthread_mutex_unlock(&g_lock);
+		if (trk_off)
+			lock_pending = armed = 0;
+		if (release) {
+			lock_pending = 0;
+			trk_release(&trk, 0);
+			trk.err[0] = '\0';
+		}
+		active = trk.ready && trk.t.state != UH_TRACK_NONE;
 
 		if (!set.enabled)
 			failed = 0;
@@ -536,21 +829,53 @@ static void *worker(void *arg)
 			why = "usb-swap";
 		else if (yield)
 			why = "usb-priority";
-		else if (!tgt.known)
+		else if (!tgt.known && !active && !lock_pending)
 			why = "no-target";
 		else if (failed)
 			why = "no-picture";
-		if (why) {
+
+		/* what port1 is for now: 0 nothing, 1 the tracker alone (whole field), 2 window + tracker, 3 the window alone */
+		{
+			int trk_wanted = !trk_off && (armed || lock_pending || active);
+			int port1_free = g_in_w && g_in_h && !uh_pip_port1_wanted();
+			if (!why)
+				mode = trk_wanted ? 2 : 3;
+			else
+				mode = trk_wanted && port1_free ? 1 : 0;
+			if (trk_wanted && !port1_free) {
+				snprintf(trk.err, sizeof(trk.err), "%s", uh_pip_port1_wanted() ? "usb-swap" : "no-input");
+				if (active || lock_pending) {  /* blind: the station follows the target itself meanwhile */
+					trk_release(&trk, 0);
+					lock_pending = 0;
+				}
+			} else if (!strcmp(trk.err, "usb-swap") || !strcmp(trk.err, "no-input")) {
+				trk.err[0] = '\0';
+			}
+		}
+		if (mode != 2)
+			trk.boot = 0;
+		if (mode == 0) {
 			up = 0;
 			stand_down(&port, &ov);
 			set_inactive(why);
 			cur16_x = cur16_y = -1;
+			trk.have_whole = 0;
+			trk_publish(&trk, 0);
 			usleep(100000);
 			continue;
 		}
+		if (mode == 1)
+			set_inactive(why);
 
-		/* where the target is now, eased */
-		uh_zone_target_now(&tgt, now, &tx, &ty);
+		/* where the window's crop goes: the camera's own target when it holds one, else the station's */
+		if (active) {
+			trk_unit(&trk, &tx, &ty);
+		} else if (tgt.known) {
+			uh_zone_target_now(&tgt, now, &tx, &ty);
+		} else {
+			tx = lock_pending ? lock.x : UH_ZONE_UNIT / 2;
+			ty = lock_pending ? lock.y : UH_ZONE_UNIT / 2;
+		}
 		if (cur16_x < 0) {
 			cur16_x = tx * 16;
 			cur16_y = ty * 16;
@@ -565,27 +890,46 @@ static void *worker(void *arg)
 		/* A new size means port1 and the overlay made again. The owner's camera died (MMU faults) right after
 		 * several quick resizes: while the size keeps changing the window stays as it is, the new one is made once,
 		 * after it stood UH_ZONE_RESIZE_SETTLE_MS. */
-		if (ov.shown && (size.w != ov.rect.w || size.h != ov.rect.h)) {
+		if (port.enabled && (size.w != port.w || size.h != port.h) && mode != 1) {
 			if (size.w != size_want.w || size.h != size_want.h) {
 				size_want = size;
 				size_since = now;
 			}
 			if (now - size_since < (uint64_t)UH_ZONE_RESIZE_SETTLE_MS * 1000u) {
-				size.w = ov.rect.w;
-				size.h = ov.rect.h;
+				size.w = port.w;
+				size.h = port.h;
 			}
 		}
 		win = uh_zone_window_at(g_fw, g_fh, size, set.place, set.wx, set.wy);
 
-		why = port_open(&port, win.w, win.h);
+		/* port1's size: the window's (also for the tracker alone while the zone is on: no new port at a capture) */
+		{
+			uint32_t pw = win.w, ph = win.h;
+			if (mode == 1 && (!set.enabled || !pw || !ph)) {
+				pw = UH_ZONE_TRK_WHOLE_W;
+				ph = (uint32_t)((uint64_t)UH_ZONE_TRK_WHOLE_W * g_in_h / g_in_w) & ~1u;
+			} else if (mode == 1 && port.enabled && port.w && port.h &&
+				   (port.w != pw || port.h != ph) && now - size_since < (uint64_t)UH_ZONE_RESIZE_SETTLE_MS * 1000u) {
+				pw = port.w;
+				ph = port.h;
+			}
+			why = port_open(&port, pw, ph);
+		}
 		if (why) {
 			up = 0;
 			stand_down(&port, &ov);
 			set_inactive(why);
+			snprintf(trk.err, sizeof(trk.err), "%s", why);
+			trk_publish(&trk, 0);
 			usleep(500000);
 			continue;
 		}
-		if (overlay_at(&ov, win) != 0) {
+		if (mode == 1) {
+			roi_off();
+			port0_reset();
+			overlay_off(&ov);
+			up = 0;
+		} else if (overlay_at(&ov, win) != 0) {
 			up = 0;
 			stand_down(&port, &ov);
 			set_inactive("overlay");
@@ -597,21 +941,16 @@ static void *worker(void *arg)
 		{
 			uint32_t cx = (uint32_t)((uint64_t)(cur16_x / 16) * g_in_w / UH_ZONE_UNIT);
 			uint32_t cy = (uint32_t)((uint64_t)(cur16_y / 16) * g_in_h / UH_ZONE_UNIT);
-			if (!set.swap) {
-				UhZoneCrop c = uh_zone_crop(g_in_w, g_in_h, cx, cy, set.zoom, win.w, win.h, scale_up);
-				port0_reset();
-				port_crop(&port, c.hw);
-				sub_x = c.sub_x;
-				sub_y = c.sub_y;
-				sub_w = c.sub_w;
-				sub_h = c.sub_h;
-				crop_now = c.want;
-				zoom_now = set.zoom;
-				native = uh_zone_native_zoom(g_in_w, win.w);
-				roi_set(uh_zone_roi_rect(win, g_fw, g_fh), set.roi);
-			} else {
+			UhZRect all = {0, 0, g_in_w, g_in_h};
+			int ask_whole = mode == 1;
+			if (mode == 2) {
+				/* the whole field every other frame (three in a row at the start, so its look is known) */
+				ask_whole = trk.boot < 3 || !trk.asked[0];
+				if (trk.boot < 3)
+					trk.boot++;
+			}
+			if (mode != 1 && set.swap) {
 				UhZoneCrop c0 = uh_zone_crop(g_in_w, g_in_h, cx, cy, set.zoom, g_fw, g_fh, scale_up);
-				UhZRect all = {0, 0, g_in_w, g_in_h};
 				port0_crop(c0.hw);
 				port_crop(&port, all);
 				sub_x = sub_y = 0;
@@ -621,10 +960,31 @@ static void *worker(void *arg)
 				zoom_now = c0.hw.w ? (int)((uint64_t)g_in_w * 10 / c0.hw.w) : 0;
 				native = uh_zone_native_zoom(g_in_w, g_fw);
 				roi_off();
+				ask_whole = mode == 2;  /* (swapped: port1 shows the whole field anyway) */
+			} else if (mode != 1) {
+				UhZoneCrop c = uh_zone_crop(g_in_w, g_in_h, cx, cy, set.zoom, win.w, win.h, scale_up);
+				port0_reset();
+				port_crop(&port, ask_whole ? all : c.hw);
+				if (!ask_whole)
+					trk.last_crop = c.hw;
+				sub_x = c.sub_x;
+				sub_y = c.sub_y;
+				sub_w = c.sub_w;
+				sub_h = c.sub_h;
+				crop_now = c.want;
+				zoom_now = set.zoom;
+				native = uh_zone_native_zoom(g_in_w, win.w);
+				roi_set(uh_zone_roi_rect(win, g_fw, g_fh), set.roi);
+			} else {
+				port_crop(&port, all);
 			}
+			trk.asked[2] = trk.asked[1];
+			trk.asked[1] = trk.asked[0];
+			trk.asked[0] = ask_whole;
 		}
 
-		/* a picture from port1: drained every frame, drawn as often as the stream takes frames */
+		/* a picture from port1: drained every frame; the window's drawn as often as the stream takes frames, the
+		 * whole field's tracked */
 		{
 			ZoneBufInfo buf;
 			MI_S32 handle = 0;
@@ -647,17 +1007,36 @@ static void *worker(void *arg)
 				}
 			}
 			now = now_us();
-			if (!up) {
+			if (!up && mode != 1) {
 				up = 1;
 				drawn_us = now;
 			}
 			if (got) {
+				int kind = mode == 1 ? TRK_WHOLE : mode == 3 ? TRK_CROP : TRK_CROP;
+				if (buf.eBufType == ZONE_BUFDATA_FRAME && mode == 2) {
+					if (set.swap) {
+						kind = TRK_WHOLE;  /* swapped: port1 always shows the whole field; it is drawn too */
+					} else {
+						const uint8_t *yp, *uvp;
+						uint32_t ys, uvs, ml = 0;
+						void *mp = NULL;
+						kind = trk.asked[1];
+						if (frame_planes(&port, &buf.stFrameData, &yp, &uvp, &ys, &uvs, &mp, &ml) == 0) {
+							kind = trk_kind(&trk, yp, buf.stFrameData.u16Width, buf.stFrameData.u16Height, ys);
+							if (mp)
+								port.munmap_fn(mp, ml);
+						}
+					}
+				}
+				if (buf.eBufType == ZONE_BUFDATA_FRAME && kind == TRK_WHOLE && mode != 3)
+					(void)trk_frame(&trk, &port, &buf.stFrameData, now, armed, &lock, &lock_pending);
 				rate = stream_fps ? stream_fps : UH_ZONE_FPS_MAX;
 				if (rate > UH_ZONE_FPS_MAX)
 					rate = UH_ZONE_FPS_MAX;
 				if (rate < 5)
 					rate = 5;
-				if (buf.eBufType == ZONE_BUFDATA_FRAME && now - last_compose + 2000u >= 1000000u / rate) {
+				if (mode != 1 && buf.eBufType == ZONE_BUFDATA_FRAME && (kind == TRK_CROP || set.swap) &&
+					now - last_compose + 2000u >= 1000000u / rate) {
 					last_compose = now;
 					if (compose(&port, &ov, &buf.stFrameData, sub_x, sub_y, sub_w, sub_h) == 0) {
 						fps_count++;
@@ -669,7 +1048,8 @@ static void *worker(void *arg)
 				}
 				port.put_buf(handle);
 			}
-			if (now - drawn_us >= (uint64_t)UH_ZONE_NO_PICTURE_MS * 1000u) {
+			trk_stats(&trk, now, mode == 1 ? 1 : mode == 2 ? 2 : 0);
+			if (mode != 1 && now - drawn_us >= (uint64_t)UH_ZONE_NO_PICTURE_MS * 1000u) {
 				/* no picture drawn for so long (frames not readable, or none come): no black window over the
 				 * video; the station shows its own. Tried again when the pilot changes a setting. */
 				fprintf(stderr, "[uh_zone] no picture for %u ms (%u drawn, %u not): window off\n",
@@ -685,7 +1065,7 @@ static void *worker(void *arg)
 				pthread_mutex_unlock(&g_lock);
 				continue;
 			}
-			if (!got)
+			if (!got || mode == 1)
 				continue;
 		}
 		if (now - stat_from >= 2000000u) {
@@ -716,6 +1096,11 @@ static void *worker(void *arg)
 	stand_down(&port, &ov);
 	set_inactive("");
 	save_settled(1);
+	if (trk.ready) {
+		uh_track_free(&trk.t);
+		uh_track_ring_free(&trk.ring);
+		free(trk.work);
+	}
 	if (port.lib)
 		dlclose(port.lib);
 	return NULL;
@@ -726,7 +1111,25 @@ static void *worker(void *arg)
 static int take_query(const char *query, char *err, size_t errlen)
 {
 	uint64_t now = now_us();
-	int changed = uh_zone_apply_query(query, &g_st.set, &g_target, now, err, errlen);
+	UhZoneTrackCmd cmd;
+	char rest[256];
+	int changed, tk = uh_zone_track_split(query, &cmd, rest, sizeof(rest), err, errlen);
+	if (tk < 0)
+		return -1;
+	if (tk > 0) {
+		if (cmd.arm)
+			g_arm_until = now + (uint64_t)UH_ZONE_ARM_MS * 1000u;
+		if (cmd.release) {
+			g_cmd_release = 1;
+			g_cmd_lock_pending = 0;
+		}
+		if (cmd.lock) {
+			g_cmd_lock = cmd;
+			g_cmd_lock_pending = 1;
+			g_cmd_release = 0;
+		}
+	}
+	changed = uh_zone_apply_query(rest, &g_st.set, &g_target, now, err, errlen);
 	/* Not written here: a dragged slider sends many queries a second, and each write of /etc (the flash's jffs2
 	 * overlay) cost the camera's CPU (its garbage collector) right while the window was being resized. The worker
 	 * writes them once they stood UH_ZONE_SAVE_SETTLE_MS (save_settled). */
@@ -779,6 +1182,9 @@ static void *udp_loop(void *arg)
 		return NULL;
 	}
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	pthread_mutex_lock(&g_lock);
+	g_udp_sock = s;
+	pthread_mutex_unlock(&g_lock);
 	while (g_run) {
 		char buf[200], err[64];
 		struct sockaddr_in from;
@@ -793,8 +1199,14 @@ static void *udp_loop(void *arg)
 			buf[--n] = '\0';
 		pthread_mutex_lock(&g_lock);
 		(void)take_query(buf, err, sizeof(err));
+		g_reply = from;  /* the agent: the camera's tracker answers it (uh_zone_track_report) */
+		g_reply_set = 1;
 		pthread_mutex_unlock(&g_lock);
 	}
+	pthread_mutex_lock(&g_lock);
+	g_udp_sock = -1;
+	g_reply_set = 0;
+	pthread_mutex_unlock(&g_lock);
 	close(s);
 	return NULL;
 }

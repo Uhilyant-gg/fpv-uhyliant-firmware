@@ -225,25 +225,110 @@ static void json_safe(char *out, size_t n, const char *in)
 
 int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st)
 {
-	char error[sizeof(st->error)], fmt[sizeof(st->fmt)];
+	char error[sizeof(st->error)], fmt[sizeof(st->fmt)], tmode[sizeof(st->trk_mode)], terr[sizeof(st->trk_err)];
 	int len;
 
 	json_safe(error, sizeof(error), st->error);
 	json_safe(fmt, sizeof(fmt), st->fmt);
+	json_safe(tmode, sizeof(tmode), st->trk_mode);
+	json_safe(terr, sizeof(terr), st->trk_err);
 	len = snprintf(buf, n,
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"zoom\":%d,\"place\":\"%s\",\"wx\":%d,\"wy\":%d,"
 		"\"roi\":%d,\"active\":%s,\"target\":%s,\"usb\":%s,\"fps\":%.1f,\"cpu\":%.1f,"
 		"\"win\":[%u,%u,%u,%u],\"frame\":[%u,%u],\"in\":[%u,%u],\"native\":%d,\"zoomNow\":%d,"
-		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"roiOn\":%s,\"error\":\"%s\"}",
+		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"roiOn\":%s,\"error\":\"%s\","
+		"\"trk\":{\"s\":%d,\"x\":%d,\"y\":%d,\"q\":%d,\"cpu\":%.1f,\"fps\":%.1f,\"m\":\"%s\",\"e\":\"%s\"}}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size, st->set.zoom,
 		uh_zone_place_name(st->set.place), st->set.wx, st->set.wy, st->set.roi, st->active ? "true" : "false",
 		st->target ? "true" : "false", st->usb_shown ? "true" : "false", st->fps, st->cpu, st->win.x, st->win.y,
 		st->win.w, st->win.h, st->frame_w, st->frame_h, st->in_w, st->in_h, st->native, st->zoom_now, st->crop.x,
 		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt,
-		st->roi_on ? "true" : "false", error);
+		st->roi_on ? "true" : "false", error, st->trk, st->trk_x, st->trk_y, st->trk_q, st->trk_cpu, st->trk_fps,
+		tmode, terr);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	return len;
+}
+
+int uh_zone_track_split(const char *query, UhZoneTrackCmd *cmd, char *rest, size_t restlen, char *err, size_t errlen)
+{
+	char buf[256];
+	char *save = NULL, *item;
+	size_t used = 0;
+	int any = 0, lock = 0, arm = 0, age = 0, x = -1, y = -1, off = 0;
+
+	memset(cmd, 0, sizeof(*cmd));
+	if (err && errlen)
+		err[0] = '\0';
+	if (rest && restlen)
+		rest[0] = '\0';
+	if (!query || !*query)
+		return 0;
+	if (strlen(query) >= sizeof(buf) || !rest || restlen < strlen(query) + 1) {
+		snprintf(err, errlen, "query too long");
+		return -1;
+	}
+	strcpy(buf, query);
+	for (item = strtok_r(buf, "&", &save); item; item = strtok_r(NULL, "&", &save)) {
+		char *eq = strchr(item, '=');
+		int bad = 0, keep = 1;
+		if (eq) {
+			*eq = '\0';
+			if (!strcmp(item, "lock")) {
+				bad = parse_flag(eq + 1, &lock);
+				keep = 0;
+				any = 1;
+			} else if (!strcmp(item, "arm")) {
+				bad = parse_flag(eq + 1, &arm);
+				keep = 0;
+				any = 1;
+			} else if (!strcmp(item, "age")) {
+				bad = parse_int(eq + 1, 0, 1000000, &age);
+				keep = 0;
+				any = 1;
+			} else if (!strcmp(item, "x")) {
+				if (parse_int(eq + 1, 0, UH_ZONE_UNIT, &x))
+					x = -1;
+			} else if (!strcmp(item, "y")) {
+				if (parse_int(eq + 1, 0, UH_ZONE_UNIT, &y))
+					y = -1;
+			} else if (!strcmp(item, "off")) {
+				if (parse_flag(eq + 1, &off))
+					off = 0;
+			}
+			if (bad) {
+				snprintf(err, errlen, "bad value for %.20s", item);
+				return -1;
+			}
+			*eq = '=';
+		}
+		if (keep) {
+			int k = snprintf(rest + used, restlen - used, "%s%s", used ? "&" : "", item);
+			if (k < 0 || (size_t)k >= restlen - used) {
+				snprintf(err, errlen, "query too long");
+				return -1;
+			}
+			used += (size_t)k;
+		}
+	}
+	if (lock && (x < 0 || y < 0)) {
+		snprintf(err, errlen, "lock without x, y");
+		return -1;
+	}
+	cmd->lock = lock;
+	cmd->arm = arm || lock;
+	cmd->release = off;
+	cmd->x = x;
+	cmd->y = y;
+	cmd->age_ms = age > UH_ZONE_AGE_MAX ? UH_ZONE_AGE_MAX : age;
+	return any || off;
+}
+
+int uh_zone_track_report(char *buf, size_t n, int state, int x, int y, int q, unsigned seq)
+{
+	int len = snprintf(buf, n, "trk s=%d x=%d y=%d q=%d n=%u", state, clampi(x, 0, UH_ZONE_UNIT),
+		clampi(y, 0, UH_ZONE_UNIT), clampi(q, -100, 100), seq);
+	return len < 0 || (size_t)len >= n ? -1 : len;
 }
 
 /* ── Geometry ────────────────────────────────────────────────────────────────────────────────────────────── */
