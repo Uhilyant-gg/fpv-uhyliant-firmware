@@ -328,6 +328,52 @@ static void test_resample_and_signature(void)
 	CHECK(uh_track_signature_alike(a, c) < 0.6f, "a crop is not the whole field: %.2f", uh_track_signature_alike(a, c));
 }
 
+/* The area average exactly as first written (64-bit bounds per pixel, a division per pixel): the fast one must give
+ * the same bytes (2026-12-15: the per-pixel 64-bit divisions made the tracker ×10 slower on the camera). */
+static void resample_reference(const uint8_t *src, int sstride, int cx, int cy, int cw, int ch, uint8_t *dst, int dw,
+	int dh)
+{
+	for (int y = 0; y < dh; y++) {
+		int sy0 = cy + (int)((int64_t)y * ch / dh), sy1 = cy + (int)((int64_t)(y + 1) * ch / dh);
+		if (sy1 <= sy0)
+			sy1 = sy0 + 1;
+		for (int x = 0; x < dw; x++) {
+			int sx0 = cx + (int)((int64_t)x * cw / dw), sx1 = cx + (int)((int64_t)(x + 1) * cw / dw);
+			uint32_t s = 0, n;
+			if (sx1 <= sx0)
+				sx1 = sx0 + 1;
+			for (int yy = sy0; yy < sy1; yy++)
+				for (int xx = sx0; xx < sx1; xx++)
+					s += src[(size_t)yy * (size_t)sstride + xx];
+			n = (uint32_t)((sy1 - sy0) * (sx1 - sx0));
+			dst[(size_t)y * (size_t)dw + x] = (uint8_t)((s + n / 2) / n);
+		}
+	}
+}
+
+static void test_resample_is_exact(void)
+{
+	static uint8_t src[1280 * 720], a[700 * 400], b[700 * 400];
+	static const int cases[][6] = {
+		{0, 0, 648, 364, 324, 182}, {0, 0, 384, 216, 324, 182}, {0, 0, 1280, 720, 324, 182},
+		{240, 140, 162, 91, 324, 182}, {0, 0, 300, 170, 324, 182}, {10, 20, 324, 182, 64, 36},
+		{0, 0, 1280, 720, 64, 36}, {0, 0, 1280, 720, 9, 5}, {3, 1, 640, 360, 648, 364}, {0, 0, 1280, 720, 700, 400},
+	};
+	for (int i = 0; i < 1280 * 720; i++) {
+		rng = rng * 1664525u + 1013904223u;
+		src[i] = (uint8_t)(i % 7 == 0 ? 255 : rng >> 24);  /* full-scale bytes too: the sums at their largest */
+	}
+	for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		const int *k = cases[c];
+		memset(a, 0, sizeof(a));
+		memset(b, 1, sizeof(b));
+		uh_track_resample(src, 1280, k[0], k[1], k[2], k[3], a, k[4], k[5]);
+		resample_reference(src, 1280, k[0], k[1], k[2], k[3], b, k[4], k[5]);
+		CHECK(!memcmp(a, b, (size_t)k[4] * (size_t)k[5]), "resample %dx%d -> %dx%d differs from the reference", k[2],
+			k[3], k[4], k[5]);
+	}
+}
+
 int main(void)
 {
 	make_ground(0);
@@ -337,6 +383,7 @@ int main(void)
 	test_lost_inside_the_frame_is_searched_for();
 	test_capture_on_the_frame_the_pilot_saw();
 	test_resample_and_signature();
+	test_resample_is_exact();
 	test_lamp_lit_wall_through_jolts();
 	free(ground);
 	if (failures) {

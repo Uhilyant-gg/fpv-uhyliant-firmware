@@ -58,6 +58,7 @@
 
 /* The texture is kept ×4 (band = 4·picture − its blur): the dark room's texture is about one grey level. */
 #define BAND_K 4
+#define NCC_LANES_MAX 4096  /* template size summed in 32-bit lanes (1020 · 2040 · 4096 / 4 < 2³¹) */
 
 typedef struct {
 	float across;   /* the match's error across its surest direction (working px) */
@@ -138,7 +139,7 @@ void uh_track_free(UhTrack *t)
 /* One box pass of width 2r+1 over n values (clamped at the ends), src → dst, both stride 1. */
 static void box_pass(const int32_t *src, int32_t *dst, int n, int r)
 {
-	int64_t s = 0;
+	int32_t s = 0;  /* sums of at most 5 values <= 4080 (4×4 pixel sums): 32 bits; no 64-bit division per value */
 	int d = 2 * r + 1;
 	for (int k = -r; k <= r; k++)
 		s += src[clampi(k, 0, n - 1)];
@@ -161,6 +162,13 @@ static void make_band(UhTrack *t, const uint8_t *gray, int stride)
 	for (int qy = 0; qy < qh; qy++)
 		for (int qx = 0; qx < qw; qx++) {
 			int32_t s = 0;
+			if (qy * 4 + 3 < h && qx * 4 + 3 < w) {  /* inside the frame: no clamping */
+				const uint8_t *row = gray + (size_t)(qy * 4) * (size_t)stride + qx * 4;
+				for (int dy = 0; dy < 4; dy++, row += stride)
+					s += row[0] + row[1] + row[2] + row[3];
+				q[qy * qw + qx] = s;
+				continue;
+			}
 			for (int dy = 0; dy < 4; dy++) {
 				const uint8_t *row = gray + (size_t)clampi(qy * 4 + dy, 0, h - 1) * (size_t)stride;
 				for (int dx = 0; dx < 4; dx++)
@@ -185,6 +193,14 @@ static void make_band(UhTrack *t, const uint8_t *gray, int stride)
 	/* enlarged ×4 (centres of the 4×4 blocks at 4i + 1.5) and taken from 4 × the picture */
 	{
 		int32_t *rowv = line;  /* one blurred row at full height position, qw values (×16 ×256) */
+		int16_t xa[UH_TRACK_W * 2], xb[UH_TRACK_W * 2], wxs[UH_TRACK_W * 2];  /* per column, the same every row */
+		for (int x = 0; x < w; x++) {
+			float fx = ((float)x - 1.5f) / 4.0f;
+			int x0 = (int)floorf(fx);
+			wxs[x] = (int16_t)(int)((fx - (float)x0) * 256.0f + 0.5f);
+			xa[x] = (int16_t)clampi(x0, 0, qw - 1);
+			xb[x] = (int16_t)clampi(x0 + 1, 0, qw - 1);
+		}
 		for (int y = 0; y < h; y++) {
 			float fy = ((float)y - 1.5f) / 4.0f;
 			int y0 = (int)floorf(fy);
@@ -195,13 +211,10 @@ static void make_band(UhTrack *t, const uint8_t *gray, int stride)
 			for (int x = 0; x < qw; x++)
 				rowv[x] = q[ya * qw + x] * (256 - wy) + q[yb * qw + x] * wy;
 			for (int x = 0; x < w; x++) {
-				float fx = ((float)x - 1.5f) / 4.0f;
-				int x0 = (int)floorf(fx);
-				int wx = (int)((fx - (float)x0) * 256.0f + 0.5f);
-				int xa = clampi(x0, 0, qw - 1), xb = clampi(x0 + 1, 0, qw - 1);
-				/* blur ×16 (block sums) ×65536 (weights) → the blur ×4 = /(16·65536/4) */
-				int64_t b = (int64_t)rowv[xa] * (256 - wx) + (int64_t)rowv[xb] * wx;
-				int32_t blur4 = (int32_t)((b + (1 << 17)) >> 18);
+				int wx = wxs[x];
+				/* blur ×16 (block sums) ×65536 (weights) → the blur ×4 = /(16·65536/4); at most 4080·65536 < 2³¹ */
+				int32_t b = rowv[xa[x]] * (256 - wx) + rowv[xb[x]] * wx;
+				int32_t blur4 = (b + (1 << 17)) >> 18;
 				dst[x] = (int16_t)(BAND_K * (int32_t)src[x] - blur4);
 			}
 		}
@@ -262,6 +275,17 @@ static int64_t dot16(const int16_t *a, const int16_t *b, int n)
 #endif
 }
 
+/* The normalised score of one place from its correlation and the region's integral images. */
+static float ncc_score(const int32_t *S, const int64_t *Q, int iw1, int x, int y, int tw, int th, int n, int64_t tn2,
+	int64_t corr)
+{
+	int64_t sum = (int64_t)S[(y + th) * iw1 + x + tw] - S[y * iw1 + x + tw] - S[(y + th) * iw1 + x] + S[y * iw1 + x];
+	int64_t sq = Q[(y + th) * iw1 + x + tw] - Q[y * iw1 + x + tw] - Q[(y + th) * iw1 + x] + Q[y * iw1 + x];
+	double var = (double)sq - (double)sum * (double)sum / n;
+	double norm = sqrt((var > 0 ? var : 0) * (double)tn2);
+	return norm > 1e-6 ? (float)((double)corr / norm) : 0.0f;
+}
+
 /* Score of a zero-mean template (tw × th, its Σt² = tn2) at every place in the region [x0, x1) × [y0, y1) of img
  * (iw wide) where it fits: out is (x1 − x0 − tw + 1) × (y1 − y0 − th + 1). */
 static void ncc(UhTrack *t, const int16_t *img, int iw, int x0, int y0, int x1, int y1, const int16_t *templ, int tw,
@@ -289,18 +313,57 @@ static void ncc(UhTrack *t, const int16_t *img, int iw, int x0, int y0, int x1, 
 			Q[(y + 1) * iw1 + x + 1] = Q[y * iw1 + x + 1] + rq;
 		}
 	}
-	for (int y = 0; y < sh; y++)
-		for (int x = 0; x < sw; x++) {
+	for (int y = 0; y < sh; y++) {
+		int x = 0;
+#ifdef UH_TRACK_NEON
+		/* four places at once: each template row loaded once, the picture row loaded once per 8 columns and
+		 * shifted (vext) for the four places; every place sums in its own 32-bit lanes, widened once:
+		 * |picture| ≤ 1020, |template| ≤ 2040, at most NCC_LANES_MAX / 4 products a lane → < 2³¹, so the sums are
+		 * exactly dot16's. The vector loads read up to 16 values from a place: only where the region has them. */
+		if (n <= NCC_LANES_MAX && tw >= 8)
+			for (; x + 3 < sw && x0 + x + (tw & ~7) + 8 <= iw; x += 4) {
+				int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+				int64_t c[4] = {0, 0, 0, 0};
+				for (int ty = 0; ty < th; ty++) {
+					const int16_t *ta = templ + ty * tw, *ib = img + (size_t)(y0 + y + ty) * (size_t)iw + x0 + x;
+					int i = 0;
+					int16x8_t b0 = vld1q_s16(ib);
+					for (; i + 8 <= tw; i += 8) {
+						int16x8_t va = vld1q_s16(ta + i), b1 = vld1q_s16(ib + i + 8);
+						int16x4_t tl = vget_low_s16(va), th4 = vget_high_s16(va);
+						int16x8_t s1 = vextq_s16(b0, b1, 1), s2 = vextq_s16(b0, b1, 2), s3 = vextq_s16(b0, b1, 3);
+						a0 = vmlal_s16(a0, tl, vget_low_s16(b0));
+						a0 = vmlal_s16(a0, th4, vget_high_s16(b0));
+						a1 = vmlal_s16(a1, tl, vget_low_s16(s1));
+						a1 = vmlal_s16(a1, th4, vget_high_s16(s1));
+						a2 = vmlal_s16(a2, tl, vget_low_s16(s2));
+						a2 = vmlal_s16(a2, th4, vget_high_s16(s2));
+						a3 = vmlal_s16(a3, tl, vget_low_s16(s3));
+						a3 = vmlal_s16(a3, th4, vget_high_s16(s3));
+						b0 = b1;
+					}
+					for (; i < tw; i++)
+						for (int k = 0; k < 4; k++)
+							c[k] += (int32_t)ta[i] * ib[i + k];
+				}
+				{
+					int64x2_t p0 = vpaddlq_s32(a0), p1 = vpaddlq_s32(a1), p2 = vpaddlq_s32(a2), p3 = vpaddlq_s32(a3);
+					c[0] += vgetq_lane_s64(p0, 0) + vgetq_lane_s64(p0, 1);
+					c[1] += vgetq_lane_s64(p1, 0) + vgetq_lane_s64(p1, 1);
+					c[2] += vgetq_lane_s64(p2, 0) + vgetq_lane_s64(p2, 1);
+					c[3] += vgetq_lane_s64(p3, 0) + vgetq_lane_s64(p3, 1);
+				}
+				for (int k = 0; k < 4; k++)
+					out[y * sw + x + k] = ncc_score(S, Q, iw1, x + k, y, tw, th, n, tn2, c[k]);
+			}
+#endif
+		for (; x < sw; x++) {
 			int64_t corr = 0;
 			for (int ty = 0; ty < th; ty++)
 				corr += dot16(templ + ty * tw, img + (size_t)(y0 + y + ty) * (size_t)iw + x0 + x, tw);
-			int64_t sum = (int64_t)S[(y + th) * iw1 + x + tw] - S[y * iw1 + x + tw] - S[(y + th) * iw1 + x] +
-				S[y * iw1 + x];
-			int64_t sq = Q[(y + th) * iw1 + x + tw] - Q[y * iw1 + x + tw] - Q[(y + th) * iw1 + x] + Q[y * iw1 + x];
-			double var = (double)sq - (double)sum * (double)sum / n;
-			double norm = sqrt((var > 0 ? var : 0) * (double)tn2);
-			out[y * sw + x] = norm > 1e-6 ? (float)((double)corr / norm) : 0.0f;
+			out[y * sw + x] = ncc_score(S, Q, iw1, x, y, tw, th, n, tn2, corr);
 		}
+	}
 	t->work += (uint64_t)sw * (uint64_t)sh * (uint64_t)n;
 }
 
@@ -1056,10 +1119,43 @@ int uh_track_lock_past(UhTrack *t, const UhTrackRing *r, int from, float x, floa
 	return s;
 }
 
+/* ⌈2²⁴/n⌉: uh_track_resample divides by n ≤ 64 with a multiply */
+static const uint32_t resample_recip[65] = {0, 16777216, 8388608, 5592406, 4194304, 3355444, 2796203, 2396746, 2097152, 1864136, 1677722, 1525202, 1398102, 1290556, 1198373, 1118482, 1048576, 986896, 932068, 883012, 838861, 798916, 762601, 729445, 699051, 671089, 645278, 621379, 599187, 578525, 559241, 541201, 524288, 508401, 493448, 479350, 466034, 453439, 441506, 430186, 419431, 409201, 399458, 390168, 381301, 372828, 364723, 356963, 349526, 342393, 335545, 328966, 322639, 316552, 310690, 305041, 299594, 294338, 289263, 284360, 279621, 275037, 270601, 266306, 262144};
+
 /* ── Resampling ────────────────────────────────────────────────────────────────────────────────────────────── */
 void uh_track_resample(const uint8_t *src, int sstride, int cx, int cy, int cw, int ch, uint8_t *dst, int dw, int dh)
 {
-	/* area average: each destination pixel the mean of its source rectangle (16.16 fixed point bounds) */
+	/* area average: each destination pixel the mean of its source rectangle. The column bounds once per call (no
+	 * 64-bit division per pixel: on the Cortex-A7 that is a library call, it made this ×10 slower). */
+	int bx[UH_TRACK_W * 2 + 1];
+	if (dw > 0 && dw <= UH_TRACK_W * 2) {
+		for (int x = 0; x <= dw; x++)
+			bx[x] = cx + (int)((int64_t)x * cw / dw);
+		for (int y = 0; y < dh; y++) {
+			int sy0 = cy + (int)((int64_t)y * ch / dh), sy1 = cy + (int)((int64_t)(y + 1) * ch / dh), rows;
+			const uint8_t *r0;
+			uint8_t *d = dst + (size_t)y * (size_t)dw;
+			if (sy1 <= sy0)
+				sy1 = sy0 + 1;
+			rows = sy1 - sy0;
+			r0 = src + (size_t)sy0 * (size_t)sstride;
+			for (int x = 0; x < dw; x++) {
+				int sx0 = bx[x], sx1 = bx[x + 1] > sx0 ? bx[x + 1] : sx0 + 1;
+				uint32_t s = 0, n = (uint32_t)(rows * (sx1 - sx0));
+				const uint8_t *row = r0;
+				for (int yy = 0; yy < rows; yy++, row += sstride)
+					for (int xx = sx0; xx < sx1; xx++)
+						s += row[xx];
+				/* (s + n/2)/n by a reciprocal (this build has no divide instruction): exact for n ≤ 64, as the
+				 * error of the 2⁻²⁴ reciprocal stays below 1/n for s ≤ 255·n (test_uh_track_core checks every s) */
+				if (n <= 64)
+					d[x] = (uint8_t)(((uint64_t)(s + n / 2) * resample_recip[n]) >> 24);
+				else
+					d[x] = (uint8_t)((s + n / 2) / n);
+			}
+		}
+		return;
+	}
 	for (int y = 0; y < dh; y++) {
 		int sy0 = cy + (int)((int64_t)y * ch / dh), sy1 = cy + (int)((int64_t)(y + 1) * ch / dh);
 		if (sy1 <= sy0)
