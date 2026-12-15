@@ -43,6 +43,17 @@ class UhwbwatchTest(unittest.TestCase):
         else:
             path.unlink(missing_ok=True)
 
+    def venc(self, fps="30.00"):
+        """The encoder's proc file (SigmaStar layout); fps None = no file."""
+        path = self.root / "mi_venc0"
+        if fps is None:
+            path.unlink(missing_ok=True)
+            return
+        path.write_text(
+            "  ChnId  Width Height  CODEC  Profile\n      0   1280    720   H265        0\n"
+            f"  ChnId  State  Fps_1s  kbps  Fps10s  kbps\n      0      1  {fps}  1065  {fps}  1070\n"
+        )
+
     def calls(self):
         path = self.root / "calls"
         return path.read_text().splitlines() if path.exists() else []
@@ -63,6 +74,7 @@ class UhwbwatchTest(unittest.TestCase):
             UHWB_INIT=str(self.root / "bin/S95waybeam"),
             UHWB_LOG=str(self.root / "waybeam.log"),
             UHWB_UPTIME=str(self.root / "uptime"),
+            UHWB_VENC=str(self.root / "mi_venc0"),
         )
         shell = os.environ.get("UHWG_SH", "sh").split()
         for _ in range(times):
@@ -144,6 +156,83 @@ class UhwbwatchTest(unittest.TestCase):
         (self.root / "run/uhwbwatch.off").touch()
         self.tick(5)
         self.assertEqual(self.starts(), [])
+
+    # --- the process lives, the encoder gives no frames ---
+
+    def test_frames_flowing_or_unknown_are_left_alone(self):
+        self.running()
+        self.venc("30.00")
+        self.tick(100)
+        self.venc(None)  # no proc file = no judgement
+        self.tick(100)
+        self.venc("abc")
+        self.tick(100)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.state()["frozen"], "0")
+
+    def test_no_frames_for_a_while_restarts_waybeam_with_its_log(self):
+        self.running()
+        self.venc("0.00")
+        self.tick(25 + 7)  # the processes' age 25 s, then 7 s of silence
+        self.assertEqual(self.starts(), [], "short of the limit")
+        self.tick()
+        self.assertEqual(self.starts(), ["start restart"])
+        log = "\n".join(self.calls())
+        self.assertIn("gives no frames", log)
+        self.assertIn("waybeam.log: Segmentation fault", log)
+        self.assertEqual(self.state()["frozen_restarts"], "1")
+        self.assertEqual(self.state()["restarts"], "1")
+
+    def test_the_first_frame_is_noted_once_with_the_uptime(self):
+        self.running()
+        self.uptime(23)
+        self.venc("0.00")
+        self.tick(2)
+        self.assertFalse((self.root / "run/uhboot").exists(), "no frames yet")
+        self.venc("29.97")
+        self.tick()
+        self.assertEqual((self.root / "run/uhboot").read_text(), "firstframe=23\n")
+        self.uptime(500)
+        self.tick(3)
+        self.assertEqual((self.root / "run/uhboot").read_text(), "firstframe=23\n", "once per boot")
+
+    def test_a_start_is_no_hang_and_a_blip_resets_the_count(self):
+        self.running()
+        self.venc("0.00")
+        self.tick(20)  # young processes: no count yet
+        self.assertEqual(self.starts(), [])
+        self.tick(12)  # old enough now, silent a few seconds, short of the limit
+        self.venc("30.00")  # frames came back: the silence count starts again
+        self.tick()
+        self.venc("0.00")
+        self.tick(7)
+        self.assertEqual(self.starts(), [])
+
+    def test_nothing_during_an_update_or_by_hand(self):
+        self.running()
+        self.venc("0.00")
+        self.tick(30)
+        self.running("sysupgrade")
+        self.tick(60)
+        self.assertEqual(self.starts(), [])
+        self.running("sysupgrade", on=False)
+        (self.root / "run/uhwbwatch.off").touch()
+        self.tick(60)
+        self.assertEqual(self.starts(), [])
+
+    def test_never_in_a_hurry_the_restarts_slow_down(self):
+        self.running()
+        self.venc("0.00")
+        stamps = []
+        for second in range(1, 700):
+            before = len(self.starts())
+            self.tick()
+            if len(self.starts()) > before:
+                stamps.append(second)
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        self.assertGreaterEqual(min(gaps), 8, gaps)
+        self.assertGreater(max(gaps), 100, "after three tries the pause is long")
+        self.assertLessEqual(len(stamps), 8)
 
 
 if __name__ == "__main__":

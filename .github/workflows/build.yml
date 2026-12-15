@@ -63,6 +63,13 @@ jobs:
           . ./openipc.lock
           curl -fsSL "https://raw.githubusercontent.com/$STATION_REPO/$AGENT_COMMIT/src/agent/uhagent.c" -o /tmp/uhagent.c
           cmp /tmp/uhagent.c uhyliant/package/uhagent/src/uhagent.c
+      - name: Agent pin is not behind the station's main (a notice, never a failure)
+        run: |
+          . ./openipc.lock
+          curl -fsSL "https://raw.githubusercontent.com/$STATION_REPO/main/src/agent/uhagent.c" -o /tmp/uhagent-main.c || exit 0
+          if ! cmp -s /tmp/uhagent-main.c uhyliant/package/uhagent/src/uhagent.c; then
+            echo "::notice::the station's agent has moved on since AGENT_COMMIT: run tools/sync_agent.py before the next image"
+          fi
       - name: No private key or password in the repository
         run: |
           ! grep -rIlE -- '-----BEGIN (OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----' --exclude-dir=.git .

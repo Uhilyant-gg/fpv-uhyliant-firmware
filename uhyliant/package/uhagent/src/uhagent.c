@@ -52,15 +52,22 @@
  *
  * Config, one key=value per line:
  *   key=<32 hex>  udp=5770  control=0|1|2   (2: off until the station's status request switches it on)
+ *   id=<16 hex>  name=<text>  keys=/tmp/uhagent.keys   (the starting station = the first pilot; other stations'
+ *                                                        key files: see struct slot)
  *   port=/dev/ttyS2  baud=115200  protocol=msp|mavlink|crsf   (the flight controller: read on request; written
  *                                                              only with control on and the MSP questions above)
  *   rc_port=/dev/ttyS3  rc_baud=420000  rc_protocol=crsf|msp|mavlink   (where the channels go when not as `port`'s
  *                         protocol on `port`: the flight controller's CRSF receiver input the boot scan found. The
  *                         agent never sets its speed (the scan did, and holds it): at another speed it gets nothing)
+ *   held=/tmp/uh-uart-boot   (the ports the boot scan holds open: their line settings are never touched)
+ *   heard=/tmp/uhagent.heard (the last signed status request, «at=<uptime s>», at most every HEARD_EVERY_MS: Uhiles'
+ *                             uhguard counts the station as there while it comes; empty = not written)
  *   failsafe=stop|hold|values  timeout_ms=500  hold_ms=3000  fs=1500,1500,1000,1500,...
  *   metrics=127.0.0.1:80  temp_cmd=ipcinfo --temp      (tests point them elsewhere)
  *   fec=0                     (spares in %, until the station asks otherwise)
  *   encoder=127.0.0.1:80      (the encoder's local HTTP API for type 3; empty = none)
+ *   zone=127.0.0.1:5771       (Uhiles' uh_zone fast path for type 6; default: the encoder's host, port 5771; empty
+ *                              = none)
  *   watch=0|1                 (1: watch the outgoing video even without spares, to count its bitrate)
  *   presets=/etc/uhpresets.conf  (where the station's video presets are kept on the camera; with encoder= only)
  *   fec_test=<udp port>  fec_to=<ipv4>:<port>   (tests only: the video comes to this port instead of being
@@ -90,6 +97,7 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <termios.h>
@@ -98,7 +106,7 @@
 
 #define VERSION 5
 #define METRICS_MAX 700 /* bytes of /metrics lines in one status answer */
-#define METRICS_OWN 64  /* room kept at the end for the agent's own lines (uh_cpu_busy_pct, uh_fps) */
+#define METRICS_OWN 200 /* room kept at the end for the agent's own lines (uh_cpu_busy_pct, uh_fps, uh_zone_fast, uh_roam, uh_boot, uh_lat) */
 #define ENC_PATH_MAX 64  /* bytes of an encoder request's path */
 #define ENC_BODY_MAX 600 /* bytes of the encoder's answer passed back */
 #define MAX_CH 16
@@ -122,12 +130,61 @@ static int baud = 115200, mavlink = 0, crsf = 0, udp_port = 5770, failsafe = FS_
 enum { RC_MSP, RC_MAVLINK, RC_CRSF };
 static char rc_path[128] = "";
 static int rc_baud = 0, rc_proto = RC_MSP, rc_proto_set = 0;
+/* The boot scan's list of the ports it holds open (see port_held). */
+static char held_path[128] = "/tmp/uh-uart-boot";
+/* The station is there (uhguard, Uhiles 0.2.21): the camera's uptime at the last signed status request. */
+static char heard_path[128] = "/tmp/uhagent.heard";
+/* boot=/tmp/uhboot: «firstframe=<uptime s>», written by the camera's uhwbwatch when the encoder first delivered frames
+ * (power-on → first frame; the line «uh_boot»). tape=/tmp/uhtape: the camera's numbers every 10 s, the last TAPE_LINES
+ * lines (RAM; uhlastlog copies them to the flash with the log: the «black box» of numbers). */
+static char boot_path[96] = "/tmp/uhboot";
+static char tape_path[96] = "/tmp/uhtape";
+#define TAPE_LINES 30
+#define HEARD_EVERY_MS 5000
 /* hold_ms: the pilot's «Тримати останні команди» (owner 2026-12-10: typed in seconds, 3 s recommended, ≤10 s); the
  * station also sends it in every status request (value 11), taken at once: no restart, in the air too. */
 #define HOLD_MAX_MS 10000
 static int timeout_ms = 500, hold_ms = 3000;
-static uint8_t key[KEY_LEN];
 static int have_key = 0;
+/* Stations of a group (owner 2026-12-11, «А»): ONE pilot steers the drone, the others only read its state. Every
+ * station has a slot with a key of its own: slot 0 is the one from the config (the station that started the agent),
+ * the others come as files in keys_dir (root only: a group station writes its key there over its own SSH login, the
+ * same login every group station has = the group membership). A reader's packets are tagged with its own key; it gets
+ * the status and, when it asks, the flight controller's data (the same pieces the pilot gets, tagged with its own
+ * key; its MSP questions are not taken: it hears the answers to the pilot's), nothing it sends changes the spares, the
+ * presets or the controls, its channels are never taken. The pilot changes only (a) when the pilot offers the drone to a reader
+ * (type 7) and that reader accepts within OFFER_MS (type 10): no gap, the new pilot already sends its channels, or
+ * (b) when a reader takes it (type 8) after the pilot has said NOTHING for TAKEOVER_MS: nobody can grab a drone
+ * whose pilot is alive. The failsafe in between is the pilot's own one, unchanged. */
+#define SLOT_MAX 8
+#define SLOT_ID 16
+#define SLOT_NAME 60
+#define TAKEOVER_MS 10000
+static int takeover_ms = TAKEOVER_MS; /* config takeover_ms= (tests; never below 1 s) */
+#define OFFER_MS 15000
+#define READER_SEEN_MS 10000
+#define SLOT_TEXT_MAX 512
+struct slot {
+    int used;
+    uint8_t key[KEY_LEN];
+    char id[SLOT_ID + 1];
+    char name[SLOT_NAME + 1]; /* percent-encoded: no spaces or control characters */
+    uint32_t last_seq;
+    uint8_t last_tag[MAC_LEN];
+    int64_t heard_ms;
+    /* The flight controller's data for this station (protocol v5; owner 2026-12-11: readers see the flight too): it
+     * asks in its status requests, the pieces go to the address of its last such request, tagged with its own key. */
+    int fc_want;
+    int64_t fc_want_ms;
+    struct sockaddr_storage fc_to;
+    socklen_t fc_tolen;
+};
+static struct slot slots[SLOT_MAX];
+static volatile int pilot = 0;
+static char keys_dir[128] = "/tmp/uhagent.keys";
+static int offer_to = -1;
+static int64_t offer_until = 0;
+static uint32_t pilot_changes = 0;
 static uint16_t fs_ch[MAX_CH];
 static int fs_count = 0;
 static int control = 0;
@@ -141,6 +198,13 @@ static char temp_cmd[128] = "ipcinfo --temp";
 static int fec_pct = 0, fec_test_port = 0;
 static char enc_host[64] = "";
 static int enc_port = 80, watch_always = 0;
+/* «Зона» (type 6, owner 2026-12-10): the station's target every video frame, passed at once to Uhiles' uh_zone on
+ * UDP (the same query text its HTTP API takes, one per datagram). Its own sequence (never the controls' one: a target
+ * that overtakes a control frame on the way must not make that frame «old»); an older or repeated one is dropped. */
+static char zone_host[64] = "";
+static int zone_port = 5771, zone_set = 0, zone_sock = -1;
+static struct sockaddr_in zone_to;
+static uint32_t zone_seq = 0, zone_fwd = 0, zone_old = 0;
 /* Our own firmware: the IR-cut filter's two GPIO pins (config ircut=P1,P2, from the station). None given: the camera's
  * own (`uhircut`, firmware v0.2.8: U-Boot uh_ircut or the board's pins), asked at the first «night on/off».
  * -1 = still unknown: «night on/off» answers 404. Night mode is manual only (owner, 2026-12-09). IR LEDs: only when
@@ -166,10 +230,8 @@ static int fec_to_port = 0;
 
 static uint16_t ch[MAX_CH];
 static int ch_count = 0;
-static uint32_t last_seq = 0;
 static int64_t last_frame_ms = -1;
 static uint32_t frames = 0, rejected = 0, sent = 0, copies = 0;
-static uint8_t last_tag[MAC_LEN];
 static uint8_t mav_seq = 0;
 
 static int64_t now_ms(void) {
@@ -189,6 +251,36 @@ static int hexval(char c) {
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+static int parse_key(const char *v, uint8_t *out) {
+    if (strlen(v) != KEY_LEN * 2) return 0;
+    for (int i = 0; i < KEY_LEN; i++) {
+        int a = hexval(v[2 * i]), b = hexval(v[2 * i + 1]);
+        if (a < 0 || b < 0) return 0;
+        out[i] = (uint8_t)(a * 16 + b);
+    }
+    return 1;
+}
+
+/* A station's id: up to 16 hex digits (camera_agent.owner_of), anything else dropped. */
+static void slot_id(char *out, const char *v) {
+    int n = 0;
+    for (; *v && n < SLOT_ID; v++)
+        if (hexval(*v) >= 0) out[n++] = (char)tolower((unsigned char)*v);
+    out[n] = 0;
+}
+
+/* A station's name as the station wrote it (UTF-8), kept percent-encoded so a status line stays one word. */
+static void slot_name(char *out, const char *v) {
+    static const char hex[] = "0123456789ABCDEF";
+    int n = 0;
+    for (const unsigned char *c = (const unsigned char *)v; *c && n + 3 <= SLOT_NAME; c++) {
+        if (*c <= ' ' || *c == '%' || *c == 0x7f) {
+            out[n++] = '%'; out[n++] = hex[*c >> 4]; out[n++] = hex[*c & 15];
+        } else out[n++] = (char)*c;
+    }
+    out[n] = 0;
 }
 
 static void load_config(const char *path) {
@@ -222,6 +314,12 @@ static void load_config(const char *path) {
             if (colon) { *colon = 0; enc_port = atoi(colon + 1); }
             snprintf(enc_host, sizeof enc_host, "%s", v);
         }
+        else if (!strcmp(line, "zone")) {
+            char *colon = strrchr(v, ':');
+            if (colon) { *colon = 0; zone_port = atoi(colon + 1); }
+            snprintf(zone_host, sizeof zone_host, "%s", v);
+            zone_set = 1;
+        }
         else if (!strcmp(line, "presets")) snprintf(vp_path_conf, sizeof vp_path_conf, "%s", v);
         else if (!strcmp(line, "auto_good")) snprintf(au_good_path, sizeof au_good_path, "%s", v);
         else if (!strcmp(line, "encfloor")) snprintf(floor_path, sizeof floor_path, "%s", v);
@@ -240,6 +338,10 @@ static void load_config(const char *path) {
         else if (!strcmp(line, "baud")) baud = atoi(v);
         else if (!strcmp(line, "rc_port")) snprintf(rc_path, sizeof rc_path, "%s", v);
         else if (!strcmp(line, "rc_baud")) rc_baud = atoi(v);
+        else if (!strcmp(line, "held")) snprintf(held_path, sizeof held_path, "%s", v);
+        else if (!strcmp(line, "heard")) snprintf(heard_path, sizeof heard_path, "%s", v);
+        else if (!strcmp(line, "boot")) snprintf(boot_path, sizeof boot_path, "%s", v);
+        else if (!strcmp(line, "tape")) snprintf(tape_path, sizeof tape_path, "%s", v);
         else if (!strcmp(line, "rc_protocol")) {
             rc_proto = !strcmp(v, "mavlink") ? RC_MAVLINK : !strcmp(v, "msp") ? RC_MSP : RC_CRSF;
             rc_proto_set = 1;
@@ -249,14 +351,11 @@ static void load_config(const char *path) {
         else if (!strcmp(line, "timeout_ms")) timeout_ms = atoi(v);
         else if (!strcmp(line, "hold_ms")) hold_ms = atoi(v);
         else if (!strcmp(line, "failsafe")) failsafe = !strcmp(v, "hold") ? FS_HOLD : !strcmp(v, "values") ? FS_VALUES : FS_STOP;
-        else if (!strcmp(line, "key") && strlen(v) == KEY_LEN * 2) {
-            have_key = 1;
-            for (int i = 0; i < KEY_LEN; i++) {
-                int a = hexval(v[2 * i]), b = hexval(v[2 * i + 1]);
-                if (a < 0 || b < 0) { have_key = 0; break; }
-                key[i] = (uint8_t)(a * 16 + b);
-            }
-        } else if (!strcmp(line, "fs")) {
+        else if (!strcmp(line, "key")) have_key = parse_key(v, slots[0].key);
+        else if (!strcmp(line, "id")) slot_id(slots[0].id, v);
+        else if (!strcmp(line, "name")) slot_name(slots[0].name, v);
+        else if (!strcmp(line, "keys")) snprintf(keys_dir, sizeof keys_dir, "%s", v);
+        else if (!strcmp(line, "takeover_ms")) takeover_ms = atoi(v) < 1000 ? 1000 : atoi(v); else if (!strcmp(line, "fs")) {
             fs_count = 0;
             for (char *p = strtok(v, ","); p && fs_count < MAX_CH; p = strtok(NULL, ","))
                 fs_ch[fs_count++] = (uint16_t)atoi(p);
@@ -277,6 +376,8 @@ static void load_config(const char *path) {
     }
     if (rc_path[0] && rc_baud <= 0) rc_baud = !strcmp(rc_path, port) ? baud : 420000;
     if (!rc_path[0]) control_cap = 0;
+    slots[0].used = have_key;
+    if (!slots[0].id[0]) snprintf(slots[0].id, sizeof slots[0].id, "0");
     if (!have_key || (control && !rc_path[0])) { fprintf(stderr, "uhagent: config needs a key (and a port for control)\n"); exit(2); }
 }
 
@@ -294,9 +395,46 @@ static speed_t speed_of(int b) {
     }
 }
 
+/* The ports the camera's boot scan holds open (Uhiles S00uhfc, `uhagent --scan-fc --hold`: «<port> <speed>» each, the
+ * scan's /tmp/uh-uart-boot). The scan set them raw at that speed and keeps them open for the whole boot, so the agent's
+ * open of one is never the first (no driver start-up) and the agent NEVER changes its line settings: on the SSC30KQ
+ * any tcsetattr reprograms the UART's divisor and LCR, and under a flight controller's stream that is the race that
+ * hung the camera (ms_uart DLAB/IRQ). A held port that is not raw is left as it is and not used (marked bad). */
+static int port_held(const char *path) {
+    FILE *f = fopen(held_path, "r");
+    if (!f) return 0;
+    char p[128];
+    int s, held = 0;
+    while (fscanf(f, "%127s %d", p, &s) == 2)
+        if (!strcmp(p, path)) { held = 1; break; }
+    fclose(f);
+    return held;
+}
+
+/* Raw enough for the agent: no byte changed or swallowed either way (no XON/XOFF, no CR/LF, no echo, no line editing),
+ * 8 bits, no parity, receiving, no modem lines. Exactly what cfmakeraw + CLOCAL | CREAD gives; nothing else counts. */
+static int line_is_raw(const struct termios *t) {
+    return !(t->c_iflag & (IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON)) && !(t->c_oflag & OPOST) &&
+           !(t->c_lflag & (ECHO | ECHONL | ICANON | ISIG | IEXTEN)) && (t->c_cflag & (CSIZE | PARENB)) == CS8 &&
+           (t->c_cflag & (CREAD | CLOCAL)) == (CREAD | CLOCAL);
+}
+
+/* A port just opened to raw mode, its speed untouched. Already raw (the scan's or the station's stty): nothing is
+ * written to the UART at all. Returns -1 for a held port that is not raw (left alone), else 0. */
+static int make_raw(int fd, const char *path) {
+    struct termios t;
+    if (tcgetattr(fd, &t) != 0 || line_is_raw(&t)) return 0;  /* a pty or a file in the tests: nothing to change */
+    if (port_held(path)) return -1;
+    struct termios raw = t;
+    cfmakeraw(&raw);  /* the speed bits are left as they are */
+    raw.c_cflag |= CLOCAL | CREAD;
+    tcsetattr(fd, TCSANOW, &raw);
+    return 0;
+}
+
 /* The flight controller's port, opened for reading and writing. Its SPEED IS NEVER CHANGED here (the camera's UART
  * driver reprograms its clock, divisor and DMA on a speed change, which hung the owner's SSC30KQ): only the raw
- * mode, as the station's stty set it. A port at another speed than the config's is marked and never read. */
+ * mode when it is not raw yet (make_raw). A port at another speed than the config's is marked and never read. */
 static int fc_speed_bad = 0, fc_open_failed = 0;
 
 static int open_port(void) {
@@ -304,15 +442,13 @@ static int open_port(void) {
     if (fd < 0) { fc_open_failed = 1; return -1; }
     fc_open_failed = 0;
     struct termios t;
-    if (tcgetattr(fd, &t) == 0) {  /* a pty or a file in the tests has no line settings to change */
+    if (tcgetattr(fd, &t) == 0) {
         speed_t want = speed_of(baud);
         fc_speed_bad = want != B0 && cfgetispeed(&t) != want;
-        cfmakeraw(&t);  /* the speed bits are left as they are */
-        t.c_cflag |= CLOCAL | CREAD;
-        tcsetattr(fd, TCSANOW, &t);
     } else {
         fc_speed_bad = 0;
     }
+    if (make_raw(fd, port) < 0) fc_speed_bad = 1;
     return fd;
 }
 
@@ -458,7 +594,7 @@ static void sha256_final(sha256_ctx *c, uint8_t out[32]) {
     }
 }
 
-static void hmac_sha256(const uint8_t *msg, size_t n, uint8_t out[32]) {
+static void hmac_sha256k(const uint8_t *key, const uint8_t *msg, size_t n, uint8_t out[32]) {
     uint8_t pad[64], inner[32];
     sha256_ctx c;
     memset(pad, 0x36, sizeof pad);
@@ -469,9 +605,12 @@ static void hmac_sha256(const uint8_t *msg, size_t n, uint8_t out[32]) {
     sha256_init(&c); sha256_update(&c, pad, 64); sha256_update(&c, inner, 32); sha256_final(&c, out);
 }
 
-static int tag_ok(const uint8_t *msg, size_t n, const uint8_t *tag) {
+/* Everything the agent sends by itself (the encoder's answers, the flight controller's data) goes to the pilot. */
+static void hmac_sha256(const uint8_t *msg, size_t n, uint8_t out[32]) { hmac_sha256k(slots[pilot].key, msg, n, out); }
+
+static int tag_ok(const uint8_t *key, const uint8_t *msg, size_t n, const uint8_t *tag) {
     uint8_t want[32], d = 0;
-    hmac_sha256(msg, n, want);
+    hmac_sha256k(key, msg, n, want);
     for (int i = 0; i < MAC_LEN; i++) d |= want[i] ^ tag[i];  /* constant time */
     return d == 0;
 }
@@ -490,6 +629,8 @@ static int metrics_ok = 0;
  * connection the encoder serves; real SSC30KQ 2026-12-09: the agent took 11 % of the CPU). */
 #define METRICS_RETRY_S 60
 static char metrics_text[METRICS_MAX + 1] = "";
+#define ROAM_LEVEL 1 /* finding the station again (see roam_tick): the line «uh_roam» */
+static uint32_t roam_hellos = 0, roam_follows = 0, follow_fails = 0;
 
 static void read_temp(void) {
     FILE *p = popen(temp_cmd, "r");
@@ -541,6 +682,25 @@ static void read_proc(void) {
     pthread_mutex_unlock(&health_lock);
 }
 
+/* A signed status request came (from any station): its time for uhguard, «at=<uptime s>», written whole (a new file
+ * renamed over the old one), at most every HEARD_EVERY_MS. The SSH note /tmp/uh_station can fail on a slow or lossy
+ * link while these requests still get through, and the station is plainly there then. */
+static void heard_note(int64_t now) {
+    static int64_t last = -HEARD_EVERY_MS;
+    if (!heard_path[0] || now - last < HEARD_EVERY_MS) return;
+    last = now;
+    double up = -1;
+    FILE *f = fopen("/proc/uptime", "r");
+    if (f) { if (fscanf(f, "%lf", &up) != 1) up = -1; fclose(f); }
+    if (up < 0) return;
+    char tmp[160];
+    snprintf(tmp, sizeof tmp, "%s.new", heard_path);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "at=%lu\n", (unsigned long)up);
+    if (fclose(f) == 0) rename(tmp, heard_path);
+}
+
 /* One HTTP/1.0 GET on the camera itself: the status code (0 = no answer) and the body (NUL-terminated). */
 static int http_get(const char *host, int port, const char *path, char *buf, size_t cap, int timeout_ms, char **body) {
     size_t got = 0;
@@ -555,7 +715,7 @@ static int http_get(const char *host, int port, const char *path, char *buf, siz
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &a.sin_addr) == 1 && connect(s, (struct sockaddr *)&a, sizeof a) == 0) {
-        char req[ENC_PATH_MAX + 96];
+        char req[256];
         int len = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
         if (len > 0 && len < (int)sizeof req && write(s, req, (size_t)len) == len) {
             ssize_t n;
@@ -604,9 +764,12 @@ enum { FR_OK, FR_SENSOR_FIXING, FR_SENSOR_STUCK, FR_ENCODER };
 #define FPS_REBINDS 2 /* the agent's own re-binds for one wanted rate, at most */
 #define FPS_KICKS 3   /* the agent's own sensor kicks (ISP bin reload) for one wanted rate, at most */
 static int fps_real10 = -1, fps_sensor = -1, fps_want = 0, fps_reason = FR_OK, fps_fixes = 0, fps_watcher = 0;
+/* The latency's parts that the camera knows (the line «uh_lat»): the encoder's picture height and the intra-refresh
+ * wave (rows a frame at what frame rate, from our Waybeam's watcher); the uptime at the first delivered frame. */
+static int lat_height = -1, lat_ir_lines = 0, lat_ir_fps = 0, boot_first_s = -1;
 
 /* The value under `column` (a whole word in a header line) on the next line of a SigmaStar proc file. */
-static int mi_column(const char *path, const char *column, double *out) {
+static int mi_column(const char *path, const char *column, int plain, double *out) {
     static char text[16384];
     FILE *f = fopen(path, "r");
     if (!f) return -1;
@@ -641,8 +804,8 @@ static int mi_column(const char *path, const char *column, double *out) {
                     char *end;
                     double v = strtod(w, &end);
                     if (end != e || v < 0 || v > 1e6) return -1;
-                    if (v >= 1000) v /= 1000; /* some SDKs give the sensor's rate ×1000 (30000 = 30) */
-                    if (v > 240) return -1;
+                    if (!plain && v >= 1000) v /= 1000; /* some SDKs give the sensor's rate ×1000 (30000 = 30) */
+                    if (!plain && v > 240) return -1;
                     *out = v;
                     return 0;
                 }
@@ -658,18 +821,32 @@ static int mi_column(const char *path, const char *column, double *out) {
 static void read_real_fps(void) {
     char path[160];
     double v = -1;
-    int real10 = -1, sensor = -1, watcher = 0;
+    int real10 = -1, sensor = -1, watcher = 0, height = -1, ir_lines = 0, ir_fps = 0, first = -1;
     snprintf(path, sizeof path, "%s/mi_venc/mi_venc0", mi_proc);
-    if (mi_column(path, "Fps_1s", &v) == 0) real10 = (int)(v * 10 + 0.5);
+    if (mi_column(path, "Fps_1s", 0, &v) == 0) real10 = (int)(v * 10 + 0.5);
+    if (mi_column(path, "Height", 1, &v) == 0 && v > 0) height = (int)v;
     snprintf(path, sizeof path, "%s/mi_sensor/mi_sensor0", mi_proc);
-    if (mi_column(path, "fps", &v) == 0) sensor = (int)(v + 0.5);
+    if (mi_column(path, "fps", 0, &v) == 0) sensor = (int)(v + 0.5);
     FILE *f = fopen(uhfps_path, "r");
     if (f) {
         unsigned s = 0, w = 0, k = 0;
-        if (fscanf(f, "sensor %u %u kicks %u", &s, &w, &k) == 3) watcher = 1 + (int)k;
+        int venc10 = 0;
+        unsigned irl = 0, irf = 0;
+        int got = fscanf(f, "sensor %u %u kicks %u venc %d ir %u %u", &s, &w, &k, &venc10, &irl, &irf);
+        if (got >= 3) watcher = 1 + (int)k;
+        if (got == 6) { ir_lines = (int)irl; ir_fps = (int)irf; }
+        fclose(f);
+    }
+    if (boot_first_s < 0 && boot_path[0] && (f = fopen(boot_path, "r"))) {
+        int sec = -1;
+        if (fscanf(f, "firstframe=%d", &sec) == 1 && sec >= 0) first = sec;
         fclose(f);
     }
     pthread_mutex_lock(&health_lock);
+    lat_height = height;
+    lat_ir_lines = ir_lines;
+    lat_ir_fps = ir_fps;
+    if (first >= 0) boot_first_s = first;
     fps_real10 = real10;
     fps_sensor = sensor;
     fps_watcher = watcher;
@@ -712,6 +889,31 @@ static void read_metrics(void) {
     if (fps_real10 >= 0 || fps_sensor >= 0)
         used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_fps %d %d %d %d %d\n", fps_real10, fps_sensor,
                                  fps_want, fps_reason, fps_fixes);
+    /* «uh_zone_fast <forwarded> <dropped as old>»: this agent takes type 6 (the station then sends the zone's target
+     * every frame; without the line it uses the encoder bridge). */
+    if (zone_sock >= 0)
+        used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_zone_fast %u %u\n", zone_fwd, zone_old);
+    /* «uh_roam <level> <video re-pointed> <hellos sent> <re-points refused>»: this agent calls the station when it is
+     * quiet and moves the video to it (value 12 of the status request); old stations skip the line. */
+    used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_roam %d %u %u %u\n", ROAM_LEVEL, roam_follows,
+                             roam_hellos, follow_fails);
+    /* «uh_boot <uptime s at the first delivered frame, -1 not yet/unknown> <uptime s now>»: the time from power-on to the
+     * first frame (the camera's own clock starts at power-on; the encoder waits up to 20 s for the flight controller
+     * scan). Old stations skip it. */
+    used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_boot %d %u\n", boot_first_s, uptime_s);
+    /* «uh_lat <frame interval ms×10> <intra-refresh wave ms, -1 unknown> <mean frame kbit×10>»: the parts of the
+     * latency the camera itself can tell: how far apart the frames are, how long a damaged picture takes to heal, how
+     * much one frame is on the wire at this bitrate. -1 when the frames or the rate are not known. */
+    if (fps_real10 > 0) {
+        int wave = -1;
+        if (lat_ir_lines > 0 && lat_ir_fps > 0 && lat_height > 0) {
+            int rows = (lat_height + 31) / 32, frames = (rows + lat_ir_lines - 1) / lat_ir_lines;
+            wave = frames * 1000 / lat_ir_fps;
+        }
+        int kbit10 = video_kbps >= 0 ? (int)((int64_t)video_kbps * 100 / fps_real10) : -1;
+        used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_lat %d %d %d\n", 100000 / fps_real10, wave,
+                                 kbit10);
+    }
     metrics_ok = ok;
     memcpy(metrics_text, kept, used + 1);
     pthread_mutex_unlock(&health_lock);
@@ -835,11 +1037,37 @@ static int ircut(int night) {
     return 200;
 }
 
+static int64_t tape_quiet_s(void); /* seconds since a station was last heard, -1 never (defined with the roaming) */
+
+/* The camera's numbers every 10 s (the «black box» of numbers): the last TAPE_LINES lines in tape_path, rewritten whole
+ * (a RAM file: costs no flash; uhlastlog copies it to the flash next to the log, so a hang the watchdog resets, which
+ * clears RAM, still leaves the minutes before it). «up=<s> temp=<0.1 °C> load=<x100> cpu=<%> fps=<delivered x10>
+ * sens=<sensor> kbps=<bitrate> quiet=<s since a station>», -1/32767 unknown. */
+static void tape_note(void) {
+    static char ring[TAPE_LINES][112];
+    static int count = 0;
+    if (!tape_path[0]) return;
+    pthread_mutex_lock(&health_lock);
+    char *slot = ring[count % TAPE_LINES];
+    snprintf(slot, sizeof ring[0], "up=%u temp=%d load=%d cpu=%d fps=%d sens=%d kbps=%d quiet=%lld", uptime_s, temp_dc,
+             load_c == 0xFFFF ? -1 : (int)load_c, cpu_busy, fps_real10, fps_sensor, video_kbps,
+             (long long)tape_quiet_s());
+    pthread_mutex_unlock(&health_lock);
+    count++;
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, "%s.new", tape_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    for (int n = count > TAPE_LINES ? count - TAPE_LINES : 0; n < count; n++) fprintf(f, "%s\n", ring[n % TAPE_LINES]);
+    if (fclose(f) == 0) rename(tmp, tape_path);
+}
+
 static void *health_loop(void *unused) {
     (void)unused;
     for (int i = 0;; i++) {
         read_proc();
         read_metrics();
+        if (i % 10 == 5) tape_note();
         if (i % 5 == 0) read_temp();  /* ipcinfo starts a process: every 5 s is enough for a temperature */
         sleep(1);
     }
@@ -1200,10 +1428,6 @@ static int fec_start(void) {
 
 /* ---- the flight controller's data for the station (protocol v5) ---------------------------------------- */
 static int fc_fd = -1;                /* the port (also used for the channels with control=1) */
-static int fc_want = 0;               /* the station asks for the data */
-static int64_t fc_want_ms = -1;       /* its last status request asking for it */
-static struct sockaddr_storage fc_to; /* where the data go: the station's address of that request */
-static socklen_t fc_tolen = 0;
 static uint8_t fc_buf[FC_CHUNK];
 static int fc_len = 0;
 static int64_t fc_first_ms = 0, fc_next_ms = 0;
@@ -1212,10 +1436,10 @@ static int64_t fc_ask_window_ms = 0;
 static int fc_ask_in_window = 0;
 
 /* MSP v1 commands that only READ the flight controller's state (Betaflight/INAV/MultiWii numbering): nothing else is
- * ever asked. 1 API_VERSION, 2 FC_VARIANT, 3 FC_VERSION, 4 BOARD_INFO, 5 BUILD_INFO, 10 NAME, 101 STATUS, 102 RAW_IMU,
+ * ever asked. 1 API_VERSION, 2 FC_VARIANT, 3 FC_VERSION, 4 BOARD_INFO, 5 BUILD_INFO, 10 NAME, 32 BATTERY_CONFIG, 101 STATUS, 102 RAW_IMU,
  * 103 SERVO, 104 MOTOR, 105 RC, 106 RAW_GPS, 107 COMP_GPS, 108 ATTITUDE, 109 ALTITUDE, 110 ANALOG, 111 RC_TUNING,
  * 130 BATTERY_STATE, 134 ESC_SENSOR_DATA, 150 STATUS_EX. */
-static const uint8_t MSP_READS[] = {1, 2, 3, 4, 5, 10, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 130, 134, 150};
+static const uint8_t MSP_READS[] = {1, 2, 3, 4, 5, 10, 32, 34, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 130, 134, 150};
 
 static int msp_read_ok(int cmd) {
     for (size_t i = 0; i < sizeof MSP_READS; i++)
@@ -1223,27 +1447,52 @@ static int msp_read_ok(int cmd) {
     return 0;
 }
 
+/* This slot asked for the data lately (its last status request said so, ≤ FC_IDLE_MS ago). */
+static int fc_slot_wants(int i, int64_t now) {
+    return slots[i].used && slots[i].fc_want && slots[i].fc_tolen && now - slots[i].fc_want_ms <= FC_IDLE_MS;
+}
+
 static void fc_flush(int sock) {
     if (!fc_len) return;
-    if (fc_tolen) {
-        /* Data (little endian): "UH" version 0x84 seq(u32, own count of these pieces) len(u16) then len bytes, then
-         * the tag. */
-        uint8_t r[10 + FC_CHUNK + MAC_LEN], tag[32];
-        r[0] = 'U'; r[1] = 'H'; r[2] = VERSION; r[3] = 0x84;
-        fc_seq++;
-        memcpy(r + 4, &fc_seq, 4);
-        r[8] = (uint8_t)(fc_len & 0xff); r[9] = (uint8_t)(fc_len >> 8);
-        memcpy(r + 10, fc_buf, (size_t)fc_len);
-        hmac_sha256(r, 10 + (size_t)fc_len, tag);
+    /* Data (little endian): "UH" version 0x84 seq(u32, own count of these pieces) len(u16) then len bytes, then the
+     * tag. The same piece (one number) to every station that asks — the pilot and the group's readers — each tagged
+     * with that station's own key. */
+    uint8_t r[10 + FC_CHUNK + MAC_LEN], tag[32];
+    int64_t now = now_ms();
+    int counted = 0;
+    for (int i = 0; i < SLOT_MAX; i++) {
+        if (!fc_slot_wants(i, now)) continue;
+        if (!counted) {
+            r[0] = 'U'; r[1] = 'H'; r[2] = VERSION; r[3] = 0x84;
+            fc_seq++;
+            memcpy(r + 4, &fc_seq, 4);
+            r[8] = (uint8_t)(fc_len & 0xff); r[9] = (uint8_t)(fc_len >> 8);
+            memcpy(r + 10, fc_buf, (size_t)fc_len);
+            counted = 1;
+            fc_packets++;
+        }
+        hmac_sha256k(slots[i].key, r, 10 + (size_t)fc_len, tag);
         memcpy(r + 10 + fc_len, tag, MAC_LEN);
-        sendto(sock, r, 10 + (size_t)fc_len + MAC_LEN, 0, (struct sockaddr *)&fc_to, fc_tolen);
-        fc_packets++;
+        sendto(sock, r, 10 + (size_t)fc_len + MAC_LEN, 0, (struct sockaddr *)&slots[i].fc_to, slots[i].fc_tolen);
     }
     fc_len = 0;
 }
 
 static int fc_reading(int64_t now) {
-    return fc_want && port[0] && fc_want_ms >= 0 && now - fc_want_ms <= FC_IDLE_MS;
+    if (!port[0]) return 0;
+    for (int i = 0; i < SLOT_MAX; i++)
+        if (fc_slot_wants(i, now)) return 1;
+    return 0;
+}
+
+/* A status request's wish for the flight controller's data (bit 0 of its second value), for the station that sent it. */
+static void fc_wish(struct slot *sl, const uint8_t *b, int count, struct sockaddr_storage *from, socklen_t fromlen,
+                    int64_t now) {
+    int was = fc_reading(now);
+    sl->fc_want = count >= 2 && (b[11] & 1);
+    sl->fc_want_ms = now;
+    if (sl->fc_want) { memcpy(&sl->fc_to, from, sizeof sl->fc_to); sl->fc_tolen = fromlen; }
+    if (fc_reading(now) && !was && fc_fd >= 0) tcflush(fc_fd, TCIFLUSH);  /* only what comes from now on */
 }
 
 /* The port is read on a clock, every FC_FLUSH_MS, everything it gathered in one read, and sent as one piece (a byte
@@ -1304,7 +1553,7 @@ static void fc_ask(const uint8_t *values, int count, int64_t now) {
  * back on it (CRSF telemetry) is read and dropped, so the kernel's buffer never fills. */
 static int sc_get_speed(int fd);
 static int rc_fd = -1;  /* a port of its own; on the flight controller's own port the channels use fc_fd */
-static int rc_speed_bad = 0, rc_open_failed = 0;
+static int rc_speed_bad = 0, rc_open_failed = 0, rc_line_bad = 0;
 static int64_t rc_checked_ms = 0;
 
 static int rc_same(void) { return !strcmp(rc_path, port); }
@@ -1329,20 +1578,13 @@ static int rc_open(int64_t now) {
         rc_fd = open(rc_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
         rc_open_failed = rc_fd < 0;
         if (rc_fd < 0) return -1;
-        struct termios t, raw;
-        if (tcgetattr(rc_fd, &t) == 0) {
-            /* The raw mode only when the scan left it otherwise: every tcsetattr reprograms the camera's UART. */
-            raw = t;
-            cfmakeraw(&raw);
-            raw.c_cflag |= CLOCAL | CREAD;
-            if (raw.c_iflag != t.c_iflag || raw.c_oflag != t.c_oflag || raw.c_lflag != t.c_lflag ||
-                raw.c_cflag != t.c_cflag)
-                tcsetattr(rc_fd, TCSANOW, &raw);
-        }
+        /* The raw mode only when the scan left it otherwise (never on a port the scan holds): every tcsetattr
+         * reprograms the camera's UART. */
+        rc_line_bad = make_raw(rc_fd, rc_path) < 0;
         rc_checked_ms = 0;
     }
     if (rc_checked_ms == 0 || now - rc_checked_ms >= 1000) {  /* an ioctl only: the UART is not touched */
-        rc_speed_bad = !rc_speed_ok(rc_fd);
+        rc_speed_bad = rc_line_bad || !rc_speed_ok(rc_fd);
         rc_checked_ms = now;
     }
     return rc_fd;
@@ -1397,7 +1639,9 @@ static int state_at(int64_t now) {
  *   <key 2…9, 0>=<W>x<H> <fps> <kbps>                                                                          */
 #define VP_FIRST 2
 #define VP_OWN 11       /* number 11: the pilot's own values (in the status request) */
-#define VP_LINK_OUT_MS 1500
+/* No status request this long = no station. The station asks 2×/s, so a Starlink handover outage of up to 1.5 s
+ * (0.2–1.1 s seen on the owner's dish, 2026-12-11) leaves at most ~2 s between two requests heard: not a lost link. */
+#define VP_LINK_OUT_MS 2200
 #define VP_TABLE_MAX 600
 #define VP_KBPS_CAP 12288
 #define VP_FPS_HIGH_FROM 4096 /* below: 30 frames look better than 60 (the station's quality bench) */
@@ -1456,6 +1700,15 @@ static int au_on = 0, au_kbps = 0, au_fps = 0, au_bad = 0, au_good = 0, au_reaso
 static int au_good_k = 0, au_good_f = 0, au_fast = 0, au_target = 0;
 #define AU_FAST_TO_TARGET 2.0  /* up to the proven rate: ×2 each clean second */
 #define AU_FAST_BEYOND 1.25    /* above it (or none proven yet): ×1.25 every 2 clean seconds */
+/* Short outages (owner 2026-12-11, Starlink proposal 6: «обрив до 1,5 с — якість не знижувати»). A satellite handover
+ * stops the video for 0.2–1.1 s; the station's 1-s figures then show one to three bad seconds (the gap's lost packets
+ * counted when the video resumes, the catch-up). On the owner's drone one such episode took «Авто» 4.1 → 3.1 Mbit/s
+ * and ~35 s to climb back. Now the first bad episode on a link clean for AU_CLEAN_BEFORE seconds is forgiven for
+ * AU_SHORT_BAD seconds whatever the reaction: «Авто» steps down only when it lasts longer (real sustained loss), and
+ * at the usual pace for every episode after that until the link has been clean that long again. */
+#define AU_SHORT_BAD 3
+#define AU_CLEAN_BEFORE 10
+static int au_clean_run = 0, au_episode_short = 0;
 enum { AR_NONE, AR_START, AR_DOWN, AR_LOWEST, AR_UP, AR_TOP, AR_LIMITS, AR_NO_STATION };
 
 static int vp_parse(const char *text, vpreset *slots, uint32_t *id, int *lim) {
@@ -1807,22 +2060,22 @@ static void au_good_note(void) {
 static void au_start(int kbps, int fps, int w, int h) {
     int high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP;
     int fhigh = lim_max_f < fps_cap_for(w, h) ? lim_max_f : fps_cap_for(w, h);
+    (void)fps;
     if (au_good_k > 0) {
         kbps = au_good_k;  /* the last rate the link was proven good at, in this boot */
-        fps = au_good_f;
     } else if (kbps < (lim_min_k + high) / 2) {
         /* None proven yet: never from a lowered leftover (the encoder keeps the lowest of a no-station drop). */
         kbps = (lim_min_k + high) / 2;
-        fps = 0;
     }
     if (kbps < lim_min_k) kbps = lim_min_k;
     if (kbps > high) kbps = high;
     au_kbps = round64(kbps);
-    if (fps <= 0) fps = lim_max_f;
-    if (fps < lim_min_f) fps = lim_min_f;
-    int c = fps_ceiling(au_kbps, lim_min_f, fhigh);
-    au_fps = fps < c ? fps : c;
+    /* The frames always from the bitrate (fps_for_kbps_tab), never a leftover: Waybeam's saved video0.fps (owner's
+     * drone 2026-12-10: 5 from the old sensor-stuck-at-5 episode, «Авто · 6 Мбіт/с · 5 к/с» after a power-on) or a
+     * stored pair's. The sensor's own most (fps_cap_for) caps it; vp_check_fps lowers it to what it really gives. */
+    au_fps = fps_ceiling(au_kbps, lim_min_f, fhigh);
     au_bad = au_good = 0;
+    au_clean_run = au_episode_short = 0;
     au_reason = AR_START; au_why = 0; au_trend = 0;
     au_fast = 1;
     au_target = au_good_k;
@@ -1837,11 +2090,22 @@ static void au_second(int w, int h) {
     int r = lim_react < 0 || lim_react > 2 ? 1 : lim_react;
     int low = lim_min_k, high = lim_max_k < VP_KBPS_CAP ? lim_max_k : VP_KBPS_CAP;
     int flow = lim_min_f, fhigh = lim_max_f < fps_cap_for(w, h) ? lim_max_f : fps_cap_for(w, h);
-    if (rep_lost) { au_bad = au_good = 0; return; }  /* the video is lost: the cause is elsewhere */
+    /* The video is lost: the cause is elsewhere. How clean the link was before (au_clean_run) is kept: a short
+     * outage the station saw as «lost» is no reason to forget it. */
+    if (rep_lost) { au_bad = au_good = 0; return; }
     int why = (rep_ping >= 0 && rep_ping > lim_delay ? 1 : 0) | (rep_loss100 >= 200 ? 2 : 0) | (rep_jitter >= 30 ? 4 : 0);
     int good = !why && rep_loss100 < 50 && rep_jitter < 15 && (rep_ping < 0 || rep_ping * 10 < lim_delay * 8);
-    au_bad = why ? au_bad + 1 : 0;
+    if (why) {
+        if (au_bad == 0) au_episode_short = au_clean_run >= AU_CLEAN_BEFORE;  /* a new episode on a clean link */
+        au_bad++;
+        au_clean_run = 0;
+    } else {
+        au_bad = 0;
+        if (good) au_clean_run++;
+    }
     au_good = good ? au_good + 1 : 0;
+    int needed = react[r][0];
+    if (au_episode_short && needed <= AU_SHORT_BAD) needed = AU_SHORT_BAD + 1;
     if (why) au_fast = 0;  /* the quick climb ends at the first bad second */
     /* The pilot may have moved the limits: inside them at once. */
     int k0 = au_kbps, f0 = au_fps;
@@ -1850,8 +2114,9 @@ static void au_second(int w, int h) {
     if (au_fps < flow) au_fps = flow;
     if (au_fps > fhigh) au_fps = fhigh;
     if (au_kbps != k0 || au_fps != f0) { au_reason = AR_LIMITS; au_why = 0; au_trend = 0; }
-    if (au_bad >= react[r][0]) {
+    if (au_bad >= needed) {
         au_bad = 0;
+        au_episode_short = 0;
         int before_k = au_kbps, before_f = au_fps;
         int stepped = round64(au_kbps * down_k[r]);
         if (stepped >= au_kbps) stepped = (au_kbps - 1) / 64 * 64;
@@ -1968,6 +2233,7 @@ static void *vp_loop(void *unused) {
                     int c = fps_ceiling(au_kbps, lim_min_f, fhigh);
                     if (au_fps > c) au_fps = c;
                     au_reason = AR_NO_STATION; au_why = 0; au_trend = 1; au_bad = au_good = 0;
+                    au_clean_run = au_episode_short = 0;  /* a real outage: the link proves itself again */
                 }
             } else if (au_reason == AR_NO_STATION) {
                 au_reason = AR_NONE;  /* heard again: climbs back quickly to the last proven rate while the link is clean */
@@ -2093,32 +2359,349 @@ static void vp_block(uint8_t *r) {
     pthread_mutex_unlock(&vp_lock);
 }
 
-/* Packet: "UH" version type(1 = channels, 2 = status, 3 = encoder request, 4 = MSP questions, 5 = video presets)
+/* ---- Finding the station again (owner 2026-12-11, «завжди відновлюватись», item 2) -------------------------------
+ * The agent remembers the last few addresses the station's SIGNED status requests came from (its LAN address, its
+ * WireGuard address, its IPv6 address: one per path, the oldest replaced). When none came for CALL_AFTER_MS, it calls
+ * the station on every one of them, once a second (every CALL_SLOW_MS after a minute), with a signed «hello» (type
+ * 0x86, below): the station hears the camera on whichever path still works, from whatever address the camera has
+ * now, and moves its requests there. Paths that are not in use get a hello every KEEP_EVERY_MS anyway, so a router's
+ * or Starlink's NAT keeps them open. A hello carries nothing that changes anything: the session key signs it, so only
+ * the station that holds the key believes it, and a copy played back later only says «I was alive».
+ *
+ * Video follows the station (value 12 of a status request: the station's video port; 0 or absent = never): Waybeam's
+ * one destination is re-pointed to udp://<the address that signed request came from>:<port> through its own API on
+ * the camera, at once, then a full frame is asked. The station sends the port only on requests that go the way the
+ * pilot chose for the video (LAN, WireGuard, IPv6), never on a probe of another path: the pilot's type never changes
+ * by itself (owner 2026-12-08). Only a request that passed the tag and the sequence check gets here: an unsigned or
+ * replayed packet never moves the video. Feature level ROAM_LEVEL in the line «uh_roam» (protocol stays v5: old
+ * stations and agents keep working with each other). */
+#define ROAM_PATHS 4
+#define CALL_AFTER_MS 2000
+#define CALL_EVERY_MS 1000
+#define CALL_SLOW_AFTER_MS 60000
+#define CALL_SLOW_MS 5000
+#define KEEP_EVERY_MS 10000
+#define FOLLOW_RETRY_MS 2000
+#define FOLLOW_MAX 80
+typedef struct {
+    struct sockaddr_storage a;
+    socklen_t len;
+    int64_t heard_ms;
+} roam_path;
+static roam_path roam[ROAM_PATHS];
+static int roam_n = 0;
+static int64_t roam_heard_ms = -1, roam_call_ms = -1, roam_keep_ms = -1;
+static int64_t tape_quiet_s(void) { return roam_heard_ms < 0 ? -1 : (now_ms() - roam_heard_ms) / 1000; }
+static uint32_t roam_hello_seq = 0;
+
+static int same_path(const struct sockaddr_storage *x, const struct sockaddr_storage *y) {
+    if (x->ss_family != y->ss_family) return 0;
+    if (x->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const void *)x, *b = (const void *)y;
+        return a->sin6_port == b->sin6_port && !memcmp(&a->sin6_addr, &b->sin6_addr, sizeof a->sin6_addr);
+    }
+    const struct sockaddr_in *a = (const void *)x, *b = (const void *)y;
+    return a->sin_port == b->sin_port && a->sin_addr.s_addr == b->sin_addr.s_addr;
+}
+
+static void roam_note(const struct sockaddr_storage *from, socklen_t len, int64_t now) {
+    int at = -1, oldest = 0;
+    for (int i = 0; i < roam_n; i++) {
+        if (same_path(&roam[i].a, from)) at = i;
+        if (roam[i].heard_ms < roam[oldest].heard_ms) oldest = i;
+    }
+    if (at < 0) at = roam_n < ROAM_PATHS ? roam_n++ : oldest;
+    memcpy(&roam[at].a, from, sizeof roam[at].a);
+    roam[at].len = len;
+    roam[at].heard_ms = now;
+    roam_heard_ms = now;
+}
+
+/* Hello (little endian): "UH" version 0x86 seq(u32, its own) uptime(u32 s) silent(u32 ms since the station's last
+ * signed request, 0xFFFFFFFF never) state(u8) control(u8), then the tag. */
+static void roam_hello(int sock, const roam_path *p, int64_t now) {
+    uint8_t r[18 + MAC_LEN], tag[32];
+    int64_t quiet = roam_heard_ms < 0 ? -1 : now - roam_heard_ms;
+    uint32_t q = quiet < 0 || quiet > 0xFFFFFFFELL ? 0xFFFFFFFFu : (uint32_t)quiet, up = uptime_s;
+    r[0] = 'U'; r[1] = 'H'; r[2] = VERSION; r[3] = 0x86;
+    roam_hello_seq++;
+    memcpy(r + 4, &roam_hello_seq, 4);
+    memcpy(r + 8, &up, 4);
+    memcpy(r + 12, &q, 4);
+    r[16] = (uint8_t)state_at(now);
+    r[17] = (uint8_t)control;
+    hmac_sha256(r, 18, tag);
+    memcpy(r + 18, tag, MAC_LEN);
+    if (sendto(sock, r, sizeof r, MSG_DONTWAIT, (const struct sockaddr *)&p->a, p->len) == (ssize_t)sizeof r) roam_hellos++;
+}
+
+static void roam_tick(int sock, int64_t now) {
+    if (!have_key || !roam_n) return;
+    int64_t quiet = now - roam_heard_ms;
+    if (quiet >= CALL_AFTER_MS) {
+        int64_t every = quiet >= CALL_SLOW_AFTER_MS ? CALL_SLOW_MS : CALL_EVERY_MS;
+        if (roam_call_ms >= 0 && now - roam_call_ms < every) return;
+        roam_call_ms = now;
+        for (int i = 0; i < roam_n; i++) roam_hello(sock, &roam[i], now);
+        return;
+    }
+    roam_call_ms = -1;  /* the next silence calls at once */
+    if (roam_keep_ms >= 0 && now - roam_keep_ms < KEEP_EVERY_MS) return;
+    roam_keep_ms = now;
+    for (int i = 0; i < roam_n; i++)
+        if (now - roam[i].heard_ms >= KEEP_EVERY_MS) roam_hello(sock, &roam[i], now);  /* the paths not in use */
+}
+
+/* Video follows the station: Waybeam's destination set in a thread of its own (the 50 Hz loop and the encoder bridge
+ * never wait for it). follow_done = what Waybeam took last; a failure is tried again FOLLOW_RETRY_MS later. */
+static pthread_mutex_t follow_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t follow_cond = PTHREAD_COND_INITIALIZER;
+static char follow_want[FOLLOW_MAX] = "", follow_done[FOLLOW_MAX] = "";
+static int follow_busy = 0;
+static int64_t follow_fail_ms = -1;
+
+static void url_escape(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (; *in && o + 4 < cap; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (isalnum(c) || c == '.' || c == '-') out[o++] = (char)c;
+        else o += (size_t)snprintf(out + o, cap - o, "%%%02X", c);
+    }
+    out[o] = 0;
+}
+
+static void *follow_loop(void *unused) {
+    (void)unused;
+    static char buf[2048];
+    for (;;) {
+        char want[FOLLOW_MAX], esc[3 * FOLLOW_MAX], path[4 * FOLLOW_MAX];
+        pthread_mutex_lock(&follow_lock);
+        while (!follow_busy) pthread_cond_wait(&follow_cond, &follow_lock);
+        memcpy(want, follow_want, sizeof want);
+        pthread_mutex_unlock(&follow_lock);
+        url_escape(want, esc, sizeof esc);
+        snprintf(path, sizeof path, "/api/v1/set?outgoing.server=%s&outgoing.enabled=true", esc);
+        char *body;
+        int status = http_get(enc_host, enc_port, path, buf, sizeof buf, 3000, &body);
+        int ok = status == 200 && (strstr(body, "\"ok\":true") || strstr(body, "\"ok\": true")) &&
+                 !strstr(body, "reinit_pending");
+        if (ok) http_get(enc_host, enc_port, "/request/idr", buf, sizeof buf, 2000, &body);
+        pthread_mutex_lock(&follow_lock);
+        if (ok) {
+            memcpy(follow_done, want, sizeof follow_done);
+            roam_follows++;
+            follow_fail_ms = -1;
+        } else {
+            follow_fails++;
+            follow_fail_ms = now_ms();
+        }
+        follow_busy = 0;
+        pthread_mutex_unlock(&follow_lock);
+    }
+    return NULL;
+}
+
+static void follow_request(const struct sockaddr_storage *from, int vport, int64_t now) {
+    if (!enc_host[0] || vport <= 0 || vport > 65535) return;
+    char ip[INET6_ADDRSTRLEN] = "", want[FOLLOW_MAX];
+    if (from->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const void *)from;
+        if (IN6_IS_ADDR_V4MAPPED(&a->sin6_addr)) {
+            inet_ntop(AF_INET, a->sin6_addr.s6_addr + 12, ip, sizeof ip);
+            snprintf(want, sizeof want, "udp://%s:%d", ip, vport);
+        } else {
+            if (IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr)) return;  /* needs a scope Waybeam cannot be given */
+            inet_ntop(AF_INET6, &a->sin6_addr, ip, sizeof ip);
+            snprintf(want, sizeof want, "udp://[%s]:%d", ip, vport);
+        }
+    } else if (from->ss_family == AF_INET) {
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)from)->sin_addr, ip, sizeof ip);
+        snprintf(want, sizeof want, "udp://%s:%d", ip, vport);
+    } else {
+        return;
+    }
+    if (!ip[0]) return;
+    pthread_mutex_lock(&follow_lock);
+    if (!follow_busy && strcmp(want, follow_done) &&
+        (follow_fail_ms < 0 || now - follow_fail_ms >= FOLLOW_RETRY_MS || strcmp(want, follow_want))) {
+        memcpy(follow_want, want, sizeof follow_want);
+        follow_busy = 1;
+        pthread_cond_signal(&follow_cond);
+    }
+    pthread_mutex_unlock(&follow_lock);
+}
+
+/* Type 6, the zone's target: values x y (0..10000 of the main picture) vx vy (int16, units a second) flags (bit 0:
+ * forget the target), a sequence of its own. Sent to uh_zone at once, never waited for (MSG_DONTWAIT, loopback). */
+static void zone_forward(uint32_t seq, const uint8_t *v, int count) {
+    if (zone_sock < 0 || count < 5) { rejected++; return; }
+    if (seq <= zone_seq) { zone_old++; return; }
+    zone_seq = seq;
+    unsigned x = (unsigned)(v[0] | v[1] << 8), y = (unsigned)(v[2] | v[3] << 8);
+    int vx = (int16_t)(v[4] | v[5] << 8), vy = (int16_t)(v[6] | v[7] << 8), flags = v[8] | v[9] << 8;
+    char q[80];
+    int n = (flags & 1) ? snprintf(q, sizeof q, "off=1")
+                        : snprintf(q, sizeof q, "x=%u&y=%u&vx=%d&vy=%d", x > 10000 ? 10000 : x, y > 10000 ? 10000 : y,
+                                   vx, vy);
+    if (sendto(zone_sock, q, (size_t)n, MSG_DONTWAIT, (struct sockaddr *)&zone_to, sizeof zone_to) == n) zone_fwd++;
+}
+
+/* Packet: "UH" version type(1 = channels, 2 = status, 3 = encoder request, 4 = MSP questions, 5 = video presets,
+ * 6 = the zone's target with its own sequence, 7 = the pilot offers the drone to a reader (its id as text; none = the
+ * offer taken back), 8 = a reader takes the drone (only after TAKEOVER_MS of the pilot's silence), 10 = a reader
+ * accepts the drone offered to it). Every station tags with its own slot's key; only the pilot's 1, 3, 4, 5, 6 and
+ * the settings in its status requests are taken.
  * seq(u32 LE) count(u8) count*u16 LE, then HMAC-SHA256(key, everything before) cut to 16 bytes. A status request
  * carries the spares for the video in % (0 = none) and (v5) bit 0 of a second value: send the flight controller's
  * data; a station that keeps its presets on the camera adds values 2…10: the preset's number, losses (×100 %),
  * uneven arrival (ms), ping (ms, 0xFFFF unknown), flags (bit 0 the figures are measured, bit 1 the video is lost)
  * and the pilot's own kbps, fps, width, height (number 11), then (value 11) the hold time in ms. Video presets: their table as text (up to 255 values). An encoder request
  * carries its path as bytes (two per value, NUL-padded). MSP questions carry the command ids. */
+/* ---- Pilot and readers (see struct slot) ---- */
+static int slot_of(const char *id) {
+    for (int i = 0; i < SLOT_MAX; i++)
+        if (slots[i].used && !strcmp(slots[i].id, id)) return i;
+    return -1;
+}
+
+static void pilot_to(int s, const char *why) {
+    if (s == pilot || s < 0 || !slots[s].used) return;
+    fprintf(stderr, "uhagent: pilot %s -> %s (%s)\n", slots[pilot].id, slots[s].id, why);
+    pilot = s;
+    offer_to = -1;
+    pilot_changes++;
+    /* The new pilot was silent as a pilot until now: its silence counts from here (no takeover right after). */
+    slots[s].heard_ms = now_ms();
+    /* The old pilot's paths are not this one's: the hellos (signed with the pilot's key) go only where it was heard. */
+    roam_n = 0;
+}
+
+/* A station's key file in keys_dir: id=<hex>, key=<32 hex>, name=<text>; read once and deleted. A new id takes a free
+ * slot (none free: the reader heard longest ago gives its slot up); a known id gets its new key and its numbers start
+ * again (that station started again) — never the pilot's: the pilot's key changes only with the agent. */
+static void keys_take(int64_t now) {
+    DIR *d = opendir(keys_dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char path[400], line[256], id[SLOT_ID + 1] = "", name[SLOT_NAME + 1] = "";
+        uint8_t k[KEY_LEN];
+        int have = 0;
+        snprintf(path, sizeof path, "%s/%s", keys_dir, e->d_name);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            while (fgets(line, sizeof line, f)) {
+                char *v = strchr(line, '=');
+                if (!v) continue;
+                *v++ = 0;
+                v[strcspn(v, "\r\n")] = 0;
+                if (!strcmp(line, "key")) have = parse_key(v, k);
+                else if (!strcmp(line, "id")) slot_id(id, v);
+                else if (!strcmp(line, "name")) slot_name(name, v);
+            }
+            fclose(f);
+        }
+        unlink(path);
+        if (!have || !id[0]) continue;
+        int s = slot_of(id);
+        if (s == pilot) continue;
+        if (s < 0) {
+            int64_t oldest = now + 1;
+            for (int i = 0; i < SLOT_MAX; i++) {
+                if (!slots[i].used) { s = i; break; }
+                if (i != pilot && i != offer_to && slots[i].heard_ms < oldest) { oldest = slots[i].heard_ms; s = i; }
+            }
+            if (s < 0) continue;
+        }
+        memset(&slots[s], 0, sizeof slots[s]);
+        memcpy(slots[s].key, k, KEY_LEN);
+        snprintf(slots[s].id, sizeof slots[s].id, "%s", id);
+        snprintf(slots[s].name, sizeof slots[s].name, "%s", name);
+        slots[s].heard_ms = now;
+        slots[s].used = 1;
+    }
+    closedir(d);
+}
+
+/* Lines after the /metrics ones (every station reads them): «uh_pilot <id> <ms since the pilot was heard> <name>»,
+ * «uh_reader <id> <ms> <name>» for the readers heard lately, «uh_offer <id> <ms left>» while the pilot offers the
+ * drone, «uh_changes <n>». */
+static size_t slot_text(char *out, size_t cap, int64_t now) {
+    size_t used = 0;
+    int n = snprintf(out, cap, "uh_pilot %s %lld %s\n", slots[pilot].id, (long long)(now - slots[pilot].heard_ms),
+                     slots[pilot].name[0] ? slots[pilot].name : "-");
+    if (n > 0 && (size_t)n < cap) used = (size_t)n;
+    for (int i = 0; i < SLOT_MAX; i++) {
+        if (!slots[i].used || i == pilot || now - slots[i].heard_ms > READER_SEEN_MS) continue;
+        char line[128];
+        n = snprintf(line, sizeof line, "uh_reader %s %lld %s\n", slots[i].id, (long long)(now - slots[i].heard_ms),
+                     slots[i].name[0] ? slots[i].name : "-");
+        if (n <= 0 || used + (size_t)n >= cap) break;
+        memcpy(out + used, line, (size_t)n);
+        used += (size_t)n;
+    }
+    if (offer_to >= 0 && now < offer_until) {
+        n = snprintf(out + used, cap - used, "uh_offer %s %lld\n", slots[offer_to].id, (long long)(offer_until - now));
+        if (n > 0 && used + (size_t)n < cap) used += (size_t)n;
+    }
+    n = snprintf(out + used, cap - used, "uh_changes %u\n", pilot_changes);
+    if (n > 0 && used + (size_t)n < cap) used += (size_t)n;
+    return used;
+}
+
 static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *from, socklen_t fromlen) {
     if (n < 9 + MAC_LEN || b[0] != 'U' || b[1] != 'H' || b[2] != VERSION) { rejected++; return; }
     int count = b[8];
-    if ((count > 32 && b[3] != 5) || n != 9 + 2 * count + MAC_LEN || !tag_ok(b, (size_t)(n - MAC_LEN), b + n - MAC_LEN)) {
-        rejected++;
-        return;
+    if ((count > 32 && b[3] != 5) || n != 9 + 2 * count + MAC_LEN) { rejected++; return; }
+    /* Whose packet: the pilot's key first (the 50 Hz channels), then the readers'. */
+    int me = pilot;
+    if (!tag_ok(slots[me].key, b, (size_t)(n - MAC_LEN), b + n - MAC_LEN)) {
+        me = -1;
+        for (int i = 0; i < SLOT_MAX && me < 0; i++)
+            if (slots[i].used && i != pilot && tag_ok(slots[i].key, b, (size_t)(n - MAC_LEN), b + n - MAC_LEN)) me = i;
+        if (me < 0) { rejected++; return; }
     }
+    struct slot *sl = &slots[me];
+    int is_pilot = me == pilot;
     uint32_t seq = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24;
+    if (b[3] == 6) { if (is_pilot) zone_forward(seq, b + 9, count); return; }
     int64_t now = now_ms();
     /* Only newer than anything seen with this key (channels and status share the count): no replay. */
-    if (seq <= last_seq) {
+    if (seq <= sl->last_seq) {
         /* The station's copy of the frame just taken (same number, same tag): dropped quietly, never applied. */
-        if (seq == last_seq && !memcmp(b + n - MAC_LEN, last_tag, MAC_LEN)) { copies++; return; }
+        if (seq == sl->last_seq && !memcmp(b + n - MAC_LEN, sl->last_tag, MAC_LEN)) { copies++; return; }
         rejected++;
         return;
     }
-    if (b[3] < 1 || b[3] > 5) { rejected++; return; }
-    last_seq = seq;
-    memcpy(last_tag, b + n - MAC_LEN, MAC_LEN);
+    if (b[3] < 1 || b[3] > 10 || b[3] == 6) { rejected++; return; }
+    sl->last_seq = seq;
+    memcpy(sl->last_tag, b + n - MAC_LEN, MAC_LEN);
+    sl->heard_ms = now;
+    if (b[3] == 7) {
+        /* The pilot offers the drone to a reader (its id as text, NUL-padded) or takes the offer back (no values). */
+        if (!is_pilot) return;
+        char id[SLOT_ID + 1] = "";
+        size_t len = (size_t)count * 2 > SLOT_ID ? SLOT_ID : (size_t)count * 2;
+        char raw[SLOT_ID + 1];
+        memcpy(raw, b + 9, len);
+        raw[len] = 0;
+        slot_id(id, raw);
+        int to = id[0] ? slot_of(id) : -1;
+        offer_to = to != pilot ? to : -1;
+        offer_until = offer_to >= 0 ? now + OFFER_MS : 0;
+        return;
+    }
+    if (b[3] == 10) {  /* a reader accepts the drone offered to it */
+        if (!is_pilot && me == offer_to && now < offer_until) pilot_to(me, "handover");
+        return;
+    }
+    if (b[3] == 8) {  /* a reader takes the drone: only when the pilot has been silent TAKEOVER_MS */
+        if (!is_pilot && now - slots[pilot].heard_ms >= takeover_ms) pilot_to(me, "takeover");
+        return;
+    }
+    if (!is_pilot && b[3] != 2) return;  /* a reader's channels, encoder requests, questions, presets: never taken */
+    if (b[3] == 9) return;
     if (b[3] == 3) {
         char path[ENC_PATH_MAX + 1] = "";
         size_t len = (size_t)count * 2 > ENC_PATH_MAX ? ENC_PATH_MAX : (size_t)count * 2;
@@ -2168,12 +2751,15 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
         last_frame_ms = now;
         frames++;
     } else if (b[3] == 2) {
+        heard_note(now);
+        fc_wish(sl, b, count, from, fromlen, now);
+        if (!is_pilot) {
+            /* A reader: only its wish for the flight controller's data (it sees the flight too, owner 2026-12-11);
+             * nothing else of its request is taken. */
+            fc_keep(sock, now);
+            goto answer;
+        }
         if (count >= 1) fec_set(b[9] | b[10] << 8);
-        int was = fc_reading(now);
-        fc_want = count >= 2 && (b[11] & 1);
-        if (fc_want && !was && fc_fd >= 0) tcflush(fc_fd, TCIFLUSH);  /* only what comes from now on */
-        fc_want_ms = now;
-        if (fc_want) { memcpy(&fc_to, from, sizeof fc_to); fc_tolen = fromlen; }
         if (control_cap) {
             /* (v5, control=2) bit 1 of the second value: the controls on. A change starts from idle: no old
              * channels, no failsafe positions, nothing written until the station's next channels. */
@@ -2186,7 +2772,10 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
             int h = b[9 + 22] | b[9 + 23] << 8;
             hold_ms = h > HOLD_MAX_MS ? HOLD_MAX_MS : h;
         }
+        roam_note(from, fromlen, now);  /* signed and new: a path to the station that works */
+        if (count >= 13) follow_request(from, b[9 + 24] | b[9 + 25] << 8, now);
         fc_keep(sock, now);
+    answer:;
         /* Status (little endian): "UH" version 0x82 seq state frames(u32) rejected(u32) age_ms(u16) failsafe
          * control temp(i16, 0.1 °C) load(u16, ×100) uptime(u32 s) flags(bit 0: /metrics read, bit 1: the video
          * is watched, bit 2: spares go from the video's own port, bit 3: the encoder bridge is there, bit 4: control=2, the
@@ -2198,7 +2787,7 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
          * bit 7 the channels go as CRSF RC_CHANNELS_PACKED)
          * fc_bytes(u32) fc_packets(u32) fc_asks(u32) fc_refused(u32), mlen(u16) then mlen bytes of /metrics lines,
          * then the tag. */
-        uint8_t r[63 + METRICS_MAX + VP_BLOCK + MAC_LEN], tag[32];
+        uint8_t r[63 + METRICS_MAX + SLOT_TEXT_MAX + VP_BLOCK + MAC_LEN], tag[32];
         int64_t age = last_frame_ms < 0 ? 0xFFFF : now - last_frame_ms;
         r[0] = 'U'; r[1] = 'H'; r[2] = VERSION; r[3] = 0x82;
         memcpy(r + 4, b + 4, 4);
@@ -2221,12 +2810,13 @@ static void handle(int sock, const uint8_t *b, int n, struct sockaddr_storage *f
                           (rc_path[0] && rc_proto == RC_CRSF ? 128 : 0));
         memcpy(r + 45, &fc_bytes, 4); memcpy(r + 49, &fc_packets, 4);
         memcpy(r + 53, &fc_asks, 4); memcpy(r + 57, &fc_refused, 4);
-        r[61] = mlen & 0xff; r[62] = mlen >> 8;
         memcpy(r + 63, metrics_text, mlen);
         pthread_mutex_unlock(&health_lock);
+        mlen = (uint16_t)(mlen + slot_text((char *)r + 63 + mlen, SLOT_TEXT_MAX, now));
+        r[61] = mlen & 0xff; r[62] = mlen >> 8;
         size_t len = 63 + mlen;
         if (enc_host[0]) { vp_block(r + len); len += VP_BLOCK; }  /* (bit 5) the video presets on the camera */
-        hmac_sha256(r, len, tag);
+        hmac_sha256k(sl->key, r, len, tag);  /* to the station that asked, with its own key */
         memcpy(r + len, tag, MAC_LEN);
         sendto(sock, r, len + MAC_LEN, 0, (struct sockaddr *)from, fromlen);
         (void)sent;
@@ -2837,6 +3427,13 @@ int main(int argc, char **argv) {
         pthread_t presets;
         pthread_create(&presets, NULL, vp_loop, NULL);
     }
+    if (!zone_set && enc_host[0]) snprintf(zone_host, sizeof zone_host, "%s", enc_host);
+    if (zone_host[0] && zone_port > 0) {
+        memset(&zone_to, 0, sizeof zone_to);
+        zone_to.sin_family = AF_INET;
+        zone_to.sin_port = htons((uint16_t)zone_port);
+        if (inet_pton(AF_INET, zone_host, &zone_to.sin_addr) == 1) zone_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    }
     /* IPv6 and IPv4 on one socket (ZeroTier gives IPv6); plain IPv4 where the kernel has no IPv6. */
     int sock = socket(AF_INET6, SOCK_DGRAM, 0);
     if (sock >= 0) {
@@ -2856,9 +3453,15 @@ int main(int argc, char **argv) {
         addr4.sin_addr.s_addr = htonl(INADDR_ANY);
         if (sock < 0 || bind(sock, (struct sockaddr *)&addr4, sizeof addr4) < 0) { perror("uhagent: udp"); return 3; }
     }
+    if (enc_host[0]) {
+        pthread_t follow;
+        pthread_create(&follow, NULL, follow_loop, NULL);
+    }
     if (fec_start() < 0) { perror("uhagent: fec"); return 3; }
     if (control) rc_open(now_ms());
-    int64_t next = now_ms();
+    int64_t next = now_ms(), keys_next = 0;
+    slots[0].heard_ms = next;  /* the pilot's silence counts from the agent's start */
+    mkdir(keys_dir, 0700);
     for (;;) {
         /* Slept to the microsecond: a wait cut to whole milliseconds woke the loop several times a tick for nothing. */
         int64_t due = next;
@@ -2886,6 +3489,8 @@ int main(int argc, char **argv) {
             if (fec_sock >= 0 && fec_pct > 0 && FD_ISSET(fec_sock, &rd)) fec_read(now_ms());
         }
         now = now_ms();
+        if (now >= keys_next) { keys_take(now); keys_next = now + 1000; }
+        roam_tick(sock, now);
         fec_tick(now);
         if (fc_watch(now) && now >= fc_next_ms) {
             fc_read(sock, now);
