@@ -119,6 +119,12 @@ static int g_port0_cropped;
 static int g_roi_on;
 static UhZRect g_roi_rect;
 static int g_roi_qp;
+/* The last ROI the encoder refused: the same one is not asked again every frame (2.1.26 on the drone: ~8 refusals
+ * and log lines a second, 0.5 MB of /tmp/waybeam.log in 25 minutes); again only after UH_ZONE_ROI_RETRY_MS. */
+static UhZRect g_roi_refused_rect;
+static int g_roi_refused_qp;
+static uint64_t g_roi_refused_at;
+#define UH_ZONE_ROI_RETRY_MS 10000
 static uint64_t g_save_due;     /* settings changed: write them at this time (0 = nothing to write), under g_lock */
 /* the camera's own tracker: the station's commands (under g_lock) and where its lines go (the agent) */
 static UhZoneTrackCmd g_cmd_lock;
@@ -340,12 +346,16 @@ static void roi_off(void)
 static void roi_set(UhZRect r, int qp)
 {
 	MI_VENC_RoiCfg_t roi;
+	MI_S32 ret;
 
 	if (!qp || !r.w || !r.h) {
 		roi_off();
 		return;
 	}
 	if (g_roi_on && g_roi_qp == qp && !memcmp(&g_roi_rect, &r, sizeof(r)))
+		return;
+	if (g_roi_refused_at && g_roi_refused_qp == qp && !memcmp(&g_roi_refused_rect, &r, sizeof(r)) &&
+		now_us() - g_roi_refused_at < (uint64_t)UH_ZONE_ROI_RETRY_MS * 1000u)
 		return;
 	memset(&roi, 0, sizeof(roi));
 	roi.u32Index = UH_ZONE_ROI_INDEX;
@@ -356,12 +366,20 @@ static void roi_set(UhZRect r, int qp)
 	roi.stRect.u32Top = r.y;
 	roi.stRect.u32Width = r.w;
 	roi.stRect.u32Height = r.h;
-	if (MI_VENC_SetRoiCfg(g_venc_chn, &roi) == 0) {
+	ret = MI_VENC_SetRoiCfg(g_venc_chn, &roi);
+	if (ret == 0) {
 		g_roi_on = 1;
 		g_roi_rect = r;
 		g_roi_qp = qp;
+		g_roi_refused_at = 0;
 	} else {
-		fprintf(stderr, "[uh_zone] ROI %ux%u at %u,%u qp %+d refused\n", r.w, r.h, r.x, r.y, qp);
+		int again = g_roi_refused_at && g_roi_refused_qp == qp && !memcmp(&g_roi_refused_rect, &r, sizeof(r));
+		if (!again)  /* once per new request, not at every retry */
+			fprintf(stderr, "[uh_zone] ROI %ux%u at %u,%u qp %+d refused (0x%08x)\n", r.w, r.h, r.x, r.y, qp,
+				(unsigned)ret);
+		g_roi_refused_rect = r;
+		g_roi_refused_qp = qp;
+		g_roi_refused_at = now_us();
 		g_roi_on = 0;
 	}
 }
@@ -721,10 +739,14 @@ static int trk_frame(Trk *k, Port *p, const ZoneFrameData *fr, uint64_t now, int
 		(void)uh_track_step(&k->t);
 		tracked = 1;
 	}
-	if (tracked) {
+	{
+		/* every frame taken counts against the budget, also one only kept while armed (2.1.26 charged only the
+		 * tracked ones: armed, nothing held, every whole field at the sensor's 30 fps was resampled outside it) */
 		uint64_t spent = cpu_us() - c0;
 		k->tokens -= (double)spent;
 		k->cpu_sum += spent;
+	}
+	if (tracked) {
 		k->steps++;
 		/* out of the frame UH_TRACK_OUT_MS = released (owner 2026-12-11), here too: the link may be gone */
 		if (k->t.state == UH_TRACK_OUT) {
