@@ -111,7 +111,7 @@ static void test_json(void)
 	st.trk_cpu = 100.0;
 	st.trk_fps = 60.0;
 	strcpy(st.trk_mode, "m");
-	strcpy(st.trk_err, "no-input-and-mor");
+	strcpy(st.trk_err, "no-input-and-mo");
 	n = uh_zone_status_json(buf, sizeof(buf), &st);
 	CHECK(n > 0 && n < 600);
 	CHECK(strstr(buf, "\"place\":\"free\"") && strstr(buf, "\"active\":true") && !strstr(buf, "\\\""));
