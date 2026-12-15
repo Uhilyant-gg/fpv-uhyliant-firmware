@@ -77,7 +77,12 @@ export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo loca
 # GITHUB_VERSION («uhiles+<hash>», under the login banner); BUILD_ID/BUILD_OPTION stay «uhyliant» (the station reads them).
 export GIT_BRANCH=uhiles
 export BUILD_ID="uhyliant-$GIT_HASH"
-export UHYLIANT_VERSION=${UHYLIANT_VERSION:-0.2.23-$GIT_HASH}
+# The version = the station's (owner 2026-12-15: «версії прошивки камери і прошивки станції мають збігатися»): a commit
+# tagged vX.Y.Z builds Uhiles X.Y.Z (the station X.Y.Z pins it); any other build is 0.0.0-dev-<hash>, older than every
+# release. Nothing to bump by hand any more (the old number in this file was forgotten twice: 0.2.9, 0.2.23).
+TAG=$(git -C "$ROOT" tag --points-at HEAD 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+RELEASE=${TAG#v}
+export UHYLIANT_VERSION=${UHYLIANT_VERSION:-${RELEASE:-0.0.0-dev-$GIT_HASH}}
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
@@ -99,5 +104,5 @@ for f in "$SRC"/output/images/*.tgz; do
 	cp "$f" "$OUT/$(basename "$f" | sed 's/^openipc\.\(.*\)-nor-uhyliant/uhiles.\1-nor/')"
 done
 cp "$SRC"/output/target/usr/lib/os-release "$OUT"/os-release
-python3 "$ROOT/tools/check_image.py" --board "$BOARD" --out "$OUT" --target "$SRC/output/target"
+python3 "$ROOT/tools/check_image.py" --board "$BOARD" --out "$OUT" --target "$SRC/output/target" ${RELEASE:+--version "$RELEASE"}
 say "done: $OUT"

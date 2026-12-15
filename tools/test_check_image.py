@@ -1,3 +1,4 @@
+import hashlib
 import json
 import struct
 import sys
@@ -9,8 +10,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 import check_image  # noqa: E402
 
 
-# An ELF header (32-bit, little endian) of type ET_DYN, and the dynamic symbols the hardening flags leave.
-HARDENED_AGENT = b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack("<H", 3) + b"..__stack_chk_fail\0__snprintf_chk\0"
+# An ELF header (32-bit, little endian) of type ET_DYN: the station's static-pie agent build.
+HARDENED_AGENT = b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack("<H", 3) + b"station build"
+AGENT_MD5 = hashlib.md5(HARDENED_AGENT).hexdigest()
 
 
 def uimage(body: bytes) -> bytes:
@@ -70,8 +72,8 @@ class CheckImage(unittest.TestCase):
         )
         (self.target / "etc/openipc_banner").write_text("Uhiles ... built on OpenIPC\n")
 
-    def check(self):
-        return check_image.check("ssc30kq_uhyliant", self.out, self.target)
+    def check(self, version=None):
+        return check_image.check("ssc30kq_uhyliant", self.out, self.target, agent_md5=AGENT_MD5, version=version)
 
     def test_good_image(self):
         info, errors = self.check()
@@ -185,17 +187,25 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("ramoops.ko" in e for e in errors))
 
-    def test_agent_hardened(self):
+    def test_agent_is_the_stations_build(self):
+        info, errors = self.check()
+        self.assertEqual(errors, [])
+        self.assertEqual(info["agent_md5"], AGENT_MD5, "for the station's firmware_pin agent_md5")
         agent = self.target / "usr/bin/uhagent"
         agent.write_bytes(HARDENED_AGENT.replace(struct.pack("<H", 3), struct.pack("<H", 2), 1))
         _, errors = self.check()
         self.assertTrue(any("PIE" in e for e in errors), errors)
-        agent.write_bytes(HARDENED_AGENT.replace(b"__snprintf_chk", b"snprintf"))
+        agent.write_bytes(HARDENED_AGENT + b"stripped again")
         _, errors = self.check()
-        self.assertTrue(any("FORTIFY" in e for e in errors), errors)
-        agent.write_bytes(HARDENED_AGENT.replace(b"__stack_chk_fail", b"abort"))
-        _, errors = self.check()
-        self.assertTrue(any("stack protector" in e for e in errors), errors)
+        self.assertTrue(any("AGENT_MD5" in e for e in errors), errors)
+        _, errors = check_image.check("ssc30kq_uhyliant", self.out, self.target)
+        self.assertTrue(any("no AGENT_MD5" in e for e in errors), errors)
+
+    def test_a_tagged_build_carries_the_tag_number(self):
+        _, errors = self.check(version="0.1.0")
+        self.assertEqual(errors, [])
+        _, errors = self.check(version="2.1.25")
+        self.assertTrue(any("2.1.25" in e for e in errors), errors)
 
     def test_ssh_not_on_every_address(self):
         (self.target / "etc/init.d/S50dropbear").write_text('DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"\n')
