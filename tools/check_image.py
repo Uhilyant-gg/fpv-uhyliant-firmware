@@ -50,6 +50,8 @@ REQUIRED = [
     "etc/init.d/S03uhlastboot",
     "etc/init.d/S04uhipv6",
     "usr/share/uhyliant/waybeam-image.conf",
+    "usr/bin/uhssh",
+    "etc/init.d/S51uhssh",
 ]
 # Waybeam keys every image must set again after an update (S01uhforget, waybeam-image.conf), and the ones it must
 # leave to the station (set live).
@@ -115,6 +117,23 @@ def check_image_conf(target: Path, waybeam: dict) -> list[str]:
     for key in LIVE_KEYS:
         if key in conf:
             errors.append(f"waybeam-image.conf must not set {key}: the station sets it live")
+    return errors
+
+
+def agent_hardening(binary: bytes) -> list[str]:
+    """The agent parses packets from the network as root (audit 2026-12-15, №6): built as a PIE with the stack
+    protector and FORTIFY (uhagent.mk). Read from the ELF itself: its type (ET_DYN = PIE) and the dynamic symbols the
+    flags leave (names survive stripping)."""
+    errors = []
+    if binary[:4] != b"\x7fELF" or len(binary) < 18:
+        return ["usr/bin/uhagent is not an ELF program"]
+    e_type = struct.unpack_from("<H" if binary[5] == 1 else ">H", binary, 16)[0]
+    if e_type != 3:
+        errors.append("uhagent must be a PIE (-fPIE -pie): ET_DYN")
+    if b"__stack_chk_fail" not in binary:
+        errors.append("uhagent must be built with the stack protector (-fstack-protector-strong)")
+    if not re.search(rb"__[a-z0-9_]+_chk\x00", binary.replace(b"__stack_chk_fail", b"")):
+        errors.append("uhagent must be built with FORTIFY (-D_FORTIFY_SOURCE=2)")
     return errors
 
 
@@ -214,6 +233,12 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
             errors.append("waybeam cannot send to an IPv6 address (waybeam-ipv6.patch)")
         if b"uhyliant" not in waybeam_bin:
             errors.append("waybeam has no resilience preset «uhyliant» (intra refresh)")
+        dropbear_listen = (target / "usr/bin/uhssh").read_text() if (target / "usr/bin/uhssh").exists() else ""
+        if "uhssh" not in dropbear or "-p 22 " in dropbear.split("DAEMON_ARGS=", 1)[-1].split("\n", 1)[0] + " ":
+            errors.append("dropbear must listen only where uhssh says (the cable LAN, the tunnel), not on every address")
+        if "wlan" in re.sub(r"#.*", "", dropbear_listen).replace("never wlan", ""):
+            errors.append("uhssh must never listen on Wi-Fi")
+        errors += agent_hardening((target / "usr/bin/uhagent").read_bytes())
         info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))
     return info, errors
 

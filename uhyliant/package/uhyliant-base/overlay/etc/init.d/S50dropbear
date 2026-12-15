@@ -3,7 +3,15 @@
 DAEMON="dropbear"
 PIDFILE="/var/run/$DAEMON.pid"
 # FPV Uhyliant: keys only. -s = no password login for anyone, -g = none for root either; no -B (blank passwords).
-DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"
+DAEMON_ARGS="-R -k -K 300 -s -g"
+# Where it listens (audit 2026-12-15, №5): uhssh names the cable's private IPv4 addresses, the tunnel's and 127.0.0.1;
+# never Wi-Fi or a public address. uhssh broken or missing (it always names at least 127.0.0.1): every address as
+# before, never a camera nobody can log in to.
+listen_args() {
+	listen=$(/usr/bin/uhssh args 2>/dev/null)
+	[ -n "$listen" ] || listen="-p 22"
+	echo "$listen"
+}
 
 # This script keeps its pidfile, unlike the other init scripts. dropbear forks
 # a child per SSH session, and every one of them shares the listener's name and
@@ -17,7 +25,7 @@ DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"
 start() {
 	echo -n "Starting $DAEMON: "
 	umask 077
-	start-stop-daemon -S -q -p "$PIDFILE" -x "$DAEMON" -- $DAEMON_ARGS
+	start-stop-daemon -S -q -p "$PIDFILE" -x "$DAEMON" -- $DAEMON_ARGS $(listen_args)
 	if [ $? -eq 0 ]; then
 		echo "OK"
 	else

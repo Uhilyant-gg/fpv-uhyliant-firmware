@@ -1,0 +1,15 @@
+#!/bin/sh
+# FPV Uhyliant: SSH follows the camera's addresses (uhssh): a new cable or tunnel address = the listener started again.
+case "$1" in
+start)
+	start-stop-daemon -S -b -q -m -p /var/run/uhssh.pid -x /bin/sh -- /usr/bin/uhssh watch
+	;;
+stop)
+	start-stop-daemon -K -q -p /var/run/uhssh.pid 2>/dev/null
+	rm -f /var/run/uhssh.pid
+	;;
+restart)
+	"$0" stop
+	"$0" start
+	;;
+esac

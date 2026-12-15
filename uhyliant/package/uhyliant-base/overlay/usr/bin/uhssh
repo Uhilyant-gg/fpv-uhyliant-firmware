@@ -1,0 +1,64 @@
+#!/bin/sh
+# FPV Uhyliant: where SSH listens (audit 2026-12-15, №5). Only the station's own networks, never the internet or Wi-Fi:
+#   - the cable (eth*): its PRIVATE IPv4 addresses (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10): the station's LAN;
+#   - the group's WireGuard tunnel (wg*): its IPv4 addresses;
+#   - 127.0.0.1 (the camera itself).
+# Never wlan* (a Wi-Fi dongle), never a public address on the cable, never IPv6 (the station logs in over IPv4: its
+# LAN or the tunnel; a global IPv6 on Starlink would put SSH on the internet).
+# There is no firewall in the image (no netfilter: the kernel is 23 KB from its limit), so dropbear itself is bound
+# to these addresses. A new address (DHCP, the tunnel coming up) restarts only the listener: open SSH sessions stay.
+#   uhssh args     dropbear's -p arguments for now
+#   uhssh watch    every UHSSH_EVERY s: the addresses changed -> the listener is started again with the new ones
+# Escape hatch for a bench with a UART: /etc/uhyliant/ssh_everywhere (a file) = listen on all addresses as before.
+EVERYWHERE=${UHSSH_EVERYWHERE:-/etc/uhyliant/ssh_everywhere}
+EVERY=${UHSSH_EVERY:-3}
+RESTART=${UHSSH_RESTART:-/etc/init.d/S50dropbear restart}
+PORT=22
+
+# The addresses, one per line (at most 9 + the loopback: dropbear takes 10 listeners).
+addrs() {
+	echo 127.0.0.1
+	ip -o -4 addr show 2>/dev/null | awk '
+	{
+		dev = $2; sub(/:$/, "", dev); sub(/@.*/, "", dev)
+		ad = ""
+		for (i = 3; i < NF; i++) if ($i == "inet") { ad = $(i + 1); break }
+		sub(/\/.*/, "", ad)
+		if (ad == "" || ad !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
+		split(ad, o, ".")
+		if (dev ~ /^wg/) { print ad; next }
+		if (dev !~ /^eth[0-9]+$/) next
+		if (o[1] == 10 || (o[1] == 172 && o[2] >= 16 && o[2] <= 31) || (o[1] == 192 && o[2] == 168) ||
+		    (o[1] == 169 && o[2] == 254) || (o[1] == 100 && o[2] >= 64 && o[2] <= 127)) print ad
+	}' | awk '!seen[$0]++' | head -n 9
+}
+
+args() {
+	if [ -e "$EVERYWHERE" ]; then
+		echo "-p $PORT"
+		return
+	fi
+	out=""
+	for a in 127.0.0.1 $(addrs | grep -v '^127\.0\.0\.1$'); do out="$out -p $a:$PORT"; done
+	echo "${out# }"
+}
+
+case "$1" in
+args) args ;;
+watch)
+	last=$(args)
+	while :; do
+		sleep "$EVERY"
+		now=$(args)
+		if [ "$now" != "$last" ]; then
+			logger -t uhssh "listen addresses changed: $(echo "$now" | wc -w | awk '{print $1 / 2}') now" 2>/dev/null
+			$RESTART >/dev/null 2>&1
+			last=$now
+		fi
+	done
+	;;
+*)
+	echo "usage: uhssh args|watch" >&2
+	exit 1
+	;;
+esac
