@@ -64,6 +64,7 @@
  *                             uhguard counts the station as there while it comes; empty = not written)
  *   failsafe=stop|hold|values  timeout_ms=500  hold_ms=3000  fs=1500,1500,1000,1500,...
  *   metrics=127.0.0.1:80  temp_cmd=ipcinfo --temp      (tests point them elsewhere)
+ *   heat=900,1000             (the chip's temperatures, 0.1 °C, from which the video is eased: see «heat» below)
  *   fec=0                     (spares in %, until the station asks otherwise)
  *   encoder=127.0.0.1:80      (the encoder's local HTTP API for type 3; empty = none)
  *   zone=127.0.0.1:5771       (Uhiles' uh_zone fast path for type 6; default: the encoder's host, port 5771; empty
@@ -106,7 +107,7 @@
 
 #define VERSION 5
 #define METRICS_MAX 700 /* bytes of /metrics lines in one status answer */
-#define METRICS_OWN 200 /* room kept at the end for the agent's own lines (uh_cpu_busy_pct, uh_fps, uh_zone_fast, uh_roam, uh_boot, uh_lat) */
+#define METRICS_OWN 230 /* room kept at the end for the agent's own lines (uh_cpu_busy_pct, uh_fps, uh_zone_fast, uh_roam, uh_boot, uh_lat, uh_heat) */
 #define ENC_PATH_MAX 64  /* bytes of an encoder request's path */
 #define ENC_BODY_MAX 600 /* bytes of the encoder's answer passed back */
 #define MAX_CH 16
@@ -140,6 +141,20 @@ static char heard_path[128] = "/tmp/uhagent.heard";
 static char boot_path[96] = "/tmp/uhboot";
 static char tape_path[96] = "/tmp/uhtape";
 #define TAPE_LINES 30
+/* Heat (audit 2026-12-15, №9; NOT verified on hardware: the thresholds are a cautious guess until the «нагрів» test on
+ * the drone). The chip's temperature (read every 5 s) eases the video, never stops anything, in flight or not:
+ *   level 1 from HEAT_WARM_DC: the bitrate × HEAT_WARM_PCT %, at most HEAT_FPS frames;
+ *   level 2 from HEAT_HOT_DC:  the bitrate × HEAT_HOT_PCT %,  at most HEAT_FPS frames;
+ * a level is left only HEAT_BACK_DC under its threshold (no flapping). Never under the pilot's lowest limit, never
+ * higher than what was asked. The camera keeps sending; the station shows the level on the OSD (uh_heat). The
+ * thresholds can be changed without a new agent: heat=<warm>,<hot> in the config (0.1 °C). The station's own colours
+ * (camera_temp.py: amber from 80 °C, red from 90 °C) say the same: from 90 °C the camera eases off. */
+#define HEAT_WARM_DC 900
+#define HEAT_HOT_DC 1000
+#define HEAT_BACK_DC 50
+#define HEAT_WARM_PCT 75
+#define HEAT_HOT_PCT 50
+#define HEAT_FPS 30
 #define HEARD_EVERY_MS 5000
 /* hold_ms: the pilot's «Тримати останні команди» (owner 2026-12-10: typed in seconds, 3 s recommended, ≤10 s); the
  * station also sends it in every status request (value 11), taken at once: no restart, in the air too. */
@@ -195,6 +210,10 @@ static int control_cap = 0;
 static char metrics_host[64] = "127.0.0.1";
 static int metrics_port = 80;
 static char temp_cmd[128] = "ipcinfo --temp";
+static int heat_warm_dc = HEAT_WARM_DC, heat_hot_dc = HEAT_HOT_DC;
+/* 0 none, 1 warm, 2 hot: written by the health thread only, read by the presets thread (an int: no lock needed). */
+static volatile int heat_level = 0;
+static uint32_t heat_rises = 0;  /* how many times a level went up, ever (the station's report) */
 static int fec_pct = 0, fec_test_port = 0;
 static char enc_host[64] = "";
 static int enc_port = 80, watch_always = 0;
@@ -325,6 +344,10 @@ static void load_config(const char *path) {
         else if (!strcmp(line, "encfloor")) snprintf(floor_path, sizeof floor_path, "%s", v);
         else if (!strcmp(line, "encfloor_seen")) snprintf(floor_seen_path, sizeof floor_seen_path, "%s", v);
         else if (!strcmp(line, "mi_proc")) snprintf(mi_proc, sizeof mi_proc, "%s", v);
+        else if (!strcmp(line, "heat")) {
+            int a = 0, b = 0;
+            if (sscanf(v, "%d,%d", &a, &b) == 2 && a >= 300 && a < b && b <= 1400) { heat_warm_dc = a; heat_hot_dc = b; }
+        }
         else if (!strcmp(line, "uhfps")) snprintf(uhfps_path, sizeof uhfps_path, "%s", v);
         else if (!strcmp(line, "modules")) snprintf(modules_path, sizeof modules_path, "%s", v);
         else if (!strcmp(line, "sensors")) snprintf(sensors_dir, sizeof sensors_dir, "%s", v);
@@ -632,6 +655,34 @@ static char metrics_text[METRICS_MAX + 1] = "";
 #define ROAM_LEVEL 1 /* finding the station again (see roam_tick): the line «uh_roam» */
 static uint32_t roam_hellos = 0, roam_follows = 0, follow_fails = 0;
 
+/* The heat level from a new reading (see HEAT_WARM_DC). An unknown reading changes nothing: a failed `ipcinfo` must
+ * neither ease the video nor give it back. */
+static int heat_next(int level, int t, int warm, int hot) {
+    if (t == 0x7FFF) return level;
+    int want = t >= hot ? 2 : t >= warm ? 1 : 0;
+    if (want >= level) return want;
+    while (level > 0 && t < (level == 2 ? hot : warm) - HEAT_BACK_DC) level--;
+    return level;
+}
+
+static void heat_note(int t) {
+    int next = heat_next(heat_level, t, heat_warm_dc, heat_hot_dc);
+    if (next == heat_level) return;
+    if (next > heat_level) heat_rises++;
+    fprintf(stderr, "uhagent: heat level %d -> %d at %d.%d C\n", heat_level, next, t / 10, t % 10);
+    heat_level = next;
+}
+
+/* The video eased for the heat: the bitrate and frames the encoder is given (never higher than asked, never under the
+ * pilot's lowest limit unless asked lower). */
+static void heat_cap(int level, int low_kbps, int *kbps, int *fps) {
+    if (level <= 0 || *kbps <= 0) return;
+    int k = (int)((int64_t)*kbps * (level >= 2 ? HEAT_HOT_PCT : HEAT_WARM_PCT) / 100);
+    if (k < low_kbps) k = low_kbps;
+    if (k < *kbps) *kbps = k;
+    if (*fps > HEAT_FPS) *fps = HEAT_FPS;
+}
+
 static void read_temp(void) {
     FILE *p = popen(temp_cmd, "r");
     char line[64] = "";
@@ -647,6 +698,7 @@ static void read_temp(void) {
     pthread_mutex_lock(&health_lock);
     temp_dc = t;
     pthread_mutex_unlock(&health_lock);
+    heat_note(t);
 }
 
 static void read_proc(void) {
@@ -914,6 +966,9 @@ static void read_metrics(void) {
         used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_lat %d %d %d\n", 100000 / fps_real10, wave,
                                  kbit10);
     }
+    /* «uh_heat <level 0|1|2> <warm 0.1 °C> <hot 0.1 °C> <rises>»: the video eased for the chip's heat (old stations skip it). */
+    used += (size_t)snprintf(kept + used, sizeof kept - used, "uh_heat %d %d %d %u\n", heat_level, heat_warm_dc,
+                             heat_hot_dc, heat_rises);
     metrics_ok = ok;
     memcpy(metrics_text, kept, used + 1);
     pthread_mutex_unlock(&health_lock);
@@ -1939,7 +1994,7 @@ static int sensor_bin_auto(char *out, size_t cap) {
             size_t n = strlen(e->d_name);
             if (n < 5 || strcmp(e->d_name + n - 4, ".bin")) continue;
             if (found++) break;
-            snprintf(out, cap, "%s/%s", sensors_dir, e->d_name);
+            if (snprintf(out, cap, "%s/%s", sensors_dir, e->d_name) >= (int)cap) found = 2;  /* too long: none */
         }
         closedir(d);
     }
@@ -2260,6 +2315,7 @@ static void *vp_loop(void *unused) {
                 }
             }
         }
+        heat_cap(heat_level, lim_min_k, &kbps, &fps);  /* the chip is hot: eased, never stopped (see HEAT_WARM_DC) */
         was_sel = sel;
         vp_out = out;
         pthread_mutex_unlock(&vp_lock);

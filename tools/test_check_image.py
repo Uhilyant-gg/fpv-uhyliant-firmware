@@ -9,6 +9,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 import check_image  # noqa: E402
 
 
+# An ELF header (32-bit, little endian) of type ET_DYN, and the dynamic symbols the hardening flags leave.
+HARDENED_AGENT = b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack("<H", 3) + b"..__stack_chk_fail\0__snprintf_chk\0"
+
+
 def uimage(body: bytes) -> bytes:
     return struct.pack(">IIII", 0x27051956, 0, 0, len(body)) + b"\0" * 48 + body
 
@@ -29,7 +33,10 @@ class CheckImage(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x")
         (self.target / "etc/shadow").write_text("root:*:19477::::::\n")
-        (self.target / "etc/init.d/S50dropbear").write_text('DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"\n')
+        (self.target / "etc/init.d/S50dropbear").write_text(
+            'DAEMON_ARGS="-R -k -K 300 -s -g"\nlisten=$(/usr/bin/uhssh args)\n'
+        )
+        (self.target / "usr/bin/uhagent").write_bytes(HARDENED_AGENT)
         (self.target / "etc/waybeam.json").write_text(
             json.dumps(
                 {
@@ -177,6 +184,23 @@ class CheckImage(unittest.TestCase):
         (self.target / "lib/modules/4.9.84/kernel/fs/pstore/ramoops.ko").unlink()
         _, errors = self.check()
         self.assertTrue(any("ramoops.ko" in e for e in errors))
+
+    def test_agent_hardened(self):
+        agent = self.target / "usr/bin/uhagent"
+        agent.write_bytes(HARDENED_AGENT.replace(struct.pack("<H", 3), struct.pack("<H", 2), 1))
+        _, errors = self.check()
+        self.assertTrue(any("PIE" in e for e in errors), errors)
+        agent.write_bytes(HARDENED_AGENT.replace(b"__snprintf_chk", b"snprintf"))
+        _, errors = self.check()
+        self.assertTrue(any("FORTIFY" in e for e in errors), errors)
+        agent.write_bytes(HARDENED_AGENT.replace(b"__stack_chk_fail", b"abort"))
+        _, errors = self.check()
+        self.assertTrue(any("stack protector" in e for e in errors), errors)
+
+    def test_ssh_not_on_every_address(self):
+        (self.target / "etc/init.d/S50dropbear").write_text('DAEMON_ARGS="-R -k -p 22 -K 300 -s -g"\n')
+        _, errors = self.check()
+        self.assertTrue(any("uhssh" in e for e in errors), errors)
 
     def test_too_big_for_a_slot(self):
         (self.out / "firmware.bin").write_bytes(uimage(b"k") + b"r" * (7 * 1024 * 1024))
