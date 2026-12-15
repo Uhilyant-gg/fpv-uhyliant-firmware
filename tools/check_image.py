@@ -120,24 +120,36 @@ def check_image_conf(target: Path, waybeam: dict) -> list[str]:
     return errors
 
 
-def agent_hardening(binary: bytes) -> list[str]:
-    """The agent parses packets from the network as root (audit 2026-12-15, №6): built as a PIE with the stack
-    protector and FORTIFY (uhagent.mk). Read from the ELF itself: its type (ET_DYN = PIE) and the dynamic symbols the
-    flags leave (names survive stripping)."""
+def agent_check(binary: bytes, md5: str | None) -> list[str]:
+    """The image's agent is the station's own build, byte for byte (owner 2026-12-15; drone check 2.1.24): its md5 is
+    AGENT_MD5 of openipc.lock (tools/sync_agent.py). Hardened by the station's build: a static PIE (ET_DYN) with the
+    stack protector (its CI runs it under qemu); a stripped static program has no symbol names left to look at here."""
     errors = []
     if binary[:4] != b"\x7fELF" or len(binary) < 18:
         return ["usr/bin/uhagent is not an ELF program"]
     e_type = struct.unpack_from("<H" if binary[5] == 1 else ">H", binary, 16)[0]
     if e_type != 3:
-        errors.append("uhagent must be a PIE (-fPIE -pie): ET_DYN")
-    if b"__stack_chk_fail" not in binary:
-        errors.append("uhagent must be built with the stack protector (-fstack-protector-strong)")
-    if not re.search(rb"__[a-z0-9_]+_chk\x00", binary.replace(b"__stack_chk_fail", b"")):
-        errors.append("uhagent must be built with FORTIFY (-D_FORTIFY_SOURCE=2)")
+        errors.append("uhagent must be a PIE (the station's static-pie build): ET_DYN")
+    if not md5:
+        errors.append("openipc.lock has no AGENT_MD5 (tools/sync_agent.py)")
+    elif hashlib.md5(binary).hexdigest() != md5:
+        errors.append("usr/bin/uhagent is not the station's agent build (AGENT_MD5): something changed its bytes")
     return errors
 
 
-def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
+def lock_values(path: Path) -> dict:
+    """openipc.lock as {NAME: value}."""
+    out = {}
+    for line in path.read_text().splitlines():
+        key, sep, value = line.partition("=")
+        if sep and not key.startswith("#"):
+            out[key.strip()] = value.strip()
+    return out
+
+
+def check(
+    board: str, out: Path, target: Path | None, agent_md5: str | None = None, version: str | None = None
+) -> tuple[dict, list[str]]:
     errors = []
     firmware = (out / "firmware.bin").read_bytes()
     kernel = uimage_size(firmware)
@@ -169,6 +181,8 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
                 errors.append(f"must not be in the image: {rel}")
         if release.get("BUILD_OPTION") != "uhyliant" or not release.get("UHYLIANT_VERSION"):
             errors.append("os-release has no BUILD_OPTION=uhyliant / UHYLIANT_VERSION")
+        if version and release.get("UHYLIANT_VERSION") != version:
+            errors.append(f"os-release UHYLIANT_VERSION must be {version} (the tag = the station's version)")
         if release.get("VERSION") != release.get("UHYLIANT_VERSION"):
             errors.append("os-release VERSION must be our version (UHYLIANT_VERSION), not OpenIPC's")
         if release.get("NAME") != "Uhiles" or not release.get("PRETTY_NAME", "").startswith("Uhiles "):
@@ -238,7 +252,9 @@ def check(board: str, out: Path, target: Path | None) -> tuple[dict, list[str]]:
             errors.append("dropbear must listen only where uhssh says (the cable LAN, the tunnel), not on every address")
         if "wlan" in re.sub(r"#.*", "", dropbear_listen).replace("never wlan", ""):
             errors.append("uhssh must never listen on Wi-Fi")
-        errors += agent_hardening((target / "usr/bin/uhagent").read_bytes())
+        agent = (target / "usr/bin/uhagent").read_bytes()
+        info["agent_md5"] = hashlib.md5(agent).hexdigest()  # the station's firmware_pin «agent_md5»
+        errors += agent_check(agent, agent_md5)
         info["developer_keys"] = sorted(p.name for p in (target / "usr/share/uhyliant/keys").glob("*.pub"))
     return info, errors
 
@@ -248,8 +264,11 @@ def main(argv=None) -> int:
     parser.add_argument("--board", required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--target", type=Path)
+    parser.add_argument("--version", help="the UHYLIANT_VERSION a tagged build must carry")
+    parser.add_argument("--lock", type=Path, default=Path(__file__).resolve().parent.parent / "openipc.lock")
     args = parser.parse_args(argv)
-    info, errors = check(args.board, args.out, args.target)
+    md5 = lock_values(args.lock).get("AGENT_MD5")
+    info, errors = check(args.board, args.out, args.target, agent_md5=md5, version=args.version)
     (args.out / "manifest.json").write_text(json.dumps(info, indent=2) + "\n")
     print(json.dumps({k: info[k] for k in ("board", "firmware_bin", "kernel_size", "rootfs_size")}, indent=2))
     for error in errors:

@@ -58,16 +58,18 @@ jobs:
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_fps_core uhyliant/waybeam/tests/test_uh_fps_core.c uhyliant/waybeam/src/uh_fps_core.c
           /tmp/test_uh_fps_core
-      - name: Agent source matches the station's pinned commit
-        run: |
-          . ./openipc.lock
-          curl -fsSL "https://raw.githubusercontent.com/$STATION_REPO/$AGENT_COMMIT/src/agent/uhagent.c" -o /tmp/uhagent.c
-          cmp /tmp/uhagent.c uhyliant/package/uhagent/src/uhagent.c
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: The image's agent is the station's own build at AGENT_COMMIT, byte for byte
+        # The station's tools/build_agent.py with its pinned zig (the same bytes on Windows and Linux).
+        run: python tools/sync_agent.py --check --install
       - name: Agent pin is not behind the station's main (a notice, never a failure)
         run: |
           . ./openipc.lock
+          curl -fsSL "https://raw.githubusercontent.com/$STATION_REPO/$AGENT_COMMIT/src/agent/uhagent.c" -o /tmp/uhagent-pin.c
           curl -fsSL "https://raw.githubusercontent.com/$STATION_REPO/main/src/agent/uhagent.c" -o /tmp/uhagent-main.c || exit 0
-          if ! cmp -s /tmp/uhagent-main.c uhyliant/package/uhagent/src/uhagent.c; then
+          if ! cmp -s /tmp/uhagent-main.c /tmp/uhagent-pin.c; then
             echo "::notice::the station's agent has moved on since AGENT_COMMIT: run tools/sync_agent.py before the next image"
           fi
       - name: No private key or password in the repository
@@ -84,6 +86,11 @@ jobs:
         board: [ssc30kq_uhyliant]
     steps:
       - uses: actions/checkout@v4
+      - name: A release tag is the station's version (vX.Y.Z)
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          echo "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag $GITHUB_REF_NAME: must be vX.Y.Z = the station release"; exit 1; }
+          git tag --points-at HEAD | grep -qx "$GITHUB_REF_NAME"
       - name: Host packages
         run: |
           sudo apt-get update -qq
