@@ -7,6 +7,11 @@
 #    the hung boot left no log), then once a minute; only when the log changed: ≤ 16 KB a write, ≤ 18 + 60 writes an
 #    hour (a few erase cycles a day spread over the 9 MB data partition). Each copy names its boot. The camera
 #    forgets its operator at power-off (S01uhforget): addresses and key prints never reach the flash copy;
+#  - the camera's numbers (the black box of numbers, audit 2026-12-15): the agent writes a line every 10 s (uptime,
+#    chip temperature, load, CPU busy, frames, bitrate, seconds since a station was heard) to the RAM ring /tmp/uhtape
+#    (30 lines); the copy below carries it after a line «# tape», so a hang the watchdog resets (that clears RAM)
+#    still leaves the last minutes of numbers. No more writes than the log alone could cause: it is the same copy,
+#    written in the same rounds (≤ 18 + 60 an hour) — it only changes whenever the numbers do. No addresses in them;
 #  - a pulse «alive» (/etc/uhyliant/alive: boot id + uptime, 40 bytes) every 5 min while the log stays unchanged: a
 #    quiet camera's copy no longer looks like it died at its last log line (2026-12-10: the copy said 17:13, it ran to
 #    17:24); S03uhlastboot reports it as «alive=» (≤12 tiny writes an hour);
@@ -22,6 +27,7 @@ EARLY_UNTIL=180
 EARLY_EVERY=10
 SAVE_EVERY=60
 ALIVE=${UHLL_ALIVE:-${FLASH%/*}/alive}
+TAPE=${UHLL_TAPE:-/tmp/uhtape}
 ALIVE_EVERY=300
 LOOPS=${UHLL_LOOPS:-0} # tests only: stop after this many rounds
 
@@ -50,13 +56,15 @@ while true; do
 	fi
 	rounds=$((rounds + 1))
 	now=$(logread 2>/dev/null | tail -n 200 | sed -E 		-e 's/[0-9]{1,3}([.][0-9]{1,3}){3}/x.x.x.x/g' 		-e 's/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*/x::x/g' 		-e 's/([0-9A-Fa-f]{1,4}:){4,7}[0-9A-Fa-f]{1,4}/x:x/g' 		-e 's/(SHA256|MD5):[^ ]+/:x/g' | tail -c 16384)
-	sum=$(printf '%s' "$now" | md5sum | cut -d' ' -f1)
+	tape=$(tail -n 30 "$TAPE" 2>/dev/null | tail -c 4096)
+	sum=$(printf '%s%s' "$now" "$tape" | md5sum | cut -d' ' -f1)
 	if [ -n "$now" ] && [ "$sum" != "$last" ]; then
 		last=$sum
 		{
 			echo "# boot $boot uptime $(cut -d' ' -f1 "$UPTIME") s"
 			printf '%s
 ' "$now"
+			if [ -n "$tape" ]; then printf '# tape\n%s\n' "$tape"; fi
 		} >"$FLASH.new" && mv "$FLASH.new" "$FLASH" && sync
 		alive_at=$(cut -d. -f1 "$UPTIME" 2>/dev/null)
 	else

@@ -44,6 +44,7 @@ class LastLog(unittest.TestCase):
             UHLL_UPTIME=str(self.root / "uptime"),
             UHLL_BOOT_ID=str(self.root / "boot_id"),
             UHLL_LOOPS=str(loops),
+            UHLL_TAPE=str(self.root / "tape"),
         )
         subprocess.run(["sh", str(ROOT / "usr/bin/uhlastlog")], env=env, check=True, timeout=20)
         calls = self.root / "calls"
@@ -59,6 +60,27 @@ class LastLog(unittest.TestCase):
         self.assertTrue(copy.startswith("# boot b00t-1 uptime 25.40 s"), "each copy names its boot")
         self.assertIn("agent started from x.x.x.x", copy, "no addresses on the flash")
         self.assertEqual(calls.count("sync"), 1, "an unchanged log is not written again")
+
+    def test_the_agents_numbers_go_to_the_flash_after_the_log(self):
+        """Audit 2026-12-15: a watchdog reset clears the RAM log; the flash keeps the numbers before the hang."""
+        tape = "".join(f"up={100 + n * 10} temp=612 load=130 cpu=55 fps=300 sens=30 kbps=3000 quiet=2\n" for n in range(40))
+        (self.root / "tape").write_text(tape)
+        self.run_it("25.40", loops=1)
+        copy = (self.root / "flash/lastlog.txt").read_text()
+        head, _, numbers = copy.partition("# tape\n")
+        self.assertIn("agent started from x.x.x.x", head)
+        lines = numbers.splitlines()
+        self.assertEqual(len(lines), 30, "the newest 30")
+        self.assertEqual(lines[-1], "up=490 temp=612 load=130 cpu=55 fps=300 sens=30 kbps=3000 quiet=2")
+        # numbers that moved on = a new copy even when the log did not change (the same budget: rounds, not lines)
+        (self.root / "tape").write_text(tape + "up=500 temp=700 load=130 cpu=55 fps=0 sens=30 kbps=0 quiet=3\n")
+        calls = self.run_it("25.40", loops=1)
+        self.assertEqual(calls.count("sync"), 1)
+        self.assertIn("up=500 temp=700", (self.root / "flash/lastlog.txt").read_text())
+
+    def test_without_an_agent_there_is_no_tape_line(self):
+        self.run_it("25.40", loops=1)
+        self.assertNotIn("# tape", (self.root / "flash/lastlog.txt").read_text())
 
     def test_later_once_a_minute(self):
         self.assertEqual(self.run_it("400.00", loops=1)[0], "sleep 60")

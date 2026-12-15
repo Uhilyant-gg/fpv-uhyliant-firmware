@@ -10,10 +10,21 @@
 #    each one in the system log (uhlastlog copies it to the flash for the next boot's report) together with the last
 #    lines of /tmp/waybeam.log, which a start overwrites;
 #  - running STAY_S after a start = the next death starts the waits from 1 s again.
+# A second sickness (2026-12-15, audit item 1): the process lives but the encoder delivers no frames (a hung encoder,
+# an MMU fault that left the process up). Then the frames the encoder really delivers (SigmaStar's mi_venc0 proc file,
+# column Fps_1s, the same file our Waybeam watcher reads) stay 0 for FROZEN_S seconds in a row, counted only after
+# the same processes ran FROZEN_AGE_S seconds (a start, an API restart, the flight controller scan are no hang). Then
+# Waybeam is restarted (S95waybeam restart: SIGTERM, SIGKILL when it will not go), the last lines of its log in the
+# system log. Never in a hurry: after 3 such restarts without a single frame in between, one more only after
+# FROZEN_LONG_S seconds. A file that cannot be read or has no number = no judgement. Frames seen again (10 s) = the
+# count starts from nothing.
 # The hardware watchdog is not touched. Nothing in the first GRACE_S seconds unless Waybeam was already seen running
 # (S94uhfc holds it up to 20 s for the flight controller scan), nothing while /tmp/uhwbwatch.off exists (work by
 # hand), nothing during sysupgrade.
-# State: /tmp/uhwbwatch.state (restarts=, last= uptime of the last start, down= seconds gone now).
+# Power-on → first frame (audit 2026-12-15): the uptime at which the encoder first delivered frames is noted once per
+# boot in /tmp/uhboot («firstframe=<s>»; the agent tells the station in its line «uh_boot»).
+# State: /tmp/uhwbwatch.state (restarts=, last= uptime of the last start, down= seconds gone now, frozen= seconds the
+# running encoder gave no frames now, frozen_restarts= restarts for that).
 #
 #   uhwbwatch          watch (S96uhwbwatch)
 #   uhwbwatch tick     one look (tests)
@@ -22,13 +33,18 @@ INIT=${UHWB_INIT:-/etc/init.d/S95waybeam}
 LOG=${UHWB_LOG:-/tmp/waybeam.log}
 STEP=${UHWB_STEP:-1}
 GRACE_S=${UHWB_GRACE_S:-60}
+VENC=${UHWB_VENC:-/proc/mi_modules/mi_venc/mi_venc0}
 DOWN_S=2
+FROZEN_S=${UHWB_FROZEN_S:-8}
+FROZEN_AGE_S=${UHWB_FROZEN_AGE_S:-25}
+FROZEN_LONG_S=${UHWB_FROZEN_LONG_S:-120}
 STAY_S=30
 WAITS="1 2 5 10"
 
 STATE=$RUN/uhwbwatch.state
 WORK=$RUN/uhwbwatch.work
 OFF=$RUN/uhwbwatch.off
+BOOTNOTE=$RUN/uhboot
 
 say() { logger -t uhwbwatch "$*"; }
 
@@ -43,6 +59,18 @@ uptime_s() {
 
 alive() {
 	pidof waybeam waybeam-resp waybeam-wd >/dev/null 2>&1
+}
+
+# Frames a second the encoder delivers now, ×10 as a whole number; nothing when it cannot be told.
+venc_fps10() {
+	awk '
+		!col { for (i = 1; i <= NF; i++) if ($i == "Fps_1s") { col = i; break } ; next }
+		col { if ($col ~ /^[0-9]+(\.[0-9]+)?$/) printf "%d", $col * 10 + 0.5; exit }
+	' "$VENC" 2>/dev/null
+}
+
+pid_key() {
+	pidof waybeam waybeam-resp waybeam-wd 2>/dev/null | tr ' ' ','
 }
 
 updating() {
@@ -61,20 +89,53 @@ wait_after() {
 }
 
 tick() {
-	seen=0 down=0 wait=0 tries=0 up=0 restarts=0 last=0
+	seen=0 down=0 wait=0 tries=0 up=0 restarts=0 last=0 pids="" age=0 fz=0 fzt=0 fzr=0 flow=0
 	[ -f "$WORK" ] && . "$WORK" 2>/dev/null
 	seen=$(num "$seen") down=$(num "$down") wait=$(num "$wait") tries=$(num "$tries")
 	up=$(num "$up") restarts=$(num "$restarts") last=$(num "$last")
+	age=$(num "$age") fz=$(num "$fz") fzt=$(num "$fzt") fzr=$(num "$fzr") flow=$(num "$flow")
 	now=$(uptime_s)
 	if alive; then
 		[ $down -gt 0 ] && [ $tries -gt 0 ] && say "the video service runs again (was gone ${down} s)"
 		seen=1 down=0 wait=0
 		up=$((up + STEP))
 		[ $up -ge $STAY_S ] && tries=0
+		# the same processes as a second ago? (a start or an API restart begins the age again)
+		key=$(pid_key)
+		if [ "$key" != "$pids" ]; then
+			pids=$key age=0 fz=0
+		else
+			age=$((age + STEP))
+		fi
+		if [ -f "$OFF" ] || updating; then
+			fz=0
+		else
+			fps10=$(venc_fps10)
+			if [ -z "$fps10" ]; then
+				fz=0
+			elif [ "$fps10" -gt 0 ]; then
+				[ -f "$BOOTNOTE" ] || { printf 'firstframe=%s\n' "$now" >"$BOOTNOTE.new" && mv "$BOOTNOTE.new" "$BOOTNOTE"; }
+				fz=0
+				flow=$((flow + STEP))
+				[ $flow -ge 10 ] && fzt=0
+			elif [ $age -ge $FROZEN_AGE_S ]; then
+				flow=0
+				fz=$((fz + STEP))
+				limit=$FROZEN_S
+				[ $fzt -ge 3 ] && limit=$FROZEN_LONG_S
+				if [ $fz -ge $limit ]; then
+					fzt=$((fzt + 1)) fzr=$((fzr + 1)) restarts=$((restarts + 1)) last=$now
+					say "the video service runs but gives no frames (${fz} s): restarting it, attempt $fzt"
+					tail -n 8 "$LOG" 2>/dev/null | while IFS= read -r line; do say "waybeam.log: $line"; done
+					"$INIT" restart >/dev/null 2>&1
+					fz=0 age=0 pids=""
+				fi
+			fi
+		fi
 	elif [ -f "$OFF" ] || updating || { [ $seen = 0 ] && [ "$now" -lt "$GRACE_S" ]; }; then
-		down=0 wait=0 up=0
+		down=0 wait=0 up=0 fz=0 age=0 pids=""
 	else
-		down=$((down + STEP)) up=0
+		down=$((down + STEP)) up=0 fz=0 age=0 pids=""
 		if [ $down -ge $DOWN_S ]; then
 			[ $wait -gt 0 ] && wait=$((wait - STEP))
 			if [ $wait -le 0 ]; then
@@ -87,9 +148,9 @@ tick() {
 			fi
 		fi
 	fi
-	printf 'seen=%s\ndown=%s\nwait=%s\ntries=%s\nup=%s\nrestarts=%s\nlast=%s\n' \
-		"$seen" "$down" "$wait" "$tries" "$up" "$restarts" "$last" >"$WORK"
-	printf 'restarts=%s\nlast=%s\ndown=%s\n' "$restarts" "$last" "$down" >"$STATE.new" && mv "$STATE.new" "$STATE"
+	printf 'seen=%s\ndown=%s\nwait=%s\ntries=%s\nup=%s\nrestarts=%s\nlast=%s\npids="%s"\nage=%s\nfz=%s\nfzt=%s\nfzr=%s\nflow=%s\n' \
+		"$seen" "$down" "$wait" "$tries" "$up" "$restarts" "$last" "$pids" "$age" "$fz" "$fzt" "$fzr" "$flow" >"$WORK"
+	printf 'restarts=%s\nlast=%s\ndown=%s\nfrozen=%s\nfrozen_restarts=%s\n' "$restarts" "$last" "$down" "$fz" "$fzr" >"$STATE.new" && mv "$STATE.new" "$STATE"
 }
 
 case "$1" in

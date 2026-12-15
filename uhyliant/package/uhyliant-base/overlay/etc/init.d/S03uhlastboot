@@ -20,6 +20,8 @@
 # «The power never went» = PMPOR register 1 bit 0 (0x1F000C04; the chip's power-on domain: kept across any reset,
 # cleared only by a power cut). The kernel sets it at a software reboot; we set it at every start, so a watchdog
 # reset keeps it too. No devmem: SigmaStar's reboot_state as before.
+# The camera's numbers every 10 s (uhlastlog copies the agent's ring to the flash after a line «# tape»): shown always,
+# also after a watchdog reset that cleared the RAM — the minutes of temperature, load, frames and bitrate before it.
 # The last boots' reports stay on the flash (lastboot.1 newest … lastboot.3): the station that was not running at the
 # camera's next start (2026-12-09: a hung camera powered off and on, the station started later) still finds out why.
 OUT=${UHLB_OUT:-/tmp/uh-lastboot.log}
@@ -104,7 +106,16 @@ collect() {
 	[ -s "$PSTORE/console-ramoops" ] && section "Ядро перед перезапуском" "$PSTORE/console-ramoops" 120
 	section "Журнал перед перезапуском" "$PSTORE/pmsg-ramoops-0" 200
 	# The flash copy only when RAM had nothing (a power cut): else it is older than what RAM kept.
-	[ $ram = 0 ] && section "Журнал перед вимкненням (копія на флеші)" "$FLASH" 200
+	if [ $ram = 0 ] && [ -s "$FLASH" ]; then
+		sed '/^# tape$/,$d' "$FLASH" >"$OUT.flashlog"
+		section "Журнал перед вимкненням (копія на флеші)" "$OUT.flashlog" 200
+		rm -f "$OUT.flashlog"
+	fi
+	if [ -s "$FLASH" ] && grep -q '^# tape$' "$FLASH"; then
+		echo "== Цифри камери перед перезапуском (кожні 10 с, чорна скринька на флеші) =="
+		sed -n '/^# tape$/,$p' "$FLASH" | sed 1d | tail -n 30
+		echo
+	fi
 }
 
 case "$1" in

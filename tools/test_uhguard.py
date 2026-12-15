@@ -115,6 +115,16 @@ class GuardTest(Base):
         self.run_sh(BIN / "uhguard", "tick")
         self.assertFalse([c for c in self.calls() if c.startswith(("kill -USR1", "reboot"))])
 
+    def test_the_report_shows_the_numbers_from_the_flash_copy(self):
+        (self.root / "etc/lastlog.txt").write_text(
+            "# boot b00t-0 uptime 700.00 s\nlast log line\n# tape\nup=690 temp=655 load=120 cpu=60 fps=300 sens=30 kbps=2900 quiet=4\n"
+        )
+        text = self.run_sh(OVERLAY / "etc/init.d/S03uhlastboot", "collect")
+        self.assertIn("Цифри камери перед перезапуском", text)
+        self.assertIn("up=690 temp=655", text)
+        self.assertIn("last log line", text, "the log part stays")
+        self.assertEqual(text.count("# tape"), 0, "the marker is not part of the report")
+
     def test_reboot_is_noted_with_the_log_before_it(self):
         self.station(seen=1000, now=1903)
         self.run_sh(BIN / "uhguard", "tick")
