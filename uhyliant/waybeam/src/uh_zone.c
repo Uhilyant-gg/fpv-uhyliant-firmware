@@ -14,11 +14,10 @@
  * cannot draw for UH_ZONE_NO_PICTURE_MS goes away («no-picture») instead of staying black.
  *
  * NOT verified on a real SSC30KQ yet (test day: the picture at ×2…×8, the overlay in RGB565, the detail limit, CPU and
- * MMA memory with and without the USB picture, the ROI's effect at 100 kbit/s, resizes without MMU faults).
+ * MMA memory with and without the USB stream, the ROI's effect at 100 kbit/s, resizes without MMU faults).
  */
 #include "uh_zone.h"
 #include "uh_zone_core.h"
-#include "uh_pip.h"
 #include "uh_rgn.h"
 #include "uh_track_core.h"
 
@@ -42,7 +41,7 @@
 #define UH_ZONE_CONF "/etc/uhzone.conf"
 #define UH_ZONE_SCALE_UP_FLAG "/etc/uhzone-scale-up"  /* test day: let the scaler enlarge (else the CPU does) */
 #define UH_ZONE_UDP_PORT 5771
-#define UH_ZONE_RGN_HANDLE 8      /* ours; the USB picture's is 7, the debug OSD's 0 */
+#define UH_ZONE_RGN_HANDLE 8      /* ours; the debug OSD's is 0 */
 #define UH_ZONE_ROI_INDEX 7       /* Waybeam's own ROI bands use 0..3 */
 #define UH_ZONE_PORT 1
 #define UH_ZONE_PORT_OWNER "zone"
@@ -107,7 +106,6 @@ typedef struct {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static UhZoneStatus g_st;       /* settings + status, under g_lock */
 static UhZoneTarget g_target;   /* under g_lock */
-static int g_yield;             /* the USB picture needs the room, under g_lock */
 static int g_loaded, g_routes;
 static pthread_t g_worker, g_udp;
 static int g_worker_started, g_udp_started;
@@ -154,7 +152,6 @@ static void set_inactive(const char *error)
 	pthread_mutex_lock(&g_lock);
 	g_st.active = 0;
 	g_st.fps = 0;
-	g_st.usb_shown = 0;
 	g_st.roi_on = 0;
 	memset(&g_st.win, 0, sizeof(g_st.win));
 	snprintf(g_st.error, sizeof(g_st.error), "%s", error ? error : "");
@@ -832,9 +829,9 @@ static void *worker(void *arg)
 	while (g_run) {
 		UhZoneSettings set;
 		UhZoneTarget tgt;
-		int yield, tx, ty, usb_shown, armed, release, mode, active, point, px, py;
+		int tx, ty, armed, release, mode, active, point, px, py;
 		uint64_t now = now_us();
-		uint32_t dt = (uint32_t)(now - last), ux, uy, uw, uh;
+		uint32_t dt = (uint32_t)(now - last);
 		const char *why = NULL;
 		UhZRect size, win, crop_now = {0, 0, 0, 0};
 		uint32_t sub_x = 0, sub_y = 0, sub_w = 0, sub_h = 0;
@@ -845,7 +842,6 @@ static void *worker(void *arg)
 		pthread_mutex_lock(&g_lock);
 		set = g_st.set;
 		tgt = g_target;
-		yield = g_yield;
 		armed = now < g_arm_until;
 		release = g_cmd_release;
 		g_cmd_release = 0;
@@ -877,10 +873,6 @@ static void *worker(void *arg)
 			why = "no-input";
 		else if (g_rgn_busy)
 			why = "debug-osd";
-		else if (uh_pip_port1_wanted())
-			why = "usb-swap";
-		else if (yield)
-			why = "usb-priority";
 		else if (!tgt.known && !active && !lock_pending)
 			why = "no-target";
 		else if (failed)
@@ -889,18 +881,18 @@ static void *worker(void *arg)
 		/* what port1 is for now: 0 nothing, 1 the tracker alone (whole field), 2 window + tracker, 3 the window alone */
 		{
 			int trk_wanted = !trk_off && (armed || lock_pending || active);
-			int port1_free = g_in_w && g_in_h && !uh_pip_port1_wanted();
+			int port1_free = g_in_w && g_in_h;
 			if (!why)
 				mode = trk_wanted ? 2 : 3;
 			else
 				mode = trk_wanted && port1_free ? 1 : 0;
 			if (trk_wanted && !port1_free) {
-				snprintf(trk.err, sizeof(trk.err), "%s", uh_pip_port1_wanted() ? "usb-swap" : "no-input");
+				snprintf(trk.err, sizeof(trk.err), "%s", "no-input");
 				if (active || lock_pending) {  /* blind: the station follows the target itself meanwhile */
 					trk_release(&trk, 0);
 					lock_pending = 0;
 				}
-			} else if (!strcmp(trk.err, "usb-swap") || !strcmp(trk.err, "no-input")) {
+			} else if (!strcmp(trk.err, "no-input")) {
 				trk.err[0] = '\0';
 			}
 		}
@@ -935,9 +927,8 @@ static void *worker(void *arg)
 			uh_zone_ease(&cur16_x, &cur16_y, tx, ty, dt);
 		}
 
-		/* the window stays where the pilot put it, even over the target or the USB picture (owner 2026-12-10: it must
-		 * not wander about the screen; the pilot moves it) */
-		usb_shown = uh_pip_shown_rect(&ux, &uy, &uw, &uh);
+		/* the window stays where the pilot put it, even over the target (owner 2026-12-10: it must not wander about
+		 * the screen; the pilot moves it) */
 		size = uh_zone_window_size(g_fw, g_fh, set.size);
 		/* A new size means port1 and the overlay made again. The owner's camera died (MMU faults) right after
 		 * several quick resizes: while the size keeps changing the window stays as it is, the new one is made once,
@@ -1134,7 +1125,6 @@ static void *worker(void *arg)
 		pthread_mutex_lock(&g_lock);
 		g_st.active = 1;
 		g_st.target = 1;
-		g_st.usb_shown = usb_shown;
 		g_st.fps = fps;
 		g_st.cpu = cpu;
 		g_st.win = win;
@@ -1283,13 +1273,6 @@ int uh_zone_active(void)
 	a = g_st.active;
 	pthread_mutex_unlock(&g_lock);
 	return a;
-}
-
-void uh_zone_usb_yield(int yield)
-{
-	pthread_mutex_lock(&g_lock);
-	g_yield = yield ? 1 : 0;
-	pthread_mutex_unlock(&g_lock);
 }
 
 void uh_zone_start(uint32_t frame_w, uint32_t frame_h, uint32_t in_w, uint32_t in_h, int venc_chn,

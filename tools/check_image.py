@@ -237,7 +237,7 @@ def check(
         if b"/tmp/uhvenc-floor" not in waybeam_bin:
             errors.append("waybeam lacks our bitrate floor (uh_venc_floor.h)")
         if b"/api/v1/pip" not in waybeam_bin:
-            errors.append("waybeam has no picture-in-picture (/api/v1/pip)")
+            errors.append("waybeam has no USB video stream (/api/v1/pip)")
         if b"/api/v1/zone" not in waybeam_bin:
             errors.append("waybeam has no zone window (/api/v1/zone)")
         if b"/api/v1/flicker" not in waybeam_bin:

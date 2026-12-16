@@ -1,8 +1,8 @@
 /*
  * FPV Uhyliant: the USB (thermal) camera as its OWN video stream (owner 2026-12-16, «варіант 1»).
  *
- * Instead of composing the USB picture into the main video on the CPU (uh_pip's overlay, ~10-15 ms a picture and
- * the camera at 85-90 °C), each USB picture goes as it is into a second hardware H.265 encoder channel (VENC chn
+ * The only way the USB picture leaves the camera (the old picture-in-picture, composed into the main video on the
+ * CPU at ~10-15 ms a picture and the camera at 85-90 °C, was removed 2026-12-16): each USB picture goes as it is into a second hardware H.265 encoder channel (VENC chn
  * UH_THERMAL_CHN, fed through MI_SYS_ChnInputPortGetBuf/PutBuf, the way Waybeam's own stab-fill feeds ch0). The CPU
  * only moves the picture into the encoder's buffer (NEON, YUYV → NV12 at the grabber's own size: no scaling, no
  * compositing). The encoded pictures go as RTP payload type UH_THERMAL_PT on a socket of their own, to the video's
@@ -13,8 +13,8 @@
  * Quality: the station's preset and the agent's link level (uh_usbdev.h, owner decision A: this stream gives way
  * first), given by uh_thermal_quality. GOP 1 s: a loss heals within a second with no key frame asked.
  *
- * uh_pip decides when: only while the station asked for it (?stream=1: an older station never does and keeps the
- * picture-in-picture) and the encoder came up; else it composes as before.
+ * uh_pip decides when: only while the station asked for it (?stream=1) and is not holding it (hold=1); when the
+ * encoder cannot come up nothing is sent and uh_pip reports why (stream.error).
  */
 #ifndef UH_THERMAL_H
 #define UH_THERMAL_H

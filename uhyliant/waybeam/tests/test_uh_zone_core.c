@@ -91,7 +91,7 @@ static void test_json(void)
 	st.set.place = UH_ZONE_PLACE_FREE;
 	st.set.wx = st.set.wy = 1000;
 	st.set.roi = -12;
-	st.active = st.target = st.usb_shown = 1;
+	st.active = st.target = 1;
 	st.fps = 30.0;
 	st.cpu = 100.0;
 	st.win = (UhZRect){1280, 720, 1280, 720};
