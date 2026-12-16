@@ -13,7 +13,7 @@
  * field small into the window.
  *
  *   GET /api/v1/zone                         status (JSON)
- *   GET /api/v1/zone?enabled=1&zoom=40&size=30&place=br&swap=0&roi=-6   settings (saved in /etc/uhzone.conf)
+ *   GET /api/v1/zone?enabled=1&zoom=40&size=30&place=br&swap=0&roi=0    settings (saved in /etc/uhzone.conf)
  *   GET /api/v1/zone?x=5120&y=4300&vx=0&vy=0 the target (0..10000 of the main picture) and its speed; off=1 forgets it
  *   UDP 127.0.0.1:5771                       the same query text, one per datagram (the agent's fast path, every frame)
  *
