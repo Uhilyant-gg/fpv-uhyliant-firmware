@@ -34,7 +34,9 @@
 #include <unistd.h>
 
 #define UH_PIP_CONF "/etc/uhpip.conf"
-#define UH_PIP_FPS 15           /* small picture, composed per second */
+/* The small picture: every picture the USB camera gives, at most this many a second (E3822A, 2026-12-16: the analog
+ * thermal core's grabber gives 25; at the old 15 a 40-ms source was drawn every other frame or less, ~10 fps). */
+#define UH_PIP_FPS 30
 #define UH_PIP_FPS_SWAP 10      /* the whole frame when swapped */
 #define UH_PIP_SCAN_MS 2000     /* look for a USB camera this often */
 #define UH_PIP_MAX_W 720        /* biggest USB picture taken (analog capture cards: 720x576) */
@@ -174,7 +176,24 @@ static void set_active(int active, double fps)
 	pthread_mutex_lock(&g_lock);
 	g_st.active = active;
 	g_st.fps = fps;
+	if (!active)
+		g_st.src_fps = g_st.ms = 0;
 	pthread_mutex_unlock(&g_lock);
+}
+
+static void set_rates(double src_fps, double ms)
+{
+	pthread_mutex_lock(&g_lock);
+	g_st.src_fps = src_fps;
+	g_st.ms = ms;
+	pthread_mutex_unlock(&g_lock);
+}
+
+static uint64_t thread_cpu_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
 static const char *fourcc_text(uint32_t f, char out[5])
@@ -735,8 +754,8 @@ static void *worker(void *arg)
 {
 	Usb u = { .fd = -1 };
 	Rgn rgn;
-	uint64_t next_scan = 0, last_compose = 0, fps_from = now_us();
-	unsigned fps_count = 0;
+	uint64_t next_scan = 0, last_compose = 0, fps_from = now_us(), cpu_us = 0;
+	unsigned fps_count = 0, src_count = 0;
 	double fps = 0;
 	(void)arg;
 
@@ -833,10 +852,14 @@ static void *worker(void *arg)
 				continue;
 			}
 			now = now_us();
+			src_count++;
+			/* a 2-ms slack: a 25-fps source jitters around its 40 ms and must never skip a picture for it */
 			if (b.index < (uint32_t)u.nbufs &&
-			    now - last_compose >= 1000000u / (set.swap ? UH_PIP_FPS_SWAP : UH_PIP_FPS)) {
+			    now - last_compose + 2000u >= 1000000u / (set.swap ? UH_PIP_FPS_SWAP : UH_PIP_FPS)) {
+				uint64_t cpu = thread_cpu_us();
 				last_compose = now;
 				compose(&rgn, &u, (const uint8_t *)u.mem[b.index], set.swap, small);
+				cpu_us += thread_cpu_us() - cpu;
 				set_shown(!set.swap, small);
 				fps_count++;
 			}
@@ -844,8 +867,10 @@ static void *worker(void *arg)
 		}
 		if (now - fps_from >= 2000000u) {
 			fps = fps_count * 1e6 / (double)(now - fps_from);
+			set_rates(src_count * 1e6 / (double)(now - fps_from), fps_count ? cpu_us / 1000.0 / fps_count : 0);
 			fps_from = now;
-			fps_count = 0;
+			fps_count = src_count = 0;
+			cpu_us = 0;
 		}
 		set_active(1, fps);
 	}

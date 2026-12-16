@@ -87,6 +87,13 @@ static void test_status_json(void)
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
 	CHECK(strstr(buf, "\"name\":\"USB  Cam  x\"") != NULL);
 	CHECK(strstr(buf, "\"fps\":15.0,") != NULL);
+	st.src_fps = 25.04; st.ms = 7.26;
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
+	CHECK(strstr(buf, "\"srcFps\":25.0,\"ms\":7.3,") != NULL);
+	memset(st.usb.name, 'N', sizeof(st.usb.name) - 1);
+	memset(st.error, 'E', sizeof(st.error) - 1);
+	st.fps = 999.9; st.src_fps = 999.9; st.ms = 9999.9;
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 600);
 	CHECK(strstr(buf, "\"present\":true") != NULL);
 	CHECK(uh_pip_status_json(buf, 20, &st) == -1);
 }
@@ -129,6 +136,58 @@ static void test_pixels(void)
 	CHECK(c[1][1] == UH_PIP_FRAME && c[4][4] == UH_PIP_FRAME && c[2][2] == 0 && c[0][0] == 0 && c[5][5] == 0);
 }
 
+/* The table conversion (E3822A thermal at 25 fps) gives exactly the reference sums for every Y, U, V and keeps the
+ * scaling's pixel choice: a whole 720x576 YUYV / UYVY / NV12 picture into the small window, all random. */
+static void test_fast_conversion_is_exact(void)
+{
+	enum { SW = 720, SH = 576, DW = 380, DH = 304 };
+	static uint8_t src[SW * SH * 2], nv[SW * SH * 3 / 2];
+	static uint16_t out[DH][DW];
+	uint32_t seed = 12345;
+
+	for (int y = 0; y < 256; y++)
+		for (int u = 0; u < 256; u += 3)
+			for (int v = 0; v < 256; v += 5) {
+				uint8_t one[4] = {(uint8_t)y, (uint8_t)u, (uint8_t)y, (uint8_t)v};
+				uint16_t o[2];
+				uh_pip_yuyv_to_argb1555(one, 2, 1, 4, 0, (uint8_t *)o, 4, 2, 1);
+				if (o[0] != uh_pip_yuv_to_argb1555(y, u, v) || o[1] != o[0]) {
+					CHECK(!"yuyv pixel differs from the reference");
+					return;
+				}
+			}
+	for (size_t i = 0; i < sizeof(src); i++) {
+		seed = seed * 1103515245u + 12345u;
+		src[i] = (uint8_t)(seed >> 16);
+	}
+	for (int uyvy = 0; uyvy < 2; uyvy++) {
+		int yo = uyvy ? 1 : 0, uo = uyvy ? 0 : 1, vo = uyvy ? 2 : 3;
+		uh_pip_yuyv_to_argb1555(src, SW, SH, SW * 2, uyvy, (uint8_t *)out, DW * 2, DW, DH);
+		for (int j = 0; j < DH; j++)
+			for (int i = 0; i < DW; i++) {
+				uint32_t sx = (uint32_t)((((uint64_t)SW << 16) / DW * (uint64_t)i + (((uint64_t)SW << 16) / DW) / 2) >> 16);
+				uint32_t sy = (uint32_t)((((uint64_t)SH << 16) / DH * (uint64_t)j + (((uint64_t)SH << 16) / DH) / 2) >> 16);
+				const uint8_t *pair = src + (size_t)sy * SW * 2 + (sx & ~1u) * 2;
+				if (out[j][i] != uh_pip_yuv_to_argb1555(pair[(sx & 1u) ? yo + 2 : yo], pair[uo], pair[vo])) {
+					CHECK(!"yuyv picture differs from the reference");
+					return;
+				}
+			}
+	}
+	memcpy(nv, src, sizeof(nv));
+	uh_pip_nv12_to_argb1555(nv, nv + SW * SH, SW, SH, SW, SW, (uint8_t *)out, DW * 2, DW, DH);
+	for (int j = 0; j < DH; j++)
+		for (int i = 0; i < DW; i++) {
+			uint32_t sx = (uint32_t)((((uint64_t)SW << 16) / DW * (uint64_t)i + (((uint64_t)SW << 16) / DW) / 2) >> 16);
+			uint32_t sy = (uint32_t)((((uint64_t)SH << 16) / DH * (uint64_t)j + (((uint64_t)SH << 16) / DH) / 2) >> 16);
+			const uint8_t *c = nv + SW * SH + (size_t)(sy / 2) * SW + (sx & ~1u);
+			if (out[j][i] != uh_pip_yuv_to_argb1555(nv[(size_t)sy * SW + sx], c[0], c[1])) {
+				CHECK(!"nv12 picture differs from the reference");
+				return;
+			}
+		}
+}
+
 int main(void)
 {
 	test_small_rect();
@@ -137,6 +196,7 @@ int main(void)
 	test_settings_file();
 	test_status_json();
 	test_pixels();
+	test_fast_conversion_is_exact();
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);
 		return 1;
