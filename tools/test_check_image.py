@@ -45,14 +45,14 @@ class CheckImage(unittest.TestCase):
                     "outgoing": {"server": "", "connectedUdp": False, "maxPayloadSize": 1360},
                     "discovery": {"enabled": False},
                     "video0": {"resilience": "uhyliant", "qpDelta": 0},
-                    "audio": {"enabled": True, "codec": "opus"},
+                    "audio": {"enabled": True, "codec": "opus", "volume": 67},
                     "snapshot": {"enabled": True},
                 }
             )
         )
         (self.target / "usr/share/uhyliant/waybeam-image.conf").write_text(
             "# comment\n.discovery.enabled false\n.snapshot.enabled true\n.video0.resilience \"uhyliant\"\n"
-            ".video0.qpDelta 0\n.audio.enabled true\n.audio.codec \"opus\"\n"
+            ".video0.qpDelta 0\n.audio.enabled true\n.audio.codec \"opus\"\n.audio.volume 67\n"
             ".outgoing.connectedUdp false\n.outgoing.maxPayloadSize 1360\n"
         )
         (self.target / "usr/share/uhyliant/venc-min-kbps").write_text("64\n")
