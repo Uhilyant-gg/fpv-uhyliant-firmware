@@ -128,6 +128,7 @@ static uint64_t g_roi_refused_at;
 static uint64_t g_save_due;     /* settings changed: write them at this time (0 = nothing to write), under g_lock */
 /* the camera's own tracker: the station's commands (under g_lock) and where its lines go (the agent) */
 static UhZoneTrackCmd g_cmd_lock;
+static int g_point, g_point_x, g_point_y;  /* the capture's fixed ROI place (pt=1), under g_lock */
 static int g_cmd_lock_pending, g_cmd_release;
 static uint64_t g_arm_until;
 static int g_udp_sock = -1;
@@ -516,6 +517,29 @@ static void stand_down(Port *p, Overlay *o)
 	overlay_off(o);
 }
 
+/* The capture's ROI (owner 2026-12-16, no window): more bits where the camera's tracker holds the target, else at
+ * the station's place (a fixed point on the screen, or the station's own tracker leading), else none. Published in
+ * the status (roiOn). */
+static void capture_roi(int on, int x, int y, int qp)
+{
+	if (on)
+		roi_set(uh_zone_cap_roi_rect(g_fw, g_fh, x, y), qp);
+	else
+		roi_off();
+	pthread_mutex_lock(&g_lock);
+	g_st.roi_on = g_roi_on;
+	pthread_mutex_unlock(&g_lock);
+}
+
+/* No window: port1 and the overlay off, the capture's ROI kept at its place. */
+static void stand_by(Port *p, Overlay *o, int point, int px, int py, int qp)
+{
+	port0_reset();
+	port_close(p);
+	overlay_off(o);
+	capture_roi(point, px, py, qp);
+}
+
 /* ── The camera's own target tracker (owner 2026-12-15, uh_track_core.h) ─────────────────────────────────────── *
  * port1 is the camera's only picture the CPU can read. Its whole field (scaled by the SCL) feeds the tracker:
  *   - no window wanted (mark only, or the zone off): port1 shows the whole field all the time ("w");
@@ -805,7 +829,7 @@ static void *worker(void *arg)
 	while (g_run) {
 		UhZoneSettings set;
 		UhZoneTarget tgt;
-		int yield, tx, ty, usb_shown, armed, release, mode, active;
+		int yield, tx, ty, usb_shown, armed, release, mode, active, point, px, py;
 		uint64_t now = now_us();
 		uint32_t dt = (uint32_t)(now - last), ux, uy, uw, uh;
 		const char *why = NULL;
@@ -822,6 +846,9 @@ static void *worker(void *arg)
 		armed = now < g_arm_until;
 		release = g_cmd_release;
 		g_cmd_release = 0;
+		point = g_point;
+		px = g_point_x;
+		py = g_point_y;
 		if (g_cmd_lock_pending) {
 			lock = g_cmd_lock;
 			lock_pending = 1;
@@ -878,8 +905,8 @@ static void *worker(void *arg)
 			trk.boot = 0;
 		if (mode == 0) {
 			up = 0;
-			stand_down(&port, &ov);
 			set_inactive(why);
+			stand_by(&port, &ov, point, px, py, set.roi);
 			cur16_x = cur16_y = -1;
 			trk.have_whole = 0;
 			trk_publish(&trk, 0);
@@ -939,15 +966,18 @@ static void *worker(void *arg)
 		}
 		if (why) {
 			up = 0;
-			stand_down(&port, &ov);
 			set_inactive(why);
+			stand_by(&port, &ov, point, px, py, set.roi);
 			snprintf(trk.err, sizeof(trk.err), "%s", why);
 			trk_publish(&trk, 0);
 			usleep(500000);
 			continue;
 		}
 		if (mode == 1) {
-			roi_off();
+			if (active)
+				capture_roi(1, tx, ty, set.roi);
+			else
+				capture_roi(point, px, py, set.roi);
 			port0_reset();
 			overlay_off(&ov);
 			up = 0;
@@ -1150,6 +1180,16 @@ static int take_query(const char *query, char *err, size_t errlen)
 			g_cmd_lock_pending = 1;
 			g_cmd_release = 0;
 		}
+		if (cmd.point > 0) {
+			g_point = 1;
+			g_point_x = cmd.x;
+			g_point_y = cmd.y;
+		} else if (cmd.point < 0) {
+			g_point = 0;
+		}
+		g_st.pt = g_point;
+		g_st.pt_x = g_point_x;
+		g_st.pt_y = g_point_y;
 	}
 	changed = uh_zone_apply_query(rest, &g_st.set, &g_target, now, err, errlen);
 	/* Not written here: a dragged slider sends many queries a second, and each write of /etc (the flash's jffs2

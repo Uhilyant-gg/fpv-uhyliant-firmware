@@ -112,8 +112,15 @@ static void test_json(void)
 	st.trk_fps = 60.0;
 	strcpy(st.trk_mode, "m");
 	strcpy(st.trk_err, "no-input-and-mo");
+	st.pt = 1;
+	st.pt_x = 10000;
+	st.pt_y = 10000;
 	n = uh_zone_status_json(buf, sizeof(buf), &st);
-	CHECK(n > 0 && n < 600);
+	CHECK(n > 0 && n < 600);  /* the agent's bridge takes no more */
+	CHECK(strstr(buf, "\"pt\":[10000,10000]") != NULL);
+	st.pt = 0;
+	n = uh_zone_status_json(buf, sizeof(buf), &st);
+	CHECK(n > 0 && strstr(buf, "\"pt\":null") != NULL);
 	CHECK(strstr(buf, "\"place\":\"free\"") && strstr(buf, "\"active\":true") && !strstr(buf, "\\\""));
 	CHECK(strstr(buf, "\"pics\":4294967295,\"picErr\":4294967295") != NULL);
 	CHECK(strstr(buf, "\"roiOn\":false") != NULL);
@@ -139,6 +146,16 @@ static void test_track_split(void)
 	CHECK(c.age_ms == UH_ZONE_AGE_MAX);
 	CHECK(uh_zone_track_split("lock=1", &c, rest, sizeof(rest), err, sizeof(err)) == -1);  /* where? */
 	CHECK(uh_zone_track_split("lock=maybe&x=1&y=1", &c, rest, sizeof(rest), err, sizeof(err)) == -1);
+	/* the capture's ROI place (owner 2026-12-16): not the window's target, not the tracker */
+	CHECK(uh_zone_track_split("pt=1&x=3000&y=7000", &c, rest, sizeof(rest), err, sizeof(err)) == 1);
+	CHECK(c.point == 1 && c.x == 3000 && c.y == 7000 && !c.lock && !c.arm && !c.release && rest[0] == '\0');
+	CHECK(uh_zone_track_split("pt=0", &c, rest, sizeof(rest), err, sizeof(err)) == 1 && c.point == -1);
+	CHECK(uh_zone_track_split("off=1", &c, rest, sizeof(rest), err, sizeof(err)) == 1 && c.point == -1);
+	CHECK(uh_zone_track_split("pt=1&x=5&y=6&off=1", &c, rest, sizeof(rest), err, sizeof(err)) == 1 && c.point == -1);
+	CHECK(!strcmp(rest, "off=1"));
+	CHECK(uh_zone_track_split("pt=1", &c, rest, sizeof(rest), err, sizeof(err)) == -1);  /* where? */
+	CHECK(uh_zone_track_split("pt=2&x=1&y=1", &c, rest, sizeof(rest), err, sizeof(err)) == -1);
+	CHECK(uh_zone_track_split("arm=1", &c, rest, sizeof(rest), err, sizeof(err)) == 1 && c.point == 0);
 	CHECK(uh_zone_track_report(line, sizeof(line), 1, 12000, -5, 93, 17) > 0);
 	CHECK(!strcmp(line, "trk s=1 x=10000 y=0 q=93 n=17"));
 }
@@ -222,8 +239,38 @@ static void test_roi(void)
 {
 	UhZRect r = uh_zone_roi_rect((UhZRect){880, 482, 384, 216}, 1280, 720);
 	CHECK(r.x == 864 && r.y == 480 && r.x + r.w == 1280 && r.y + r.h == 704);
+	/* the encoder refuses a rect into the last partial CTU row (the drone 2026-12-15: 384x240 at 896,480 refused) */
 	r = uh_zone_roi_rect((UhZRect){880, 500, 384, 216}, 1280, 720);
-	CHECK(r.y + r.h == 720);
+	CHECK(r.y + r.h == 704 && r.h % UH_ZONE_ROI_ALIGN == 0);
+	r = uh_zone_roi_rect((UhZRect){896, 480, 384, 240}, 1280, 720);
+	CHECK(r.x == 896 && r.y == 480 && r.w == 384 && r.h == 224);
+	r = uh_zone_roi_rect((UhZRect){0, 0, 1920, 1080}, 1920, 1080);
+	CHECK(r.w == 1920 && r.h == 1056);
+	r = uh_zone_roi_rect((UhZRect){0, 710, 100, 10}, 1280, 720);  /* wholly in the partial row: none */
+	CHECK(r.h == 0);
+}
+
+/* The capture's ROI box (owner 2026-12-16): a square of whole CTUs round the point, inside the aligned frame. */
+static void test_cap_roi(void)
+{
+	UhZRect r = uh_zone_cap_roi_rect(1280, 720, 5000, 5000);
+	int fw, i;
+	CHECK(r.w == 256 && r.h == 256 && r.x % 32 == 0 && r.y % 32 == 0);
+	CHECK(r.x <= 640 && r.x + r.w >= 640 && r.y <= 360 && r.y + r.h >= 360);
+	r = uh_zone_cap_roi_rect(1280, 720, 10000, 10000);
+	CHECK(r.x + r.w <= 1280 && r.y + r.h <= 704 && r.w == 256);
+	r = uh_zone_cap_roi_rect(1280, 720, 0, 0);
+	CHECK(r.x == 0 && r.y == 0 && r.w == 256);
+	r = uh_zone_cap_roi_rect(0, 0, 5000, 5000);
+	CHECK(r.w == 0 && r.h == 0);
+	for (fw = 0; fw < 3; fw++) {
+		static const uint32_t W[3] = {1280, 1920, 3840}, H[3] = {720, 1080, 2160};
+		for (i = 0; i <= 10000; i += 250) {
+			r = uh_zone_cap_roi_rect(W[fw], H[fw], i, 10000 - i);
+			CHECK(r.x % 32 == 0 && r.y % 32 == 0 && r.w % 32 == 0 && r.h % 32 == 0 && r.w);
+			CHECK(r.x + r.w <= (W[fw] & ~31u) && r.y + r.h <= (H[fw] & ~31u));
+		}
+	}
 }
 
 static void test_motion(void)
@@ -489,6 +536,7 @@ int main(void)
 	test_window();
 	test_crop();
 	test_roi();
+	test_cap_roi();
 	test_motion();
 	test_pixels();
 	test_pixels_exact();
