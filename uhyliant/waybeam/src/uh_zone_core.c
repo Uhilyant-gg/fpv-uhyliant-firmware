@@ -226,24 +226,29 @@ static void json_safe(char *out, size_t n, const char *in)
 int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st)
 {
 	char error[sizeof(st->error)], fmt[sizeof(st->fmt)], tmode[sizeof(st->trk_mode)], terr[sizeof(st->trk_err)];
+	char pt[16];
 	int len;
 
 	json_safe(error, sizeof(error), st->error);
 	json_safe(fmt, sizeof(fmt), st->fmt);
 	json_safe(tmode, sizeof(tmode), st->trk_mode);
 	json_safe(terr, sizeof(terr), st->trk_err);
+	if (st->pt)
+		snprintf(pt, sizeof(pt), "[%d,%d]", clampi(st->pt_x, 0, UH_ZONE_UNIT), clampi(st->pt_y, 0, UH_ZONE_UNIT));
+	else
+		snprintf(pt, sizeof(pt), "null");
 	len = snprintf(buf, n,
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"zoom\":%d,\"place\":\"%s\",\"wx\":%d,\"wy\":%d,"
 		"\"roi\":%d,\"active\":%s,\"target\":%s,\"usb\":%s,\"fps\":%.1f,\"cpu\":%.1f,"
 		"\"win\":[%u,%u,%u,%u],\"frame\":[%u,%u],\"in\":[%u,%u],\"native\":%d,\"zoomNow\":%d,"
-		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"roiOn\":%s,\"error\":\"%s\","
+		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"roiOn\":%s,\"pt\":%s,\"error\":\"%s\","
 		"\"trk\":{\"s\":%d,\"x\":%d,\"y\":%d,\"q\":%d,\"cpu\":%.1f,\"fps\":%.1f,\"m\":\"%s\",\"e\":\"%s\"}}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size, st->set.zoom,
 		uh_zone_place_name(st->set.place), st->set.wx, st->set.wy, st->set.roi, st->active ? "true" : "false",
 		st->target ? "true" : "false", st->usb_shown ? "true" : "false", st->fps, st->cpu, st->win.x, st->win.y,
 		st->win.w, st->win.h, st->frame_w, st->frame_h, st->in_w, st->in_h, st->native, st->zoom_now, st->crop.x,
 		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt,
-		st->roi_on ? "true" : "false", error, st->trk, st->trk_x, st->trk_y, st->trk_q, st->trk_cpu, st->trk_fps,
+		st->roi_on ? "true" : "false", pt, error, st->trk, st->trk_x, st->trk_y, st->trk_q, st->trk_cpu, st->trk_fps,
 		tmode, terr);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
@@ -255,7 +260,7 @@ int uh_zone_track_split(const char *query, UhZoneTrackCmd *cmd, char *rest, size
 	char buf[256];
 	char *save = NULL, *item;
 	size_t used = 0;
-	int any = 0, lock = 0, arm = 0, age = 0, x = -1, y = -1, off = 0;
+	int any = 0, lock = 0, arm = 0, age = 0, x = -1, y = -1, off = 0, pt = -2;
 
 	memset(cmd, 0, sizeof(*cmd));
 	if (err && errlen)
@@ -284,6 +289,10 @@ int uh_zone_track_split(const char *query, UhZoneTrackCmd *cmd, char *rest, size
 				any = 1;
 			} else if (!strcmp(item, "age")) {
 				bad = parse_int(eq + 1, 0, 1000000, &age);
+				keep = 0;
+				any = 1;
+			} else if (!strcmp(item, "pt")) {
+				bad = parse_flag(eq + 1, &pt);
 				keep = 0;
 				any = 1;
 			} else if (!strcmp(item, "x")) {
@@ -315,9 +324,29 @@ int uh_zone_track_split(const char *query, UhZoneTrackCmd *cmd, char *rest, size
 		snprintf(err, errlen, "lock without x, y");
 		return -1;
 	}
+	if (pt == 1 && (x < 0 || y < 0)) {
+		snprintf(err, errlen, "pt without x, y");
+		return -1;
+	}
+	if (pt != -2 && !lock && used) {
+		/* the ROI place's x, y are not the window's target: off `rest` (else they would move the window) */
+		char tmp[256];
+		char *s2 = NULL, *it;
+		size_t u2 = 0;
+		snprintf(tmp, sizeof(tmp), "%s", rest);
+		rest[0] = '\0';
+		for (it = strtok_r(tmp, "&", &s2); it; it = strtok_r(NULL, "&", &s2)) {
+			if (!strncmp(it, "x=", 2) || !strncmp(it, "y=", 2))
+				continue;
+			u2 += (size_t)snprintf(rest + u2, restlen - u2, "%s%s", u2 ? "&" : "", it);
+		}
+	}
 	cmd->lock = lock;
 	cmd->arm = arm || lock;
 	cmd->release = off;
+	cmd->point = pt == 1 ? 1 : (pt == 0 || off) ? -1 : 0;
+	if (off && pt != -2)
+		cmd->point = -1;  /* off=1 wins */
 	cmd->x = x;
 	cmd->y = y;
 	cmd->age_ms = age > UH_ZONE_AGE_MAX ? UH_ZONE_AGE_MAX : age;
@@ -459,13 +488,40 @@ UhZRect uh_zone_roi_rect(UhZRect win, uint32_t frame_w, uint32_t frame_h)
 {
 	UhZRect r;
 	uint32_t x1 = align_up(win.x + win.w, UH_ZONE_ROI_ALIGN), y1 = align_up(win.y + win.h, UH_ZONE_ROI_ALIGN);
+	uint32_t fw = align_down(frame_w, UH_ZONE_ROI_ALIGN), fh = align_down(frame_h, UH_ZONE_ROI_ALIGN);
 
 	r.x = align_down(win.x, UH_ZONE_ROI_ALIGN);
 	r.y = align_down(win.y, UH_ZONE_ROI_ALIGN);
-	if (x1 > frame_w) x1 = frame_w;
-	if (y1 > frame_h) y1 = frame_h;
+	if (x1 > fw) x1 = fw;
+	if (y1 > fh) y1 = fh;
 	r.w = x1 > r.x ? x1 - r.x : 0;
 	r.h = y1 > r.y ? y1 - r.y : 0;
+	return r;
+}
+
+UhZRect uh_zone_cap_roi_rect(uint32_t frame_w, uint32_t frame_h, int x, int y)
+{
+	UhZRect r = {0, 0, 0, 0};
+	uint32_t fw = align_down(frame_w, UH_ZONE_ROI_ALIGN), fh = align_down(frame_h, UH_ZONE_ROI_ALIGN);
+	uint32_t side = align_up(frame_w * UH_ZONE_CAP_ROI_PCT / 100, UH_ZONE_ROI_ALIGN);
+	int64_t cx, cy, left, top;
+
+	if (!fw || !fh)
+		return r;
+	if (side > fw) side = fw;
+	if (side > fh) side = fh;
+	cx = (int64_t)clampi(x, 0, UH_ZONE_UNIT) * frame_w / UH_ZONE_UNIT;
+	cy = (int64_t)clampi(y, 0, UH_ZONE_UNIT) * frame_h / UH_ZONE_UNIT;
+	left = cx - (int64_t)side / 2;
+	top = cy - (int64_t)side / 2;
+	if (left < 0) left = 0;
+	if (top < 0) top = 0;
+	if (left > (int64_t)(fw - side)) left = fw - side;
+	if (top > (int64_t)(fh - side)) top = fh - side;
+	r.x = align_down((uint32_t)left, UH_ZONE_ROI_ALIGN);
+	r.y = align_down((uint32_t)top, UH_ZONE_ROI_ALIGN);
+	r.w = side;
+	r.h = side;
 	return r;
 }
 

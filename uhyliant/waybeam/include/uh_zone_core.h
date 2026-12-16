@@ -29,7 +29,8 @@
 #define UH_ZONE_ROI_DEFAULT -6
 #define UH_ZONE_ALIGN_X 16      /* MI_RGN on Infinity6E: x and width in steps of 16 px, y and height of 2 */
 #define UH_ZONE_ALIGN_Y 2
-#define UH_ZONE_ROI_ALIGN 32    /* the encoder's ROI rect: whole H.265 CTUs */
+#define UH_ZONE_ROI_ALIGN 32    /* the encoder's ROI rect: whole H.265 CTUs, inside the 32-aligned frame */
+#define UH_ZONE_CAP_ROI_PCT 20  /* the capture's ROI box: this % of the frame's width, square (owner 2026-12-16) */
 #define UH_ZONE_VEL_MAX 40000   /* units a second (4 picture widths a second: more is a bad match) */
 #define UH_ZONE_EXTRAPOLATE_MS 300  /* past the last command the crop stops moving on its own */
 #define UH_ZONE_SMOOTH_MS 60    /* the crop's own easing towards the target (time constant) */
@@ -78,7 +79,8 @@ typedef struct {
 	int zoom_now;         /* × 10: the zoom really shown (swap may be capped) */
 	UhZRect crop;         /* the crop now, in VPE input px */
 	char fmt[10];         /* the overlay's pixel format: "rgb565" / "argb1555" */
-	int roi_on;           /* the encoder took the window's ROI (more bits there): 0 = refused or none */
+	int roi_on;           /* the encoder took the ROI (the window's or the capture's: more bits there): 0 = refused or none */
+	int pt, pt_x, pt_y;   /* the capture's fixed ROI place (pt=1, UH_ZONE_UNIT) is known */
 	char error[24];       /* why it is not active, "" = no problem */
 	/* the camera's own target tracker (uh_track_core.h, owner 2026-12-15) */
 	int trk;              /* UH_TRACK_*: 0 none, 1 holds, 2 searches, 3 out of the frame */
@@ -93,13 +95,16 @@ typedef struct {
 /* The tracker's own commands in the station's query (owner 2026-12-15): "lock=1&x=..&y=..&age=<ms>" = capture the
  * object at (x, y) on the frame the pilot saw `age` ms ago (the window opens there at once: x, y stay in `rest`);
  * "arm=1" = a capture may come (keep a short history of frames, UH_ZONE_ARM_MS); "off=1" (kept in `rest` too) also
- * releases the tracker. Everything else is copied to `rest` for uh_zone_apply_query. Returns 1 when a tracker key was
- * there, 0 when not, -1 on a bad value (err says which). */
+ * releases the tracker and forgets the ROI place. "pt=1&x=..&y=.." (owner 2026-12-16) = the capture's ROI place: the
+ * encoder gives that place more bits while the camera's own tracker holds nothing (a fixed point on the screen, or the
+ * station's tracker leading); "pt=0" = none. Everything else is copied to `rest` for uh_zone_apply_query. Returns 1
+ * when a tracker key was there, 0 when not, -1 on a bad value (err says which). */
 #define UH_ZONE_ARM_MS 3000
 #define UH_ZONE_AGE_MAX 2000
 #define UH_ZONE_TRK_BUDGET_PCT 10
 typedef struct {
 	int lock, arm, release;
+	int point;  /* 1 = the ROI place is (x, y), -1 = no ROI place, 0 = not said */
 	int x, y, age_ms;
 } UhZoneTrackCmd;
 int uh_zone_track_split(const char *query, UhZoneTrackCmd *cmd, char *rest, size_t restlen, char *err, size_t errlen);
@@ -150,8 +155,12 @@ UhZoneCrop uh_zone_crop(uint32_t in_w, uint32_t in_h, uint32_t cx, uint32_t cy, 
 /* × 10: the biggest zoom at which each window pixel is still a sensor pixel. */
 int uh_zone_native_zoom(uint32_t in_w, uint32_t ww);
 
-/* The encoder's ROI rect for the window: grown to whole CTUs, inside the frame. */
+/* The encoder's ROI rect for the window: grown to whole CTUs, inside the 32-aligned frame (the encoder refuses a rect
+ * that reaches into the last partial CTU row: 720 → 704, the drone 2026-12-15 «ROI 384x240 at 896,480 refused»). */
 UhZRect uh_zone_roi_rect(UhZRect win, uint32_t frame_w, uint32_t frame_h);
+/* The capture's ROI box (owner 2026-12-16): UH_ZONE_CAP_ROI_PCT % of the frame's width, square, round (x, y)
+ * (UH_ZONE_UNIT), whole CTUs, moved inside the 32-aligned frame. */
+UhZRect uh_zone_cap_roi_rect(uint32_t frame_w, uint32_t frame_h, int x, int y);
 
 /* The target where it should be now: extrapolated along its speed for at most UH_ZONE_EXTRAPOLATE_MS past the
  * command, in UH_ZONE_UNIT. */
