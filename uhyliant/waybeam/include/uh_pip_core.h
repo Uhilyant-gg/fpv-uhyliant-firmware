@@ -35,6 +35,8 @@ typedef struct {
 	int level;   /* the agent's link level 0..3 (owner decision A: the own stream gives way first); not saved */
 	int pdelta;  /* the own stream's port = the video's port + pdelta (1; the station's router may map it
 	              * elsewhere); not saved */
+	int hold;    /* the station is not flying (owner 2026-12-16, «Автоперевірка 2.1.31»): the USB picture is not
+	              * read, encoded, sent or composed; the device and every setting stay. Not saved: 0 at start */
 } UhPipSettings;
 
 typedef struct {

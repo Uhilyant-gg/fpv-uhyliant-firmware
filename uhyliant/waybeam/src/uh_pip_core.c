@@ -19,6 +19,7 @@ void uh_pip_defaults(UhPipSettings *s)
 	s->dev[0] = '\0';
 	s->level = UH_USB_LEVEL_TOP;
 	s->pdelta = 1;
+	s->hold = 0;
 }
 
 void uh_pip_sanitize(UhPipSettings *s)
@@ -194,6 +195,11 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				snprintf(err, errlen, "stream must be 0 or 1");
 				return -1;
 			}
+		} else if (!strcmp(key, "hold")) {
+			if (parse_flag(val, &next.hold)) {
+				snprintf(err, errlen, "hold must be 0 or 1");
+				return -1;
+			}
 		} else if (!strcmp(key, "preset")) {
 			int p = uh_usb_preset_parse(val);
 			if (p < 0) {
@@ -228,8 +234,10 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 	}
 	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size && next.corner == s->corner &&
 	    next.preset == s->preset && !strcmp(next.dev, s->dev)) {
-		/* only what is never kept changed (2: the own-stream wish, the link level, the port): nothing to save */
-		int only = next.stream != s->stream || next.level != s->level || next.pdelta != s->pdelta;
+		/* only what is never kept changed (2: the own-stream wish, the link level, the port, the hold): nothing to
+		 * save */
+		int only = next.stream != s->stream || next.level != s->level || next.pdelta != s->pdelta ||
+			   next.hold != s->hold;
 		*s = next;
 		return only ? 2 : 0;
 	}
@@ -302,7 +310,7 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\","
 		"\"stream\":{\"wanted\":%s,\"on\":%s,\"pt\":99,\"kbps\":%u,\"fps\":%.1f,\"kbpsReal\":%.0f,\"ms\":%.2f,"
 		"\"errors\":%u,\"error\":\"%s\",\"w\":%u,\"h\":%u,\"fpsSet\":%u,\"paused\":%s,\"pdelta\":%d},"
-		"\"preset\":\"%s\",\"ladder\":true,\"dev\":\"%s\",\"level\":%d,\"devices\":[",
+		"\"preset\":\"%s\",\"ladder\":true,\"dev\":\"%s\",\"level\":%d,\"hold\":%s,\"devices\":[",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
 		uh_pip_corner_name(st->set.corner),
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
@@ -311,7 +319,7 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		st->crop.w, st->crop.h, error, st->set.stream ? "true" : "false", st->stream_on ? "true" : "false",
 		st->stream_kbps, st->stream_fps, st->stream_kbps_real, st->stream_ms, st->stream_errors, serr,
 		st->stream_w, st->stream_h, st->stream_fps_set, st->stream_paused ? "true" : "false", st->set.pdelta,
-		uh_usb_preset_name(st->set.preset), st->set.dev, st->set.level);
+		uh_usb_preset_name(st->set.preset), st->set.dev, st->set.level, st->set.hold ? "true" : "false");
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	for (int i = 0; i < st->ndevs && i < UH_PIP_DEVS; i++) {

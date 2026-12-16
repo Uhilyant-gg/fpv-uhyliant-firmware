@@ -88,6 +88,12 @@ static void test_query(void)
 	CHECK(uh_pip_apply_query("stream=1", &s, err, sizeof(err)) == 0);
 	CHECK(uh_pip_apply_query("stream=0&size=25", &s, err, sizeof(err)) == 1 && s.stream == 0 && s.size == 25);
 	CHECK(uh_pip_apply_query("stream=2", &s, err, sizeof(err)) == -1 && strstr(err, "stream"));
+	/* the hold (the station is not flying): never saved, 0 at start */
+	CHECK(s.hold == 0);
+	CHECK(uh_pip_apply_query("hold=1", &s, err, sizeof(err)) == 2 && s.hold == 1);
+	CHECK(uh_pip_apply_query("hold=1", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("hold=0", &s, err, sizeof(err)) == 2 && s.hold == 0);
+	CHECK(uh_pip_apply_query("hold=x", &s, err, sizeof(err)) == -1 && strstr(err, "hold"));
 	/* the own stream's preset and device are kept; the agent's link level and the port are not */
 	CHECK(s.preset == UH_USB_PRESET_AUTO && s.level == UH_USB_LEVEL_TOP && s.pdelta == 1 && !s.dev[0]);
 	CHECK(uh_pip_apply_query("preset=max", &s, err, sizeof(err)) == 1 && s.preset == UH_USB_PRESET_MAX);
@@ -105,12 +111,12 @@ static void test_query(void)
 static void test_settings_file(void)
 {
 	const char *path = "/tmp/uhpip-test.conf";
-	UhPipSettings a = {0, 1, 45, UH_PIP_BL, 1, UH_USB_PRESET_MIN, "0bda:5830", 1, 5}, b;
+	UhPipSettings a = {0, 1, 45, UH_PIP_BL, 1, UH_USB_PRESET_MIN, "0bda:5830", 1, 5, 1}, b;
 	CHECK(uh_pip_settings_save(path, &a) == 0);
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == 0);
 	CHECK(b.enabled == 0 && b.swap == 1 && b.size == 45 && b.corner == UH_PIP_BL && b.stream == 0);
-	CHECK(b.preset == UH_USB_PRESET_MIN && !strcmp(b.dev, "0bda:5830") && b.level == UH_USB_LEVEL_TOP && b.pdelta == 1);
+	CHECK(b.preset == UH_USB_PRESET_MIN && !strcmp(b.dev, "0bda:5830") && b.level == UH_USB_LEVEL_TOP && b.pdelta == 1 && b.hold == 0);
 	/* an older file without corner: top-right */
 	{
 		FILE *f = fopen(path, "w");
@@ -178,7 +184,9 @@ static void test_status_json(void)
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400);
 	CHECK(strstr(buf, "\"devices\":[{\"id\":\"ffff:ffff\"") != NULL && strstr(buf, "\"kind\":\"thermal\"") != NULL);
 	CHECK(strstr(buf, "\"kind\":\"grabber\",\"id\":\"ffff:ffff\"") != NULL);
-	CHECK(strstr(buf, "\"preset\":\"auto\",\"ladder\":true,\"dev\":\"ffff:ffff\",\"level\":3") != NULL);
+	CHECK(strstr(buf, "\"preset\":\"auto\",\"ladder\":true,\"dev\":\"ffff:ffff\",\"level\":3,\"hold\":false") != NULL);
+	st.set.hold = 1;
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400 && strstr(buf, "\"hold\":true"));
 	CHECK(buf[strlen(buf) - 1] == '}' && buf[strlen(buf) - 2] == ']');
 	CHECK(uh_pip_status_json(buf, 900, &st) == -1);
 	CHECK(uh_pip_status_json(buf, 20, &st) == -1);

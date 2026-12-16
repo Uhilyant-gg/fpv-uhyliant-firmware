@@ -634,7 +634,8 @@ static void *worker(void *arg)
 		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP, no overlay */
 		uh_usb_stream_params(set.preset, set.level, u.w, src_h, u.fps, !raw_only && uh_thermal_can_scale(), &q);
 		uh_thermal_set_port_delta(set.pdelta);
-		want = set.enabled && u.fd >= 0 && u.fourcc && !g_rgn_busy && (set.stream || !raw_only);
+		/* held (the station is not flying): nothing read, encoded, sent or composed; the device stays chosen */
+		want = set.enabled && !set.hold && u.fd >= 0 && u.fourcc && !g_rgn_busy && (set.stream || !raw_only);
 		if (uh_thermal_is_open() && (q.w != enc_w || q.h != enc_h))
 			uh_thermal_close(); /* another preset's picture size: the encoder opens again */
 		/* The USB picture as its own stream (uh_thermal.h) while the station asks for it and the encoder is up;
@@ -673,7 +674,8 @@ static void *worker(void *arg)
 			usb_stop(&u);
 			set_active(0, 0);
 			set_error(g_rgn_busy ? "debug-osd"
-				: (u.fd < 0 ? "no-usb" : (!u.fourcc ? "format" : (raw_only && !set.stream ? "pip-format" : ""))));
+				: (u.fd < 0 ? "no-usb" : (!u.fourcc ? "format"
+				: (raw_only && !set.stream && !set.hold ? "pip-format" : ""))));
 			usleep(200000);
 			continue;
 		}
