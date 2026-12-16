@@ -13,6 +13,7 @@ void uh_pip_defaults(UhPipSettings *s)
 	s->swap = 0;
 	s->size = UH_PIP_SIZE_DEFAULT;
 	s->corner = UH_PIP_CORNER_DEFAULT;
+	s->stream = 0;
 }
 
 void uh_pip_sanitize(UhPipSettings *s)
@@ -168,13 +169,22 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				return -1;
 			}
 			next.corner = c;
+		} else if (!strcmp(key, "stream")) {
+			if (parse_flag(val, &next.stream)) {
+				snprintf(err, errlen, "stream must be 0 or 1");
+				return -1;
+			}
 		} else {
 			snprintf(err, errlen, "unknown key %.20s", key);
 			return -1;
 		}
 	}
-	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size && next.corner == s->corner)
-		return 0;
+	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size && next.corner == s->corner) {
+		/* only the own-stream wish changed (2): nothing to save */
+		int only = next.stream != s->stream;
+		*s = next;
+		return only ? 2 : 0;
+	}
 	*s = next;
 	return 1;
 }
@@ -229,23 +239,28 @@ static void json_safe(char *out, size_t n, const char *in)
 int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 {
 	char name[sizeof(st->usb.name)], fmt[sizeof(st->usb.format)], error[sizeof(st->error)];
+	char serr[sizeof(st->stream_error)];
 	int len;
 
 	json_safe(name, sizeof(name), st->usb.name);
 	json_safe(fmt, sizeof(fmt), st->usb.format);
 	json_safe(error, sizeof(error), st->error);
+	json_safe(serr, sizeof(serr), st->stream_error);
 	len = snprintf(buf, n,
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"corner\":\"%s\","
 		"\"usb\":{\"present\":%s,\"supported\":%s,\"name\":\"%s\",\"format\":\"%s\","
 		"\"width\":%u,\"height\":%u,\"fps\":%u},"
 		"\"active\":%s,\"fps\":%.1f,\"srcFps\":%.1f,\"ms\":%.1f,"
-		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\"}",
+		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\","
+		"\"stream\":{\"wanted\":%s,\"on\":%s,\"pt\":99,\"kbps\":%u,\"fps\":%.1f,\"kbpsReal\":%.0f,\"ms\":%.2f,"
+		"\"errors\":%u,\"error\":\"%s\"}}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
 		uh_pip_corner_name(st->set.corner),
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps,
 		st->active ? "true" : "false", st->fps, st->src_fps, st->ms, st->crop.x, st->crop.y,
-		st->crop.w, st->crop.h, error);
+		st->crop.w, st->crop.h, error, st->set.stream ? "true" : "false", st->stream_on ? "true" : "false",
+		st->stream_kbps, st->stream_fps, st->stream_kbps_real, st->stream_ms, st->stream_errors, serr);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	return len;

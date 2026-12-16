@@ -81,16 +81,22 @@ static void test_query(void)
 	CHECK(uh_pip_apply_query("corner=middle", &s, err, sizeof(err)) == -1 && s.corner == UH_PIP_BL && strstr(err, "corner"));
 	CHECK(uh_pip_corner_parse("tl") == UH_PIP_TL && uh_pip_corner_parse("br") == UH_PIP_BR && uh_pip_corner_parse("") == -1);
 	CHECK(!strcmp(uh_pip_corner_name(UH_PIP_BR), "br") && !strcmp(uh_pip_corner_name(7), "tr"));
+	/* the own stream: asked by the station, never saved (2 = changed, nothing to write) */
+	CHECK(s.stream == 0);
+	CHECK(uh_pip_apply_query("stream=1", &s, err, sizeof(err)) == 2 && s.stream == 1);
+	CHECK(uh_pip_apply_query("stream=1", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("stream=0&size=25", &s, err, sizeof(err)) == 1 && s.stream == 0 && s.size == 25);
+	CHECK(uh_pip_apply_query("stream=2", &s, err, sizeof(err)) == -1 && strstr(err, "stream"));
 }
 
 static void test_settings_file(void)
 {
 	const char *path = "/tmp/uhpip-test.conf";
-	UhPipSettings a = {0, 1, 45, UH_PIP_BL}, b;
+	UhPipSettings a = {0, 1, 45, UH_PIP_BL, 1}, b;
 	CHECK(uh_pip_settings_save(path, &a) == 0);
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == 0);
-	CHECK(b.enabled == 0 && b.swap == 1 && b.size == 45 && b.corner == UH_PIP_BL);
+	CHECK(b.enabled == 0 && b.swap == 1 && b.size == 45 && b.corner == UH_PIP_BL && b.stream == 0);
 	/* an older file without corner: top-right */
 	{
 		FILE *f = fopen(path, "w");
@@ -107,7 +113,7 @@ static void test_settings_file(void)
 static void test_status_json(void)
 {
 	UhPipStatus st;
-	char buf[600];
+	char buf[1000];
 	memset(&st, 0, sizeof(st));
 	uh_pip_defaults(&st.set);
 	st.usb.present = st.usb.supported = 1;
@@ -118,7 +124,7 @@ static void test_status_json(void)
 	memset(st.usb.name, 'N', sizeof(st.usb.name) - 1);
 	memset(st.error, 'E', sizeof(st.error) - 1);
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
-	CHECK(strlen(buf) < 600);
+	CHECK(strlen(buf) < 1000);
 	strcpy(st.usb.name, "USB \"Cam\"\\x");
 	st.error[0] = '\0';
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
@@ -131,10 +137,16 @@ static void test_status_json(void)
 	memset(st.usb.name, 'N', sizeof(st.usb.name) - 1);
 	memset(st.error, 'E', sizeof(st.error) - 1);
 	st.fps = 999.9; st.src_fps = 999.9; st.ms = 9999.9;
-	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 600);
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1000);
 	CHECK(strstr(buf, "\"present\":true") != NULL);
+	/* the own stream's figures; the longest answer still fits the agent's bridge (ENC_BODY_MAX 1000) */
+	st.set.stream = 1; st.stream_on = 1; st.stream_kbps = 500; st.stream_fps = 25.0; st.stream_kbps_real = 9999;
+	st.stream_ms = 99.99; st.stream_errors = 4000000000u;
+	memset(st.stream_error, 'S', sizeof(st.stream_error) - 1);
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1000);
+	CHECK(strstr(buf, "\"stream\":{\"wanted\":true,\"on\":true,\"pt\":99,\"kbps\":500,") != NULL);
 	st.crop = (UhRect){4096, 4096, 4096, 4096};
-	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 600);
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1000);
 	CHECK(strstr(buf, "\"crop\":[4096,4096,4096,4096]") != NULL);
 	CHECK(uh_pip_status_json(buf, 20, &st) == -1);
 }

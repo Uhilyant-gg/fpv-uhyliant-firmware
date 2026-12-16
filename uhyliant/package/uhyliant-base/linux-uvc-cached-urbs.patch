@@ -1,0 +1,52 @@
+--- a/drivers/media/usb/uvc/uvc_video.c
++++ b/drivers/media/usb/uvc/uvc_video.c
+@@ -26,6 +26,13 @@
+ 
+ #include "uvcvideo.h"
+ 
++/* FPV Uhyliant (2026-12-16, E3822A: an analogue thermal camera through a USB grabber, 720x576 YUYV 25 fps): the URB
++ * buffers come from kmalloc (cached; the USB core maps them for DMA on every submission) instead of
++ * usb_alloc_coherent (uncached on ARM). Decoding copies every byte of the picture out of these buffers: from uncached
++ * memory that cost the SSC30KQ's single A7 core ~30-40 % at 21 MB/s. The kmalloc path is the driver's own (the one
++ * it takes on non-coherent architectures). */
++#define UH_UVC_CACHED_URBS 1
++
+ /* ------------------------------------------------------------------------
+  * UVC Controls
+  */
+@@ -1364,7 +1371,7 @@
+ 
+ 	for (i = 0; i < UVC_URBS; ++i) {
+ 		if (stream->urb_buffer[i]) {
+-#ifndef CONFIG_DMA_NONCOHERENT
++#if !defined(CONFIG_DMA_NONCOHERENT) && !UH_UVC_CACHED_URBS
+ 			usb_free_coherent(stream->dev->udev, stream->urb_size,
+ 				stream->urb_buffer[i], stream->urb_dma[i]);
+ #else
+@@ -1409,7 +1416,7 @@
+ 	for (; npackets > 1; npackets /= 2) {
+ 		for (i = 0; i < UVC_URBS; ++i) {
+ 			stream->urb_size = psize * npackets;
+-#ifndef CONFIG_DMA_NONCOHERENT
++#if !defined(CONFIG_DMA_NONCOHERENT) && !UH_UVC_CACHED_URBS
+ 			stream->urb_buffer[i] = usb_alloc_coherent(
+ 				stream->dev->udev, stream->urb_size,
+ 				gfp_flags | __GFP_NOWARN, &stream->urb_dma[i]);
+@@ -1516,7 +1523,7 @@
+ 		urb->context = stream;
+ 		urb->pipe = usb_rcvisocpipe(stream->dev->udev,
+ 				ep->desc.bEndpointAddress);
+-#ifndef CONFIG_DMA_NONCOHERENT
++#if !defined(CONFIG_DMA_NONCOHERENT) && !UH_UVC_CACHED_URBS
+ 		urb->transfer_flags = URB_ISO_ASAP | URB_NO_TRANSFER_DMA_MAP;
+ 		urb->transfer_dma = stream->urb_dma[i];
+ #else
+@@ -1581,7 +1588,7 @@
+ 		usb_fill_bulk_urb(urb, stream->dev->udev, pipe,
+ 			stream->urb_buffer[i], size, uvc_video_complete,
+ 			stream);
+-#ifndef CONFIG_DMA_NONCOHERENT
++#if !defined(CONFIG_DMA_NONCOHERENT) && !UH_UVC_CACHED_URBS
+ 		urb->transfer_flags = URB_NO_TRANSFER_DMA_MAP;
+ 		urb->transfer_dma = stream->urb_dma[i];
+ #endif

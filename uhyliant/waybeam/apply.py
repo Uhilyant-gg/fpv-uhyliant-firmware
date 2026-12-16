@@ -20,7 +20,7 @@ EDITS = [
     (
         "Makefile",
         "STAR6E_ONLY_SRC := src/star6e_output.c",
-        "STAR6E_ONLY_SRC := src/uh_rgn.c src/uh_pip.c src/uh_pip_core.c src/uh_zone.c src/uh_zone_core.c src/uh_track_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/uh_fps.c src/uh_fps_core.c src/star6e_output.c",
+        "STAR6E_ONLY_SRC := src/uh_rgn.c src/uh_pip.c src/uh_pip_core.c src/uh_thermal.c src/uh_zone.c src/uh_zone_core.c src/uh_track_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/uh_fps.c src/uh_fps_core.c src/star6e_output.c",
     ),
     ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n#include "uh_venc_floor.h"\n#include "uh_zone.h"\n'),
     (
@@ -152,6 +152,33 @@ EDITS = [
         "\tuh_fps_start((int)state->sensor.pad_id, state->sensor.fps, state->venc_channel, state->image_height, vcfg);\n",
     ),
     ("src/star6e_pipeline.c", "\tuh_picture_stop();\n", "\tuh_picture_stop();\n\tuh_fps_stop();\n"),
+    # The thermal camera as its own stream (owner 2026-12-16, uh_thermal.h): it rides the video's output (socket and
+    # destination), given to it once the output is up and taken away before the output goes; its encoder channel
+    # comes from Waybeam's own helper (CBR H.265, as the dual recorder's ch1).
+    ("src/star6e_pipeline.c", '#include "uh_fps.h"\n', '#include "uh_fps.h"\n#include "uh_thermal.h"\n'),
+    (
+        "src/star6e_pipeline.c",
+        "\t\tstar6e_audio_init(&state->audio, vcfg, &state->output);\n\t}\n",
+        "\t\tstar6e_audio_init(&state->audio, vcfg, &state->output);\n\t}\n"
+        "\t/* FPV Uhyliant: the thermal camera's own stream goes on the video's socket (uh_thermal.h). */\n"
+        "\tif (!star6e_output_is_shm(&state->output))\n"
+        "\t\tuh_thermal_set_output(&state->output, (uint16_t)vcfg->outgoing.max_payload_size);\n",
+    ),
+    (
+        "src/star6e_pipeline.c",
+        "\tstar6e_audio_teardown(&state->audio);\n\tstar6e_output_teardown(&state->output);\n",
+        "\tuh_thermal_set_output(NULL, 0); /* FPV Uhyliant: before the socket goes */\n"
+        "\tstar6e_audio_teardown(&state->audio);\n\tstar6e_output_teardown(&state->output);\n",
+    ),
+    (
+        "src/star6e_pipeline.c",
+        "\tstate->dual = NULL;\n\tstar6e_vpe_port0_set(\"record\", false);\n}\n",
+        "\tstate->dual = NULL;\n\tstar6e_vpe_port0_set(\"record\", false);\n}\n\n"
+        "/* FPV Uhyliant: the thermal camera's own encoder channel (uh_thermal.c), fed by the CPU, no bind. */\n"
+        "int uh_star6e_venc_start(uint32_t w, uint32_t h, uint32_t kbps, uint32_t fps, uint32_t gop, MI_VENC_CHN *chn)\n"
+        "{\n\treturn star6e_pipeline_start_venc(w, h, kbps, fps, gop, PT_H265, 3 /* CBR */, NULL, chn);\n}\n\n"
+        "void uh_star6e_venc_stop(MI_VENC_CHN chn)\n{\n\tstar6e_pipeline_stop_venc(chn);\n}\n",
+    ),
 ]
 
 
@@ -170,6 +197,8 @@ def main(argv):
         "src/uh_pip_core.c",
         "include/uh_pip.h",
         "include/uh_pip_core.h",
+        "src/uh_thermal.c",
+        "include/uh_thermal.h",
         "src/uh_flicker.c",
         "src/uh_flicker_core.c",
         "include/uh_flicker.h",
@@ -192,7 +221,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_zone, uh_flicker, uh_picture, uh_fps, resilience «uhyliant», Opus tuning + DTX, bitrate floor 64: added to Waybeam")
+    print("uh_pip, uh_thermal, uh_zone, uh_flicker, uh_picture, uh_fps, resilience «uhyliant», Opus tuning + DTX, bitrate floor 64: added to Waybeam")
     return 0
 
 

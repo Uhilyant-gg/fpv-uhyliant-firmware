@@ -28,6 +28,8 @@ typedef struct {
 	int swap;    /* 1 = the USB camera is the big picture, the main camera the small one */
 	int size;    /* the small picture's width in % of the frame (UH_PIP_SIZE_MIN..MAX) */
 	int corner;  /* UH_PIP_TL / TR / BL / BR: where the small picture sits (the main camera's too when swapped) */
+	int stream;  /* the station takes the USB picture as its OWN stream (uh_thermal.h); not saved: a station that
+	              * never asks (an older one) gets the picture composed into the video */
 } UhPipSettings;
 
 typedef struct {
@@ -51,6 +53,11 @@ typedef struct {
 	double ms;       /* one composed picture's CPU time, ms (average) */
 	UhRect crop;     /* the part of the USB picture shown (analogue black bands cut off); w = 0: not known yet */
 	char error[64];  /* why it is not active, "" = no problem */
+	int stream_on;            /* the USB picture goes as its own stream now (nothing composed) */
+	char stream_error[24];    /* why the own stream could not start ("" = none): composed meanwhile */
+	uint32_t stream_kbps;     /* its encoder's bitrate */
+	double stream_fps, stream_kbps_real, stream_ms;
+	uint32_t stream_errors;   /* pictures the encoder did not take */
 } UhPipStatus;
 
 void uh_pip_defaults(UhPipSettings *s);
