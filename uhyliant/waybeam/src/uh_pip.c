@@ -189,6 +189,13 @@ static void set_rates(double src_fps, double ms)
 	pthread_mutex_unlock(&g_lock);
 }
 
+static void set_crop(UhRect crop)
+{
+	pthread_mutex_lock(&g_lock);
+	g_st.crop = crop;
+	pthread_mutex_unlock(&g_lock);
+}
+
 static uint64_t thread_cpu_us(void)
 {
 	struct timespec ts;
@@ -685,15 +692,19 @@ static const char *tap_open(Tap *t, uint32_t w, uint32_t h)
 }
 
 /* ── Composition ────────────────────────────────────────────────────────────────────────────────────────────── */
-static void draw_usb(const Usb *u, const uint8_t *src, uint8_t *dst, uint32_t dstride, UhRect r)
+/* The USB picture's `crop` (its black bands cut off) scaled into r. */
+static void draw_usb(const Usb *u, const uint8_t *src, UhRect crop, uint8_t *dst, uint32_t dstride, UhRect r)
 {
 	uint8_t *at = dst + (size_t)r.y * dstride + (size_t)r.x * 2;
-	if (u->fourcc == V4L2_PIX_FMT_NV12)
-		uh_pip_nv12_to_argb1555(src, src + (size_t)u->stride * u->h, u->w, u->h, u->stride, u->stride, at,
-			dstride, r.w, r.h);
-	else
-		uh_pip_yuyv_to_argb1555(src, u->w, u->h, u->stride, u->fourcc == V4L2_PIX_FMT_UYVY, at, dstride, r.w,
-			r.h);
+	if (u->fourcc == V4L2_PIX_FMT_NV12) {
+		const uint8_t *uv = src + (size_t)u->stride * u->h;
+		uh_pip_nv12_to_argb1555(src + (size_t)crop.y * u->stride + crop.x,
+			uv + (size_t)(crop.y / 2) * u->stride + crop.x, crop.w, crop.h, u->stride, u->stride, at, dstride,
+			r.w, r.h);
+	} else {
+		uh_pip_yuyv_to_argb1555(src + (size_t)crop.y * u->stride + (size_t)crop.x * 2, crop.w, crop.h, u->stride,
+			u->fourcc == V4L2_PIX_FMT_UYVY, at, dstride, r.w, r.h);
+	}
 }
 
 static UhRect inner(UhRect r)
@@ -703,7 +714,7 @@ static UhRect inner(UhRect r)
 }
 
 /* One composed picture into the overlay. */
-static void compose(Rgn *r, const Usb *u, const uint8_t *src, int swap, UhRect small)
+static void compose(Rgn *r, const Usb *u, const uint8_t *src, UhRect crop, int swap, UhRect small)
 {
 	struct { uint32_t stride; } cv;
 	uint8_t *px;
@@ -713,11 +724,13 @@ static void compose(Rgn *r, const Usb *u, const uint8_t *src, int swap, UhRect s
 	if (!swap) {
 		/* the overlay is the small picture itself */
 		UhRect all = {0, 0, r->rect.w, r->rect.h};
-		draw_usb(u, src, px, cv.stride, inner(all));
+		draw_usb(u, src, crop, px, cv.stride, inner(all));
 		uh_pip_frame_argb1555(px, cv.stride, all, UH_PIP_BORDER, UH_PIP_FRAME);
 	} else {
 		/* the overlay is the whole frame: USB big (with black bars), the main camera small in the corner */
-		UhRect fit = uh_pip_fit_rect(r->rect.w, r->rect.h, u->w, u->h);
+		uint32_t aw, ah;
+		uh_pip_display_aspect(u->w, u->h, crop, &aw, &ah);
+		UhRect fit = uh_pip_fit_rect(r->rect.w, r->rect.h, aw, ah);
 		UhRect bar;
 		if (fit.x) {
 			bar = (UhRect){0, 0, fit.x, r->rect.h};
@@ -731,7 +744,7 @@ static void compose(Rgn *r, const Usb *u, const uint8_t *src, int swap, UhRect s
 			bar = (UhRect){0, fit.y + fit.h, r->rect.w, r->rect.h - fit.y - fit.h};
 			uh_pip_fill_argb1555(px, cv.stride, bar, UH_PIP_BLACK);
 		}
-		draw_usb(u, src, px, cv.stride, fit);
+		draw_usb(u, src, crop, px, cv.stride, fit);
 		{
 			UhRect in = inner(small);
 			pthread_mutex_lock(&g_tap.lock);
@@ -755,8 +768,9 @@ static void *worker(void *arg)
 	Usb u = { .fd = -1 };
 	Rgn rgn;
 	uint64_t next_scan = 0, last_compose = 0, fps_from = now_us(), cpu_us = 0;
-	unsigned fps_count = 0, src_count = 0;
+	unsigned fps_count = 0, src_count = 0, since_crop = 0;
 	double fps = 0;
+	UhRect crop = {0, 0, 0, 0};
 	(void)arg;
 
 	memset(&rgn, 0, sizeof(rgn));
@@ -785,6 +799,10 @@ static void *worker(void *arg)
 
 		want = set.enabled && u.fd >= 0 && u.fourcc && !g_rgn_busy;
 		__atomic_store_n(&g_port1_wanted, want && set.swap, __ATOMIC_RELAXED);
+		if ((!want || !u.streaming) && crop.w) {
+			crop = (UhRect){0, 0, 0, 0}; /* a new stream (maybe another grabber): its bands are found again */
+			set_crop(crop);
+		}
 		if (!want) {
 			set_shown(0, (UhRect){0, 0, 0, 0});
 			uh_zone_usb_yield(0);
@@ -805,9 +823,11 @@ static void *worker(void *arg)
 			continue;
 		}
 
-		/* where things go */
+		/* where things go: the small picture has the USB picture's own aspect, black bands cut off */
+		uint32_t aw, ah;
+		uh_pip_display_aspect(u.w, u.h, crop, &aw, &ah);
 		UhRect small = set.swap ? uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, g_fw, g_fh)
-			: uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, u.w, u.h);
+			: uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, aw, ah);
 		UhRect region = set.swap ? (UhRect){0, 0, g_fw, g_fh} : small;
 		const char *err = NULL;
 		if (rgn_set(&rgn, region) != 0) {
@@ -853,12 +873,27 @@ static void *worker(void *arg)
 			}
 			now = now_us();
 			src_count++;
+			/* the grabber's black bands: looked for at once and then about once a second */
+			if (b.index < (uint32_t)u.nbufs && (!crop.w || ++since_crop >= 25)) {
+				const uint8_t *f = (const uint8_t *)u.mem[b.index];
+				UhRect seen = u.fourcc == V4L2_PIX_FMT_NV12 ? uh_pip_nv12_active(f, u.w, u.h, u.stride)
+					: uh_pip_yuyv_active(f, u.w, u.h, u.stride, u.fourcc == V4L2_PIX_FMT_UYVY);
+				UhRect was = crop;
+				since_crop = 0;
+				crop = uh_pip_crop_merge(crop, seen);
+				if (crop.x != was.x || crop.y != was.y || crop.w != was.w || crop.h != was.h) {
+					fprintf(stderr, "[uh_pip] USB picture %ux%u at %u,%u (black bands cut off)\n", crop.w,
+						crop.h, crop.x, crop.y);
+					set_crop(crop);
+				}
+			}
 			/* a 2-ms slack: a 25-fps source jitters around its 40 ms and must never skip a picture for it */
 			if (b.index < (uint32_t)u.nbufs &&
 			    now - last_compose + 2000u >= 1000000u / (set.swap ? UH_PIP_FPS_SWAP : UH_PIP_FPS)) {
 				uint64_t cpu = thread_cpu_us();
 				last_compose = now;
-				compose(&rgn, &u, (const uint8_t *)u.mem[b.index], set.swap, small);
+				compose(&rgn, &u, (const uint8_t *)u.mem[b.index], crop.w ? crop
+					: (UhRect){0, 0, u.w, u.h}, set.swap, small);
 				cpu_us += thread_cpu_us() - cpu;
 				set_shown(!set.swap, small);
 				fps_count++;

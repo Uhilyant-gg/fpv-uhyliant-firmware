@@ -95,6 +95,9 @@ static void test_status_json(void)
 	st.fps = 999.9; st.src_fps = 999.9; st.ms = 9999.9;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 600);
 	CHECK(strstr(buf, "\"present\":true") != NULL);
+	st.crop = (UhRect){4096, 4096, 4096, 4096};
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 600);
+	CHECK(strstr(buf, "\"crop\":[4096,4096,4096,4096]") != NULL);
 	CHECK(uh_pip_status_json(buf, 20, &st) == -1);
 }
 
@@ -188,6 +191,84 @@ static void test_fast_conversion_is_exact(void)
 		}
 }
 
+/* A 720x576 YUYV grabber frame: grey picture (luma 120, with a dark area inside) and black bands (luma 16 with
+ * noise) left 14, right 8, top 10, bottom 18 px. */
+static uint8_t *banded_frame(void)
+{
+	uint8_t *f = malloc(720 * 576 * 2);
+	for (uint32_t y = 0; y < 576; y++)
+		for (uint32_t x = 0; x < 720; x++) {
+			int band = x < 14 || x >= 720 - 8 || y < 10 || y >= 576 - 18;
+			uint8_t l = band ? (uint8_t)(16 + (x * 7 + y * 3) % 9) : (x < 200 && y < 100 ? 29 : 120);
+			if (band && x == 300 && y == 2)
+				l = 200; /* one noisy sample in a band row */
+			f[(y * 720 + x) * 2] = l;
+			f[(y * 720 + x) * 2 + 1] = 128;
+		}
+	return f;
+}
+
+static void test_black_bands(void)
+{
+	uint8_t *f = banded_frame();
+	UhRect r = uh_pip_yuyv_active(f, 720, 576, 720 * 2, 0);
+	CHECK(r.x == 14 && r.y == 10 && r.w == 720 - 14 - 8 && r.h == 576 - 10 - 18);
+	/* a black frame (a grabber starting, no signal): nothing known, and the crop kept is not touched by it */
+	memset(f, 16, 720 * 576 * 2);
+	r = uh_pip_yuyv_active(f, 720, 576, 720 * 2, 0);
+	CHECK(r.w == 0 && r.h == 0);
+	r = uh_pip_crop_merge((UhRect){0, 0, 0, 0}, r);
+	CHECK(r.w == 0);
+	r = uh_pip_crop_merge(r, (UhRect){14, 10, 698, 548});
+	CHECK(r.x == 14 && r.w == 698);
+	/* the dark of a scene (luma 30) is not a band */
+	for (uint32_t y = 0; y < 576; y++)
+		for (uint32_t x = 0; x < 720; x++)
+			f[(y * 720 + x) * 2] = y < 40 ? 30 : 120;
+	r = uh_pip_yuyv_active(f, 720, 576, 720 * 2, 0);
+	CHECK(r.y == 0 && r.h == 576);
+	/* a dark scene edge: never more than 1/8 per side; odd band widths round to whole pairs */
+	for (uint32_t y = 0; y < 576; y++)
+		for (uint32_t x = 0; x < 720; x++)
+			f[(y * 720 + x) * 2] = x < 300 || x == 301 ? 16 : 120;
+	r = uh_pip_yuyv_active(f, 720, 576, 720 * 2, 0);
+	CHECK(r.x == 90 && r.w == 630 && r.y == 0 && r.h == 576);
+	for (uint32_t y = 0; y < 576; y++)
+		for (uint32_t x = 0; x < 720; x++)
+			f[(y * 720 + x) * 2] = x < 5 ? 16 : 120;
+	r = uh_pip_yuyv_active(f, 720, 576, 720 * 2, 0);
+	CHECK(r.x == 6 && r.w == 714);
+	free(f);
+	/* NV12: the luma plane */
+	{
+		uint8_t *y = malloc(640 * 480);
+		for (uint32_t j = 0; j < 480; j++)
+			for (uint32_t i = 0; i < 640; i++)
+				y[j * 640 + i] = j < 6 || i >= 630 ? 20 : 90;
+		r = uh_pip_nv12_active(y, 640, 480, 640);
+		CHECK(r.x == 0 && r.y == 6 && r.w == 630 && r.h == 474);
+		free(y);
+	}
+	/* the smallest crop seen is kept */
+	{
+		UhRect k = {0, 0, 0, 0};
+		k = uh_pip_crop_merge(k, (UhRect){20, 30, 680, 500});
+		CHECK(k.x == 20 && k.y == 30 && k.w == 680 && k.h == 500);
+		k = uh_pip_crop_merge(k, (UhRect){14, 40, 690, 480});
+		CHECK(k.x == 14 && k.y == 30 && k.w == 690 && k.h == 500);
+	}
+	/* the aspect on screen: PAL pixels are 16:15, NTSC 8:9, others square */
+	{
+		uint32_t aw, ah;
+		uh_pip_display_aspect(720, 576, (UhRect){0, 0, 0, 0}, &aw, &ah);
+		CHECK((uint64_t)aw * 3 == (uint64_t)ah * 4);
+		uh_pip_display_aspect(720, 480, (UhRect){0, 0, 720, 480}, &aw, &ah);
+		CHECK((uint64_t)aw * 3 == (uint64_t)ah * 4);
+		uh_pip_display_aspect(640, 480, (UhRect){0, 6, 630, 474}, &aw, &ah);
+		CHECK(aw == 630 && ah == 474);
+	}
+}
+
 int main(void)
 {
 	test_small_rect();
@@ -197,6 +278,7 @@ int main(void)
 	test_status_json();
 	test_pixels();
 	test_fast_conversion_is_exact();
+	test_black_bands();
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);
 		return 1;
