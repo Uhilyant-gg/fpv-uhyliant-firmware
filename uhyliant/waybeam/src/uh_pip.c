@@ -1,25 +1,21 @@
 /*
  * FPV Uhyliant picture-in-picture on Star6E (SSC30KQ) — see include/uh_pip.h.
  *
- * Threads: one worker owns the USB camera (V4L2), the MI_RGN overlay and VPE port1; while swapped, a reader drains
- * port1 at line rate (an undrained port stalls the VPE) and keeps the newest small NV12 frame. HTTP handlers only
- * touch the settings/status under g_lock.
+ * Threads: one worker owns the USB camera (V4L2) and the MI_RGN overlay. HTTP handlers only touch the settings/status
+ * under g_lock.
  *
  * Load on the camera's CPU: the small picture is composed at most UH_PIP_FPS times a second (nearest-neighbour,
- * YUV → ARGB1555 into the overlay canvas); when swapped the whole frame is drawn at UH_PIP_FPS_SWAP. NOT verified
- * on a real SSC30KQ yet (test day: CPU, the overlay format, port1 geometry, UVC cameras and capture cards).
+ * YUV → ARGB1555 into the overlay canvas); when swapped the big picture is drawn at UH_PIP_FPS_SWAP. Verified on
+ * E3822A (2026-12-16: an analogue thermal core through a MacroSilicon grabber, 720x576 YUYV).
  */
 #include "uh_pip.h"
 #include "uh_pip_core.h"
 #include "uh_rgn.h"
 #include "uh_zone.h"
-#include "uh_zone_core.h"
 
 #include "star6e.h"
-#include "star6e_vpe_ports.h"
 #include "venc_httpd.h"
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
@@ -37,18 +33,17 @@
 /* The small picture: every picture the USB camera gives, at most this many a second (E3822A, 2026-12-16: the analog
  * thermal core's grabber gives 25; at the old 15 a 40-ms source was drawn every other frame or less, ~10 fps). */
 #define UH_PIP_FPS 30
-#define UH_PIP_FPS_SWAP 10      /* the whole frame when swapped */
+/* «Тепловізор на весь екран» (swapped): the USB picture big in the middle (uh_pip_full_rect), at most this many a
+ * second. E3822A, 2026-12-16: a whole-frame overlay (1280x720, also 960x720) was not shown or showed black, and VPE
+ * port1 open under it blacked the stream out; 864x648 and smaller show every time. So: no main camera small then
+ * (the pilot swaps back with one key), and the zone gives port1 up meanwhile. */
+#define UH_PIP_FPS_SWAP 15
 #define UH_PIP_SCAN_MS 2000     /* look for a USB camera this often */
 #define UH_PIP_MAX_W 720        /* biggest USB picture taken (analog capture cards: 720x576) */
 #define UH_PIP_MAX_H 576
 #define UH_PIP_BUFS 3
 #define UH_PIP_RGN_HANDLE 7     /* ours; the debug OSD uses 0 */
 #define UH_PIP_RGN_SETTLE_US 50000
-#define UH_PIP_PORT 1
-#define UH_PIP_PORT_OWNER "pip"
-#define UH_PIP_PORT_MIN_OPEN_MS 750   /* never disable port1 sooner (Waybeam's luma tap: kernel panic otherwise) */
-#define UH_PIP_PORT_COOLDOWN_MS 500   /* nor reopen it sooner */
-#define UH_PIP_PORT_FIRST_FRAME_MS 1000
 
 /* ── The overlay (MI_RGN through uh_rgn, shared with the zone) ────────────────────────────────────────────── */
 typedef struct {
@@ -56,52 +51,6 @@ typedef struct {
 	int attached;
 	UhRect rect;  /* where the region sits in the frame, and its size */
 } Rgn;
-
-/* ── MI_SYS output buffers (layout from Waybeam's star6e_luma_tap.c) ───────────────────────────────────────── */
-typedef struct {
-	int eTileMode, ePixelFormat, eCompressMode, eFrameScanMode, eFieldType, ePhylayoutType;
-	MI_U16 u16Width, u16Height;
-	void *pVirAddr[3];
-	MI_U64 phyAddr[3];
-	MI_U32 u32Stride[3];
-	MI_U32 u32BufSize;
-	MI_U16 u16RingBufStartLine, u16RingBufRealTotalHeight;
-	struct { int eType; union { MI_U32 u32GlobalGradient; } uIspInfo; } stFrameIspInfo;
-	MI_U8 reserved_rect[16];
-} PipFrameData;
-typedef struct {
-	MI_U64 u64Pts, u64SidebandMsg;
-	int eBufType;
-	MI_BOOL bEndOfStream, bUsrBuf;
-	MI_U32 u32SequenceNumber;
-	MI_BOOL bDrop;
-	union { PipFrameData stFrameData; MI_U8 reserved_union[512]; };
-	MI_U8 u8CusFlag;
-} PipBufInfo;
-#define PIP_BUFDATA_FRAME 1
-
-typedef struct {
-	void *lib;
-	MI_S32 (*get_fd)(MI_SYS_ChnPort_t *, MI_S32 *);
-	MI_S32 (*close_fd)(MI_S32);
-	MI_S32 (*get_buf)(MI_SYS_ChnPort_t *, PipBufInfo *, MI_S32 *);
-	MI_S32 (*put_buf)(MI_S32);
-	MI_S32 (*mmap_fn)(MI_U64, MI_U32, void **, MI_U8);
-	MI_S32 (*munmap_fn)(void *, MI_U32);
-	MI_S32 (*flush_fn)(void *, MI_U32);  /* MI_SYS_FlushInvCache, optional */
-	int claimed, enabled;
-	MI_SYS_ChnPort_t port;
-	uint32_t w, h;
-	pthread_t reader;
-	int reader_started;
-	volatile int reader_run;
-	pthread_mutex_t lock;
-	uint8_t *frame;       /* newest picture: NV12, packed (stride = w) */
-	int have_frame;
-	uint64_t frames;
-	uint64_t open_us, close_us;
-	uint64_t copy_us;
-} Tap;
 
 /* ── USB camera (V4L2) ──────────────────────────────────────────────────────────────────────────────────────── */
 typedef struct {
@@ -125,8 +74,9 @@ static int g_worker_started;
 static volatile int g_run;
 static uint32_t g_fw, g_fh;
 static int g_rgn_busy;
-/* For the zone (uh_zone): the USB picture is wanted swapped (port1 is ours then, the zone gives it up: owner
- * 2026-12-10 «Юсб в приорітеті»), and where the small USB picture is shown (the zone never covers it). */
+/* For the zone (uh_zone): the USB picture is wanted swapped (the zone gives port1 up then: port1 open under a
+ * whole-frame overlay blacks the stream out; owner 2026-12-10 «Юсб в приорітеті»), and where the small USB picture is
+ * shown (the zone never covers it). */
 static int g_port1_wanted;
 static int g_shown;
 static UhRect g_shown_rect;
@@ -475,222 +425,6 @@ static int rgn_set(Rgn *r, UhRect rect)
 	return 0;
 }
 
-/* ── VPE port1: the main camera, small (only while swapped) ─────────────────────────────────────────────────── */
-static Tap g_tap = { .lock = PTHREAD_MUTEX_INITIALIZER };
-
-static int tap_load(Tap *t)
-{
-	if (t->lib)
-		return 0;
-	t->lib = dlopen("libmi_sys.so", RTLD_LAZY | RTLD_GLOBAL);
-	if (!t->lib)
-		return -1;
-	t->get_fd = (MI_S32 (*)(MI_SYS_ChnPort_t *, MI_S32 *))dlsym(t->lib, "MI_SYS_GetFd");
-	t->close_fd = (MI_S32 (*)(MI_S32))dlsym(t->lib, "MI_SYS_CloseFd");
-	t->get_buf = (MI_S32 (*)(MI_SYS_ChnPort_t *, PipBufInfo *, MI_S32 *))dlsym(t->lib,
-		"MI_SYS_ChnOutputPortGetBuf");
-	t->put_buf = (MI_S32 (*)(MI_S32))dlsym(t->lib, "MI_SYS_ChnOutputPortPutBuf");
-	t->mmap_fn = (MI_S32 (*)(MI_U64, MI_U32, void **, MI_U8))dlsym(t->lib, "MI_SYS_Mmap");
-	t->munmap_fn = (MI_S32 (*)(void *, MI_U32))dlsym(t->lib, "MI_SYS_Munmap");
-	t->flush_fn = (MI_S32 (*)(void *, MI_U32))dlsym(t->lib, "MI_SYS_FlushInvCache");
-	if (!t->get_buf || !t->put_buf || !t->mmap_fn || !t->munmap_fn)
-		return -1;
-	return 0;
-}
-
-/* The picture read through the buffer's own mapping, as the zone does (uh_zone_planes: MI_SYS_Mmap of the chroma
- * plane is refused on this camera). */
-static void tap_copy(Tap *t, const PipFrameData *fr)
-{
-	uint32_t ys = fr->u32Stride[0] ? fr->u32Stride[0] : fr->u16Width;
-	uint32_t uvs = fr->u32Stride[1] ? fr->u32Stride[1] : ys;
-	uint32_t w = fr->u16Width < t->w ? fr->u16Width : t->w;
-	uint32_t h = fr->u16Height < t->h ? fr->u16Height : t->h;
-	UhZonePlanes pl;
-	void *map = NULL;
-	const uint8_t *yv, *uvv;
-	int how;
-
-	if (!w || !h)
-		return;
-	how = uh_zone_planes(fr->pVirAddr[0], fr->pVirAddr[1], fr->phyAddr[0], fr->phyAddr[1], fr->u32BufSize, ys, uvs,
-		fr->u16Height, &pl);
-	if (how < 0)
-		return;
-	if (how == 0) {
-		yv = pl.y;
-		uvv = pl.uv;
-		if (t->flush_fn) {
-			t->flush_fn((void *)(uintptr_t)yv, pl.ylen);
-			t->flush_fn((void *)(uintptr_t)uvv, pl.uvlen);
-		}
-	} else {
-		if (t->mmap_fn(pl.map_phys, pl.map_len, &map, 0) != 0 || !map)
-			return;
-		yv = (const uint8_t *)map + pl.y_off;
-		uvv = (const uint8_t *)map + pl.uv_off;
-	}
-	pthread_mutex_lock(&t->lock);
-	for (uint32_t j = 0; j < h; j++)
-		memcpy(t->frame + (size_t)j * t->w, yv + (size_t)j * ys, w);
-	for (uint32_t j = 0; j < h / 2; j++)
-		memcpy(t->frame + (size_t)t->w * t->h + (size_t)j * t->w, uvv + (size_t)j * uvs, w);
-	t->have_frame = 1;
-	pthread_mutex_unlock(&t->lock);
-	if (map)
-		t->munmap_fn(map, pl.map_len);
-}
-
-/* Drains every frame (an undrained port stalls the VPE); copies one only as often as it is composed. */
-static void *tap_reader(void *arg)
-{
-	Tap *t = arg;
-	MI_S32 fd = -1;
-
-	if (t->get_fd && t->get_fd(&t->port, &fd) != 0)
-		fd = -1;
-	while (t->reader_run) {
-		PipBufInfo buf;
-		MI_S32 handle = 0;
-		if (fd >= 0) {
-			fd_set rf;
-			struct timeval tv = {0, 50000};
-			FD_ZERO(&rf);
-			FD_SET(fd, &rf);
-			if (select(fd + 1, &rf, NULL, NULL, &tv) <= 0)
-				continue;
-		}
-		memset(&buf, 0, sizeof(buf));
-		if (t->get_buf(&t->port, &buf, &handle) != 0) {
-			if (fd < 0)
-				usleep(2000);
-			continue;
-		}
-		if (buf.eBufType == PIP_BUFDATA_FRAME) {
-			uint64_t now = now_us();
-			__atomic_fetch_add(&t->frames, 1, __ATOMIC_RELAXED);
-			if (now - t->copy_us >= 1000000u / UH_PIP_FPS_SWAP) {
-				t->copy_us = now;
-				tap_copy(t, &buf.stFrameData);
-			}
-		}
-		t->put_buf(handle);
-	}
-	if (fd >= 0 && t->close_fd)
-		t->close_fd(fd);
-	return NULL;
-}
-
-static void tap_close(Tap *t)
-{
-	if (!t->enabled && !t->claimed)
-		return;
-	if (t->enabled) {
-		uint64_t safe = t->open_us + (uint64_t)UH_PIP_PORT_MIN_OPEN_MS * 1000u, now = now_us();
-		if (now < safe)
-			usleep((useconds_t)(safe - now));  /* the reader keeps draining meanwhile */
-	}
-	if (t->reader_started) {
-		t->reader_run = 0;
-		pthread_join(t->reader, NULL);
-		t->reader_started = 0;
-	}
-	if (t->enabled) {
-		/* drain what is buffered, then depth 0, then disable (Waybeam's safe order) */
-		for (int empty = 0, n = 0; empty < 2 && n < 64;) {
-			PipBufInfo buf;
-			MI_S32 handle = 0;
-			memset(&buf, 0, sizeof(buf));
-			if (t->get_buf(&t->port, &buf, &handle) != 0) {
-				empty++;
-				usleep(2000);
-				continue;
-			}
-			empty = 0;
-			n++;
-			t->put_buf(handle);
-		}
-		(void)MI_SYS_SetChnOutputPortDepth(&t->port, 0, 0);
-		(void)MI_VPE_DisablePort(0, UH_PIP_PORT);
-		t->enabled = 0;
-	}
-	if (t->claimed) {
-		star6e_vpe_port1_release(UH_PIP_PORT_OWNER);
-		t->claimed = 0;
-	}
-	pthread_mutex_lock(&t->lock);
-	free(t->frame);
-	t->frame = NULL;
-	t->have_frame = 0;
-	pthread_mutex_unlock(&t->lock);
-	t->close_us = now_us();
-}
-
-/* Port1 at w x h NV12. 0 = up and producing; else an error code for the station. */
-static const char *tap_open(Tap *t, uint32_t w, uint32_t h)
-{
-	MI_VPE_PortAttr_t attr;
-	uint64_t now = now_us();
-
-	if (t->enabled && t->w == w && t->h == h)
-		return NULL;
-	tap_close(t);
-	if (t->close_us && now < t->close_us + (uint64_t)UH_PIP_PORT_COOLDOWN_MS * 1000u)
-		usleep((useconds_t)(t->close_us + (uint64_t)UH_PIP_PORT_COOLDOWN_MS * 1000u - now));
-	if (tap_load(t) != 0)
-		return "mi-sys";
-	if (star6e_vpe_port1_claim(UH_PIP_PORT_OWNER) != 0) {
-		/* the zone gives port1 up when it sees uh_pip_port1_wanted() (within a frame or two, plus the port's
-		 * minimum open time) */
-		int claimed = 0;
-		for (int i = 0; i < 150 && !claimed; i++) {
-			usleep(20000);
-			claimed = star6e_vpe_port1_claim(UH_PIP_PORT_OWNER) == 0;
-		}
-		if (!claimed)
-			return "port1-busy";
-	}
-	t->claimed = 1;
-	t->w = w;
-	t->h = h;
-	t->frame = calloc(1, (size_t)w * h * 3 / 2);
-	if (!t->frame) {
-		tap_close(t);
-		return "memory";
-	}
-	t->port = (MI_SYS_ChnPort_t){ .module = I6_SYS_MOD_VPE, .device = 0, .channel = 0, .port = UH_PIP_PORT };
-	memset(&attr, 0, sizeof(attr));
-	attr.output.width = (unsigned short)w;
-	attr.output.height = (unsigned short)h;
-	attr.pixFmt = I6_PIXFMT_YUV420SP;
-	attr.compress = I6_COMPR_NONE;
-	if (MI_VPE_SetPortMode(0, UH_PIP_PORT, &attr) != 0 || MI_VPE_EnablePort(0, UH_PIP_PORT) != 0) {
-		tap_close(t);
-		return "port1";
-	}
-	t->enabled = 1;
-	t->open_us = now_us();
-	(void)MI_SYS_SetChnOutputPortDepth(&t->port, 2, 4);
-	__atomic_store_n(&t->frames, 0, __ATOMIC_RELAXED);
-	t->copy_us = 0;
-	t->reader_run = 1;
-	if (pthread_create(&t->reader, NULL, tap_reader, t) != 0) {
-		t->reader_run = 0;
-		tap_close(t);
-		return "thread";
-	}
-	t->reader_started = 1;
-	for (unsigned waited = 0; !__atomic_load_n(&t->frames, __ATOMIC_RELAXED) &&
-	     waited < UH_PIP_PORT_FIRST_FRAME_MS; waited += 10)
-		usleep(10000);
-	if (!__atomic_load_n(&t->frames, __ATOMIC_RELAXED)) {
-		tap_close(t);
-		return "port1-no-frames";
-	}
-	fprintf(stderr, "[uh_pip] port1 %ux%u up\n", w, h);
-	return NULL;
-}
-
 /* ── Composition ────────────────────────────────────────────────────────────────────────────────────────────── */
 /* The USB picture's `crop` (its black bands cut off) scaled into r. */
 static void draw_usb(const Usb *u, const uint8_t *src, UhRect crop, uint8_t *dst, uint32_t dstride, UhRect r)
@@ -713,52 +447,17 @@ static UhRect inner(UhRect r)
 	return i;
 }
 
-/* One composed picture into the overlay. */
-static void compose(Rgn *r, const Usb *u, const uint8_t *src, UhRect crop, int swap, UhRect small)
+/* One composed picture into the overlay: the region is the picture itself, a light frame around it. */
+static void compose(Rgn *r, const Usb *u, const uint8_t *src, UhRect crop)
 {
 	struct { uint32_t stride; } cv;
+	UhRect all = {0, 0, r->rect.w, r->rect.h};
 	uint8_t *px;
 
 	if (uh_rgn_canvas(UH_PIP_RGN_HANDLE, &px, &cv.stride) != 0)
 		return;
-	if (!swap) {
-		/* the overlay is the small picture itself */
-		UhRect all = {0, 0, r->rect.w, r->rect.h};
-		draw_usb(u, src, crop, px, cv.stride, inner(all));
-		uh_pip_frame_argb1555(px, cv.stride, all, UH_PIP_BORDER, UH_PIP_FRAME);
-	} else {
-		/* the overlay is the whole frame: USB big (with black bars), the main camera small in the corner */
-		uint32_t aw, ah;
-		uh_pip_display_aspect(u->w, u->h, crop, &aw, &ah);
-		UhRect fit = uh_pip_fit_rect(r->rect.w, r->rect.h, aw, ah);
-		UhRect bar;
-		if (fit.x) {
-			bar = (UhRect){0, 0, fit.x, r->rect.h};
-			uh_pip_fill_argb1555(px, cv.stride, bar, UH_PIP_BLACK);
-			bar = (UhRect){fit.x + fit.w, 0, r->rect.w - fit.x - fit.w, r->rect.h};
-			uh_pip_fill_argb1555(px, cv.stride, bar, UH_PIP_BLACK);
-		}
-		if (fit.y) {
-			bar = (UhRect){0, 0, r->rect.w, fit.y};
-			uh_pip_fill_argb1555(px, cv.stride, bar, UH_PIP_BLACK);
-			bar = (UhRect){0, fit.y + fit.h, r->rect.w, r->rect.h - fit.y - fit.h};
-			uh_pip_fill_argb1555(px, cv.stride, bar, UH_PIP_BLACK);
-		}
-		draw_usb(u, src, crop, px, cv.stride, fit);
-		{
-			UhRect in = inner(small);
-			pthread_mutex_lock(&g_tap.lock);
-			if (g_tap.have_frame && g_tap.frame) {
-				uint8_t *at = px + (size_t)in.y * cv.stride + (size_t)in.x * 2;
-				uh_pip_nv12_to_argb1555(g_tap.frame, g_tap.frame + (size_t)g_tap.w * g_tap.h, g_tap.w,
-					g_tap.h, g_tap.w, g_tap.w, at, cv.stride, in.w, in.h);
-			} else {
-				uh_pip_fill_argb1555(px, cv.stride, in, UH_PIP_BLACK);
-			}
-			pthread_mutex_unlock(&g_tap.lock);
-		}
-		uh_pip_frame_argb1555(px, cv.stride, small, UH_PIP_BORDER, UH_PIP_FRAME);
-	}
+	draw_usb(u, src, crop, px, cv.stride, inner(all));
+	uh_pip_frame_argb1555(px, cv.stride, all, UH_PIP_BORDER, UH_PIP_FRAME);
 	uh_rgn_update(UH_PIP_RGN_HANDLE);
 }
 
@@ -806,7 +505,6 @@ static void *worker(void *arg)
 		if (!want) {
 			set_shown(0, (UhRect){0, 0, 0, 0});
 			uh_zone_usb_yield(0);
-			tap_close(&g_tap);
 			rgn_off(&rgn);
 			usb_stop(&u);
 			set_active(0, 0);
@@ -826,9 +524,8 @@ static void *worker(void *arg)
 		/* where things go: the small picture has the USB picture's own aspect, black bands cut off */
 		uint32_t aw, ah;
 		uh_pip_display_aspect(u.w, u.h, crop, &aw, &ah);
-		UhRect small = set.swap ? uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, g_fw, g_fh, set.corner)
-			: uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, aw, ah, set.corner);
-		UhRect region = set.swap ? (UhRect){0, 0, g_fw, g_fh} : small;
+		UhRect small = uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, aw, ah, set.corner);
+		UhRect region = set.swap ? uh_pip_full_rect(g_fw, g_fh, aw, ah) : small;
 		const char *err = NULL;
 		if (rgn_set(&rgn, region) != 0) {
 			/* the USB picture first: the zone gives its overlay up and this is tried again */
@@ -839,12 +536,6 @@ static void *worker(void *arg)
 			set_active(0, 0);
 			usleep(500000);
 			continue;
-		}
-		if (set.swap) {
-			UhRect in = inner(small);
-			err = tap_open(&g_tap, in.w, in.h);
-		} else {
-			tap_close(&g_tap);
 		}
 		set_error(err ? err : "");
 
@@ -865,7 +556,6 @@ static void *worker(void *arg)
 					continue;
 				fprintf(stderr, "[uh_pip] USB camera: %s\n", strerror(errno));
 				rgn_off(&rgn);
-				tap_close(&g_tap);
 				usb_close(&u);
 				usb_publish(NULL, NULL, 0, 0);
 				set_active(0, 0);
@@ -893,7 +583,7 @@ static void *worker(void *arg)
 				uint64_t cpu = thread_cpu_us();
 				last_compose = now;
 				compose(&rgn, &u, (const uint8_t *)u.mem[b.index], crop.w ? crop
-					: (UhRect){0, 0, u.w, u.h}, set.swap, small);
+					: (UhRect){0, 0, u.w, u.h});
 				cpu_us += thread_cpu_us() - cpu;
 				set_shown(!set.swap, small);
 				fps_count++;
@@ -909,7 +599,6 @@ static void *worker(void *arg)
 		}
 		set_active(1, fps);
 	}
-	tap_close(&g_tap);
 	rgn_deinit(&rgn);
 	usb_close(&u);
 	set_active(0, 0);

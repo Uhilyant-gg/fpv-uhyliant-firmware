@@ -64,7 +64,11 @@ UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, 
 /* "tl", "tr", "bl", "br" ↔ UH_PIP_TL...; -1 / "tr" for anything else. */
 int uh_pip_corner_parse(const char *v);
 const char *uh_pip_corner_name(int corner);
-/* The biggest rect of the source's aspect centred in the frame (the USB camera as the big picture). */
+/* «Тепловізор на весь екран»: the source's aspect, UH_PIP_FULL_PCT of the frame at most, centred, aligned for MI_RGN
+ * (a whole-frame overlay is not shown on the SSC30KQ: E3822A, 2026-12-16). */
+#define UH_PIP_FULL_PCT 90
+UhRect uh_pip_full_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint32_t src_h);
+/* The biggest rect of the source's aspect centred in the frame. */
 UhRect uh_pip_fit_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint32_t src_h);
 
 /* "enabled=1&swap=0&size=30&corner=tr" (any subset, any order) onto *s. Returns 1 when something changed, 0 when not,

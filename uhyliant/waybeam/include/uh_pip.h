@@ -7,8 +7,9 @@
  * FPV Uhyliant picture-in-picture on Star6E (SSC30KQ), inside our Waybeam copy.
  *
  * ONE stream, composed on the camera: a USB (UVC) camera's picture is drawn into an MI_RGN overlay on VPE port0
- * (the port the encoder takes), small in a corner (top-right by default). Swap: the USB picture fills the frame and the main
- * camera comes small into the corner from VPE port1 (a small NV12 tap). The station drives it through our agent:
+ * (the port the encoder takes), small in a corner (top-right by default). Swap («тепловізор на весь екран»): the USB
+ * picture big in the middle, 90 % of the frame's height (a whole-frame overlay is not shown on the SSC30KQ, and VPE
+ * port1 under it blacked the stream out on E3822A: no main camera small then). The station drives it through our agent:
  *
  *   GET /api/v1/pip                           status (JSON)
  *   GET /api/v1/pip?enabled=1&swap=0&size=30&corner=tr  change (any subset; swap=toggle flips; corner tl/tr/bl/br)

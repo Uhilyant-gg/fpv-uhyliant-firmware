@@ -103,6 +103,17 @@ UhRect uh_pip_fit_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint3
 	return r;
 }
 
+UhRect uh_pip_full_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint32_t src_h)
+{
+	UhRect r = uh_pip_fit_rect(frame_w * UH_PIP_FULL_PCT / 100, frame_h * UH_PIP_FULL_PCT / 100, src_w, src_h);
+
+	r.w = align_down(r.w, UH_PIP_ALIGN_X);
+	r.h = align_down(r.h, UH_PIP_ALIGN_Y);
+	r.x = frame_w > r.w ? align_down((frame_w - r.w) / 2, UH_PIP_ALIGN_X) : 0;
+	r.y = frame_h > r.h ? align_down((frame_h - r.h) / 2, UH_PIP_ALIGN_Y) : 0;
+	return r;
+}
+
 static int parse_flag(const char *v, int *out)
 {
 	if (!strcmp(v, "1") || !strcmp(v, "true") || !strcmp(v, "on")) {
@@ -363,6 +374,11 @@ void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint3
 		const uint8_t *row = g_srow;
 		uint16_t *out = g_drow;
 		uint32_t last = UINT32_MAX;
+		if (j && m.ymap[j] == m.ymap[j - 1]) {
+			/* enlarged (the whole frame): the same source row again — the picture row is already made */
+			memcpy(dst + (size_t)j * dstride, g_drow, (size_t)dw * 2);
+			continue;
+		}
 		memcpy(g_srow, src + (size_t)m.ymap[j] * sstride, (size_t)sw * 2);
 		int32_t rv = 0, gc = 0, bu = 0;
 		for (uint32_t i = 0; i < dw; i++) {
@@ -395,6 +411,10 @@ void uh_pip_nv12_to_argb1555(const uint8_t *y, const uint8_t *uv, uint32_t sw, u
 	for (uint32_t j = 0; j < dh; j++) {
 		const uint8_t *yrow = g_srow, *uvrow = g_srow + UH_PIP_MAX_DIM;
 		uint16_t *out = g_drow;
+		if (j && m.ymap[j] == m.ymap[j - 1]) {
+			memcpy(dst + (size_t)j * dstride, g_drow, (size_t)dw * 2);
+			continue;
+		}
 		memcpy(g_srow, y + (size_t)m.ymap[j] * ystride, sw);
 		memcpy(g_srow + UH_PIP_MAX_DIM, uv + (size_t)(m.ymap[j] / 2) * uvstride, sw);
 		for (uint32_t i = 0; i < dw; i++) {

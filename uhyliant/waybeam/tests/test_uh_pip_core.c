@@ -50,6 +50,16 @@ static void test_fit_rect(void)
 	CHECK(r.x == 0 && r.y == 0 && r.w == 1280 && r.h == 720);
 }
 
+static void test_full_rect(void)
+{
+	/* the PAL thermal picture (16:15 pixels, 672x529 seen): 864x648 in the middle of 1280x720 (E3822A shows it) */
+	UhRect r = uh_pip_full_rect(1280, 720, 4, 3);
+	CHECK(r.w == 864 && r.h == 648 && r.x == 208 && r.y == 36);
+	CHECK(r.w * r.h * 2 < 960 * 720 * 2);  /* 960x720 was not shown */
+	r = uh_pip_full_rect(1280, 720, 16, 9);
+	CHECK(r.w <= 1152 && r.h <= 648 && r.x % UH_PIP_ALIGN_X == 0 && r.y % UH_PIP_ALIGN_Y == 0);
+}
+
 static void test_query(void)
 {
 	UhPipSettings s;
@@ -302,6 +312,7 @@ int main(void)
 {
 	test_small_rect();
 	test_fit_rect();
+	test_full_rect();
 	test_query();
 	test_settings_file();
 	test_status_json();
