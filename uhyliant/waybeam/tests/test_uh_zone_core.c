@@ -17,7 +17,9 @@ static void test_query(void)
 
 	uh_zone_defaults(&s);
 	memset(&t, 0, sizeof(t));
-	CHECK(!s.enabled && s.size == 30 && s.zoom == 40 && s.place == UH_ZONE_PLACE_BR && s.roi == -6);
+	CHECK(!s.enabled && s.size == 30 && s.zoom == 40 && s.place == UH_ZONE_PLACE_BR && s.roi == 0);
+	/* the capture never asks the encoder for a QP change (it only made the picture worse on the SSC30KQ) */
+	CHECK(UH_ZONE_CAP_ROI_QP == 0 && UH_ZONE_ROI_DEFAULT == 0);
 	m = uh_zone_apply_query("enabled=1&zoom=55&place=tl", &s, &t, 5, err, sizeof(err));
 	CHECK(m == UH_ZONE_Q_SETTINGS && s.enabled && s.zoom == 55 && s.place == UH_ZONE_PLACE_TL && !t.known);
 	m = uh_zone_apply_query("x=5120&y=4300&vx=-200&vy=35", &s, &t, 1000, err, sizeof(err));

@@ -517,13 +517,16 @@ static void stand_down(Port *p, Overlay *o)
 	overlay_off(o);
 }
 
-/* The capture's ROI (owner 2026-12-16, no window): more bits where the camera's tracker holds the target, else at
- * the station's place (a fixed point on the screen, or the station's own tracker leading), else none. Published in
- * the status (roiOn). */
+/* The capture's ROI (owner 2026-12-16, no window): where the camera's tracker holds the target, else at the
+ * station's place (a fixed point on the screen, or the station's own tracker leading), else none. Its QP change is
+ * UH_ZONE_CAP_ROI_QP (none: it only made the picture worse, uh_zone_core.h), whatever the settings' roi (that one is
+ * the old zoom window's), so no ROI is set and a camera that kept roi=-6 from before is safe too. Published in the
+ * status (roiOn). */
 static void capture_roi(int on, int x, int y, int qp)
 {
-	if (on)
-		roi_set(uh_zone_cap_roi_rect(g_fw, g_fh, x, y), qp);
+	(void)qp;
+	if (on && UH_ZONE_CAP_ROI_QP)
+		roi_set(uh_zone_cap_roi_rect(g_fw, g_fh, x, y), UH_ZONE_CAP_ROI_QP);
 	else
 		roi_off();
 	pthread_mutex_lock(&g_lock);

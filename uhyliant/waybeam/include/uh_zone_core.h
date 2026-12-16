@@ -26,11 +26,18 @@
 #define UH_ZONE_ZOOM_DEFAULT 40
 #define UH_ZONE_ROI_MIN -12     /* the encoder's QP change inside the window (fewer = more bits there) */
 #define UH_ZONE_ROI_MAX 0
-#define UH_ZONE_ROI_DEFAULT -6
+#define UH_ZONE_ROI_DEFAULT 0   /* none: on the SSC30KQ a QP change only made things worse (UH_ZONE_CAP_ROI_QP) */
 #define UH_ZONE_ALIGN_X 16      /* MI_RGN on Infinity6E: x and width in steps of 16 px, y and height of 2 */
 #define UH_ZONE_ALIGN_Y 2
 #define UH_ZONE_ROI_ALIGN 32    /* the encoder's ROI rect: whole H.265 CTUs, inside the 32-aligned frame */
 #define UH_ZONE_CAP_ROI_PCT 20  /* the capture's ROI box: this % of the frame's width, square (owner 2026-12-16) */
+/* The capture's ROI QP change: none. Measured on the owner's drone E3822A (SSC30KQ + IMX335, 2026-12-16, «Точка» in the
+ * middle, the stream recorded on the camera): at 100 kbit/s 10 fps, 1.3 and 3.7 Mbit/s 30 fps, and at -2, -3, -4, -6,
+ * the box got 2-5x more grain flickering frame to frame (the sensor's noise, 3DNR off) and the rest of the frame
+ * stopped updating (frame-to-frame change 1.1 -> 0.03 at 1.3 Mbit/s): the encoder's rate control pays for the box by
+ * raising the whole frame's QP about 1:1 (Waybeam HISTORY: roiQp). The owner «захват робить перешкоди в районі цілі».
+ * So the capture frame only marks the target; the encoder's quality stays even over the picture. */
+#define UH_ZONE_CAP_ROI_QP 0
 #define UH_ZONE_VEL_MAX 40000   /* units a second (4 picture widths a second: more is a bad match) */
 #define UH_ZONE_EXTRAPOLATE_MS 300  /* past the last command the crop stops moving on its own */
 #define UH_ZONE_SMOOTH_MS 60    /* the crop's own easing towards the target (time constant) */
