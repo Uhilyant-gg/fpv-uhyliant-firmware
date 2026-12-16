@@ -41,6 +41,8 @@ typedef struct {
 	UhPipUsb usb;
 	int active;      /* the small picture is composed into the stream now */
 	double fps;      /* composed pictures per second */
+	double src_fps;  /* pictures per second the USB camera really delivers */
+	double ms;       /* one composed picture's CPU time, ms (average) */
 	char error[64];  /* why it is not active, "" = no problem */
 } UhPipStatus;
 

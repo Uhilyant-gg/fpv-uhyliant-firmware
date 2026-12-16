@@ -204,11 +204,11 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,"
 		"\"usb\":{\"present\":%s,\"supported\":%s,\"name\":\"%s\",\"format\":\"%s\","
 		"\"width\":%u,\"height\":%u,\"fps\":%u},"
-		"\"active\":%s,\"fps\":%.1f,\"error\":\"%s\"}",
+		"\"active\":%s,\"fps\":%.1f,\"srcFps\":%.1f,\"ms\":%.1f,\"error\":\"%s\"}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps,
-		st->active ? "true" : "false", st->fps, error);
+		st->active ? "true" : "false", st->fps, st->src_fps, st->ms, error);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	return len;
@@ -246,23 +246,91 @@ static void make_map(uint32_t *map, uint32_t dn, uint32_t sn)
 
 #define UH_PIP_MAX_DIM 4096
 
+/*
+ * The fast conversion (E3822A, 2026-12-16: the thermal picture at 25 fps on a camera already near 100 % CPU): the same
+ * BT.601 integer sums as uh_pip_yuv_to_argb1555, bit for bit, from tables — no multiply, no branch per pixel. Each
+ * colour's sum >> 8 lies in [-260, 540]; one table turns it into the clamped 5-bit value already in its place.
+ */
+#define LUT_LO 264
+#define LUT_N 820
+static int32_t g_ty[256], g_trv[256], g_tgu[256], g_tgv[256], g_tbu[256];
+static uint16_t g_r5[LUT_N], g_g5[LUT_N], g_b5[LUT_N];
+static int g_lut_ready;
+
+static void lut_init(void)
+{
+	if (g_lut_ready)
+		return;
+	for (int i = 0; i < 256; i++) {
+		int c = i - 16, d = i - 128;
+		if (c < 0)
+			c = 0;
+		g_ty[i] = 298 * c + 128;
+		g_trv[i] = 409 * d;
+		g_tgu[i] = -100 * d;
+		g_tgv[i] = -208 * d;
+		g_tbu[i] = 516 * d;
+	}
+	for (int i = 0; i < LUT_N; i++) {
+		int v = clamp255(i - LUT_LO) >> 3;
+		g_r5[i] = (uint16_t)(0x8000u | ((unsigned)v << 10));
+		g_g5[i] = (uint16_t)((unsigned)v << 5);
+		g_b5[i] = (uint16_t)v;
+	}
+	g_lut_ready = 1;
+}
+
+static inline uint16_t lut_px(int y, int32_t rv, int32_t gc, int32_t bu)
+{
+	int32_t ty = g_ty[y];
+	return (uint16_t)(g_r5[((ty + rv) >> 8) + LUT_LO] | g_g5[((ty + gc) >> 8) + LUT_LO] |
+		g_b5[((ty + bu) >> 8) + LUT_LO]);
+}
+
+/* The maps are kept between frames: the same geometry every frame (made again only when it changes). */
+typedef struct {
+	uint32_t xmap[UH_PIP_MAX_DIM], ymap[UH_PIP_MAX_DIM];
+	uint32_t dw, dh, sw, sh;
+} PipMaps;
+
+static void maps_for(PipMaps *m, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
+{
+	if (m->dw == dw && m->dh == dh && m->sw == sw && m->sh == sh)
+		return;
+	make_map(m->xmap, dw, sw);
+	make_map(m->ymap, dh, sh);
+	m->dw = dw;
+	m->dh = dh;
+	m->sw = sw;
+	m->sh = sh;
+}
+
 void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint32_t sstride, int uyvy,
 	uint8_t *dst, uint32_t dstride, uint32_t dw, uint32_t dh)
 {
-	static uint32_t xmap[UH_PIP_MAX_DIM], ymap[UH_PIP_MAX_DIM];
+	static PipMaps m;
 	int yo = uyvy ? 1 : 0, uo = uyvy ? 0 : 1, vo = uyvy ? 2 : 3;
 
 	if (!src || !dst || !sw || !sh || !dw || !dh || dw > UH_PIP_MAX_DIM || dh > UH_PIP_MAX_DIM)
 		return;
-	make_map(xmap, dw, sw);
-	make_map(ymap, dh, sh);
+	lut_init();
+	maps_for(&m, sw, sh, dw, dh);
 	for (uint32_t j = 0; j < dh; j++) {
-		const uint8_t *row = src + (size_t)ymap[j] * sstride;
+		const uint8_t *row = src + (size_t)m.ymap[j] * sstride;
 		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		uint32_t last = UINT32_MAX;
+		int32_t rv = 0, gc = 0, bu = 0;
 		for (uint32_t i = 0; i < dw; i++) {
-			uint32_t sx = xmap[i];
+			uint32_t sx = m.xmap[i];
 			const uint8_t *pair = row + (sx & ~1u) * 2;
-			out[i] = uh_pip_yuv_to_argb1555(pair[(sx & 1u) ? yo + 2 : yo], pair[uo], pair[vo]);
+			if ((sx >> 1) != last) {
+				/* the chroma of this pair (shared by its two pixels) */
+				last = sx >> 1;
+				rv = g_trv[pair[vo]];
+				gc = g_tgu[pair[uo]] + g_tgv[pair[vo]];
+				bu = g_tbu[pair[uo]];
+			}
+			out[i] = lut_px(pair[(sx & 1u) ? yo + 2 : yo], rv, gc, bu);
 		}
 	}
 }
@@ -270,20 +338,20 @@ void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint3
 void uh_pip_nv12_to_argb1555(const uint8_t *y, const uint8_t *uv, uint32_t sw, uint32_t sh, uint32_t ystride,
 	uint32_t uvstride, uint8_t *dst, uint32_t dstride, uint32_t dw, uint32_t dh)
 {
-	static uint32_t xmap[UH_PIP_MAX_DIM], ymap[UH_PIP_MAX_DIM];
+	static PipMaps m;
 
 	if (!y || !uv || !dst || !sw || !sh || !dw || !dh || dw > UH_PIP_MAX_DIM || dh > UH_PIP_MAX_DIM)
 		return;
-	make_map(xmap, dw, sw);
-	make_map(ymap, dh, sh);
+	lut_init();
+	maps_for(&m, sw, sh, dw, dh);
 	for (uint32_t j = 0; j < dh; j++) {
-		const uint8_t *yrow = y + (size_t)ymap[j] * ystride;
-		const uint8_t *uvrow = uv + (size_t)(ymap[j] / 2) * uvstride;
+		const uint8_t *yrow = y + (size_t)m.ymap[j] * ystride;
+		const uint8_t *uvrow = uv + (size_t)(m.ymap[j] / 2) * uvstride;
 		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
 		for (uint32_t i = 0; i < dw; i++) {
-			uint32_t sx = xmap[i];
+			uint32_t sx = m.xmap[i];
 			const uint8_t *c = uvrow + (sx & ~1u);
-			out[i] = uh_pip_yuv_to_argb1555(yrow[sx], c[0], c[1]);
+			out[i] = lut_px(yrow[sx], g_trv[c[1]], g_tgu[c[0]] + g_tgv[c[1]], g_tbu[c[0]]);
 		}
 	}
 }
