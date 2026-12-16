@@ -57,7 +57,7 @@ void uh_pip_defaults(UhPipSettings *s);
 /* Clamp to the allowed values. */
 void uh_pip_sanitize(UhPipSettings *s);
 
-/* The small picture's place: in `corner` with a margin, width = size % of the frame, height by the source's aspect
+/* The small picture's place: flush in `corner` (no gap to the edges), width = size % of the frame, height by the source's aspect
  * (src_w:src_h), aligned for MI_RGN, never more than half the frame high. */
 UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h,
 	int corner);

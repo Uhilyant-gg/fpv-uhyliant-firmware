@@ -15,8 +15,7 @@ static void test_small_rect(void)
 	CHECK(r.h == 288);            /* 4:3 */
 	CHECK(r.w % UH_PIP_ALIGN_X == 0 && r.x % UH_PIP_ALIGN_X == 0);
 	CHECK(r.h % UH_PIP_ALIGN_Y == 0 && r.y % UH_PIP_ALIGN_Y == 0);
-	CHECK(r.x + r.w <= 1280 && r.x + r.w >= 1280 - 48);  /* the right edge, with a small margin */
-	CHECK(r.y > 0 && r.y < 40);                          /* the top */
+	CHECK(r.x + r.w == 1280 && r.y == 0);  /* flush in the top-right corner, no gap */
 	/* the biggest size never takes more than half the height */
 	r = uh_pip_small_rect(1280, 720, 50, 640, 480, UH_PIP_TR);
 	CHECK(r.h <= 360 && r.w % 16 == 0);
@@ -33,8 +32,8 @@ static void test_small_rect(void)
 		UhRect bl = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_BL);
 		UhRect br = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_BR);
 		CHECK(tl.w == tr.w && bl.h == tr.h && br.w == tr.w);
-		CHECK(tl.x > 0 && tl.x < 48 && tl.y == tr.y && bl.x == tl.x && br.x == tr.x);
-		CHECK(bl.y == br.y && bl.y + bl.h < 720 && bl.y + bl.h >= 720 - 40);
+		CHECK(tl.x == 0 && tl.y == 0 && tr.y == 0 && bl.x == 0 && br.x + br.w == 1280);
+		CHECK(bl.y == br.y && bl.y + bl.h == 720);
 		CHECK(tl.x % UH_PIP_ALIGN_X == 0 && bl.y % UH_PIP_ALIGN_Y == 0);
 		/* an unknown corner = top-right */
 		UhRect odd = uh_pip_small_rect(1280, 720, 30, 640, 480, 9);

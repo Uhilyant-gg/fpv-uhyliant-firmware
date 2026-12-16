@@ -51,7 +51,6 @@ UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, 
 	int corner)
 {
 	UhRect r = {0, 0, 0, 0};
-	uint32_t margin_x, margin_y;
 
 	if (!frame_w || !frame_h)
 		return r;
@@ -71,18 +70,9 @@ UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, 
 		r.h = align_down(frame_h / 2, UH_PIP_ALIGN_Y);
 		r.w = align_down((uint32_t)((uint64_t)r.h * src_w / src_h), UH_PIP_ALIGN_X);
 	}
-	margin_x = align_down(frame_w * 2 / 100, UH_PIP_ALIGN_X);
-	if (margin_x < UH_PIP_ALIGN_X)
-		margin_x = UH_PIP_ALIGN_X;
-	margin_y = align_down(frame_h * 3 / 100, UH_PIP_ALIGN_Y);
-	if (corner == UH_PIP_TL || corner == UH_PIP_BL)
-		r.x = frame_w > r.w + margin_x ? margin_x : 0;
-	else
-		r.x = frame_w > r.w + margin_x ? align_down(frame_w - r.w - margin_x, UH_PIP_ALIGN_X) : 0;
-	if (corner == UH_PIP_BL || corner == UH_PIP_BR)
-		r.y = frame_h > r.h + margin_y ? align_down(frame_h - r.h - margin_y, UH_PIP_ALIGN_Y) : 0;
-	else
-		r.y = margin_y;
+	/* flush in its corner, no gap to the frame's edges (owner 2026-12-16: «відстань від верху і правого краю») */
+	r.x = (corner == UH_PIP_TL || corner == UH_PIP_BL) ? 0 : align_down(frame_w - r.w, UH_PIP_ALIGN_X);
+	r.y = (corner == UH_PIP_BL || corner == UH_PIP_BR) ? align_down(frame_h - r.h, UH_PIP_ALIGN_Y) : 0;
 	return r;
 }
 
