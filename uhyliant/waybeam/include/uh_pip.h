@@ -7,13 +7,14 @@
  * FPV Uhyliant picture-in-picture on Star6E (SSC30KQ), inside our Waybeam copy.
  *
  * ONE stream, composed on the camera: a USB (UVC) camera's picture is drawn into an MI_RGN overlay on VPE port0
- * (the port the encoder takes), small in the top-right corner. Swap: the USB picture fills the frame and the main
+ * (the port the encoder takes), small in a corner (top-right by default). Swap: the USB picture fills the frame and the main
  * camera comes small into the corner from VPE port1 (a small NV12 tap). The station drives it through our agent:
  *
  *   GET /api/v1/pip                           status (JSON)
- *   GET /api/v1/pip?enabled=1&swap=0&size=30  change (any subset; swap=toggle flips) and status
+ *   GET /api/v1/pip?enabled=1&swap=0&size=30&corner=tr  change (any subset; swap=toggle flips; corner tl/tr/bl/br)
  *
- * Settings live in /etc/uhpip.conf (default: on, not swapped, 30 %). Nothing happens without a USB camera.
+ * Settings live in /etc/uhpip.conf (default: on, not swapped, 30 %, top-right). Off = the USB camera is not read
+ * at all (no capture, no composing: the CPU and the heat go down; the agent's 30-fps cap follows «active»). Nothing happens without a USB camera.
  * Mutually exclusive with Waybeam's debug OSD (one MI_RGN user per process).
  */
 

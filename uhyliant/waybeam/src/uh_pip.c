@@ -826,8 +826,8 @@ static void *worker(void *arg)
 		/* where things go: the small picture has the USB picture's own aspect, black bands cut off */
 		uint32_t aw, ah;
 		uh_pip_display_aspect(u.w, u.h, crop, &aw, &ah);
-		UhRect small = set.swap ? uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, g_fw, g_fh)
-			: uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, aw, ah);
+		UhRect small = set.swap ? uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, g_fw, g_fh, set.corner)
+			: uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, aw, ah, set.corner);
 		UhRect region = set.swap ? (UhRect){0, 0, g_fw, g_fh} : small;
 		const char *err = NULL;
 		if (rgn_set(&rgn, region) != 0) {

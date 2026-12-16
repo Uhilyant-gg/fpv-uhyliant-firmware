@@ -12,6 +12,7 @@ void uh_pip_defaults(UhPipSettings *s)
 	s->enabled = 1;
 	s->swap = 0;
 	s->size = UH_PIP_SIZE_DEFAULT;
+	s->corner = UH_PIP_CORNER_DEFAULT;
 }
 
 void uh_pip_sanitize(UhPipSettings *s)
@@ -22,6 +23,23 @@ void uh_pip_sanitize(UhPipSettings *s)
 		s->size = UH_PIP_SIZE_MIN;
 	if (s->size > UH_PIP_SIZE_MAX)
 		s->size = UH_PIP_SIZE_MAX;
+	if (s->corner < UH_PIP_TL || s->corner > UH_PIP_BR)
+		s->corner = UH_PIP_CORNER_DEFAULT;
+}
+
+static const char *const corner_names[] = {"tl", "tr", "bl", "br"};
+
+int uh_pip_corner_parse(const char *v)
+{
+	for (int i = 0; i < 4; i++)
+		if (v && !strcmp(v, corner_names[i]))
+			return i;
+	return -1;
+}
+
+const char *uh_pip_corner_name(int corner)
+{
+	return corner >= UH_PIP_TL && corner <= UH_PIP_BR ? corner_names[corner] : corner_names[UH_PIP_CORNER_DEFAULT];
 }
 
 static uint32_t align_down(uint32_t v, uint32_t a)
@@ -29,7 +47,8 @@ static uint32_t align_down(uint32_t v, uint32_t a)
 	return v - v % a;
 }
 
-UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h)
+UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h,
+	int corner)
 {
 	UhRect r = {0, 0, 0, 0};
 	uint32_t margin_x, margin_y;
@@ -56,8 +75,14 @@ UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, 
 	if (margin_x < UH_PIP_ALIGN_X)
 		margin_x = UH_PIP_ALIGN_X;
 	margin_y = align_down(frame_h * 3 / 100, UH_PIP_ALIGN_Y);
-	r.x = frame_w > r.w + margin_x ? align_down(frame_w - r.w - margin_x, UH_PIP_ALIGN_X) : 0;
-	r.y = margin_y;
+	if (corner == UH_PIP_TL || corner == UH_PIP_BL)
+		r.x = frame_w > r.w + margin_x ? margin_x : 0;
+	else
+		r.x = frame_w > r.w + margin_x ? align_down(frame_w - r.w - margin_x, UH_PIP_ALIGN_X) : 0;
+	if (corner == UH_PIP_BL || corner == UH_PIP_BR)
+		r.y = frame_h > r.h + margin_y ? align_down(frame_h - r.h - margin_y, UH_PIP_ALIGN_Y) : 0;
+	else
+		r.y = margin_y;
 	return r;
 }
 
@@ -135,12 +160,19 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				return -1;
 			}
 			next.size = (int)v;
+		} else if (!strcmp(key, "corner")) {
+			int c = uh_pip_corner_parse(val);
+			if (c < 0) {
+				snprintf(err, errlen, "corner must be tl, tr, bl or br");
+				return -1;
+			}
+			next.corner = c;
 		} else {
 			snprintf(err, errlen, "unknown key %.20s", key);
 			return -1;
 		}
 	}
-	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size)
+	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size && next.corner == s->corner)
 		return 0;
 	*s = next;
 	return 1;
@@ -175,7 +207,8 @@ int uh_pip_settings_save(const char *path, const UhPipSettings *s)
 	f = fopen(tmp, "w");
 	if (!f)
 		return -1;
-	fprintf(f, "enabled=%d\nswap=%d\nsize=%d\n", s->enabled, s->swap, s->size);
+	fprintf(f, "enabled=%d\nswap=%d\nsize=%d\ncorner=%s\n", s->enabled, s->swap, s->size,
+		uh_pip_corner_name(s->corner));
 	if (fclose(f) != 0)
 		return -1;
 	return rename(tmp, path);
@@ -201,12 +234,13 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 	json_safe(fmt, sizeof(fmt), st->usb.format);
 	json_safe(error, sizeof(error), st->error);
 	len = snprintf(buf, n,
-		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,"
+		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"corner\":\"%s\","
 		"\"usb\":{\"present\":%s,\"supported\":%s,\"name\":\"%s\",\"format\":\"%s\","
 		"\"width\":%u,\"height\":%u,\"fps\":%u},"
 		"\"active\":%s,\"fps\":%.1f,\"srcFps\":%.1f,\"ms\":%.1f,"
 		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\"}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
+		uh_pip_corner_name(st->set.corner),
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps,
 		st->active ? "true" : "false", st->fps, st->src_fps, st->ms, st->crop.x, st->crop.y,
