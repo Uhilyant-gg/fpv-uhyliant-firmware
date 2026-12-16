@@ -181,6 +181,23 @@ static int send_parts(const uint8_t *header, size_t header_len, const uint8_t *p
 	return output_socket_send_parts(t->fd, &t->dst, t->dst_len, 0, header, header_len, p1, p1_len, p2, p2_len);
 }
 
+/* The second stream gives way on the camera's own network queue (owner 2026-12-16: the telemetry and the controls
+ * first, the main video next, this stream last): pfifo_fast band 2 (priority 1, «filler»), DSCP 8 «CS1» on the wire.
+ * The agent's socket is band 0 (EF), the main video band 1. A refused option changes nothing else. */
+#ifndef IPV6_TCLASS
+#define IPV6_TCLASS 67 /* Linux's value: some libc headers name it only with _GNU_SOURCE */
+#endif
+static int low_priority(int fd)
+{
+	int tos = 0x20, prio = 1;
+	if (fd < 0)
+		return fd;
+	setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+	setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof(tos));
+	setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
+	return fd;
+}
+
 /* Where the video goes now: 0 = known (no shared-memory output, a destination set). */
 static int target_now(Target *t, size_t *max_payload)
 {
@@ -209,7 +226,7 @@ static int target_now(Target *t, size_t *max_payload)
 		struct sockaddr_in *a = (struct sockaddr_in *)&t->dst;
 		a->sin_port = htons((uint16_t)(ntohs(a->sin_port) + g_pdelta));
 		if (g_sock4 < 0)
-			g_sock4 = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+			g_sock4 = low_priority(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
 		t->fd = g_sock4;
 	} else if (t->dst.ss_family == AF_INET6) {
 		struct sockaddr_in6 a6;
@@ -217,7 +234,7 @@ static int target_now(Target *t, size_t *max_payload)
 		a6.sin6_port = htons((uint16_t)(ntohs(a6.sin6_port) + g_pdelta));
 		memcpy(&t->dst, &a6, sizeof(a6));
 		if (g_sock6 < 0)
-			g_sock6 = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+			g_sock6 = low_priority(socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0));
 		t->fd = g_sock6;
 	} else {
 		return -1;
