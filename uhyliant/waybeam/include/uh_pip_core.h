@@ -43,6 +43,7 @@ typedef struct {
 	double fps;      /* composed pictures per second */
 	double src_fps;  /* pictures per second the USB camera really delivers */
 	double ms;       /* one composed picture's CPU time, ms (average) */
+	UhRect crop;     /* the part of the USB picture shown (analogue black bands cut off); w = 0: not known yet */
 	char error[64];  /* why it is not active, "" = no problem */
 } UhPipStatus;
 
@@ -72,6 +73,21 @@ void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint3
 	uint8_t *dst, uint32_t dstride, uint32_t dw, uint32_t dh);
 void uh_pip_nv12_to_argb1555(const uint8_t *y, const uint8_t *uv, uint32_t sw, uint32_t sh, uint32_t ystride,
 	uint32_t uvstride, uint8_t *dst, uint32_t dstride, uint32_t dw, uint32_t dh);
+/* Analogue grabbers (a thermal camera over PAL/NTSC) put black bands around the picture. The picture part of one
+ * YUYV/UYVY frame: from each edge, rows/columns that are black (nearly every sampled luma at most UH_PIP_BAND_Y)
+ * are cut off, at most 1/8 of the size per side; x and w even (a YUYV pair). A frame black all over (a grabber's
+ * first frames, no signal) tells nothing: w = h = 0. Black is luma 16; the dark of a scene stays above 28. */
+#define UH_PIP_BAND_Y 28
+UhRect uh_pip_yuyv_active(const uint8_t *src, uint32_t w, uint32_t h, uint32_t stride, int uyvy);
+/* The same for NV12 (luma plane only). */
+UhRect uh_pip_nv12_active(const uint8_t *y, uint32_t w, uint32_t h, uint32_t stride);
+/* Bands are the grabber's own and do not move: the crop kept is the smallest seen (a dark edge of the scene may
+ * look like a band for a while). `kept` w = 0 = nothing seen yet. */
+UhRect uh_pip_crop_merge(UhRect kept, UhRect seen);
+/* The aspect a w x h crop of a src_w x src_h picture is shown at, as aw:ah. Analogue frames (720 wide, 576 or
+ * 480 high) have non-square pixels: PAL 16:15, NTSC 8:9 (4:3 on screen for the whole frame). */
+void uh_pip_display_aspect(uint32_t src_w, uint32_t src_h, UhRect crop, uint32_t *aw, uint32_t *ah);
+
 /* Fill a rect of an ARGB1555 canvas with one colour; the frame: a border of `px` around the rect. */
 void uh_pip_fill_argb1555(uint8_t *dst, uint32_t dstride, UhRect r, uint16_t colour);
 void uh_pip_frame_argb1555(uint8_t *dst, uint32_t dstride, UhRect r, uint32_t px, uint16_t colour);

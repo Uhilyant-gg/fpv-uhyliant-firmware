@@ -204,11 +204,13 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,"
 		"\"usb\":{\"present\":%s,\"supported\":%s,\"name\":\"%s\",\"format\":\"%s\","
 		"\"width\":%u,\"height\":%u,\"fps\":%u},"
-		"\"active\":%s,\"fps\":%.1f,\"srcFps\":%.1f,\"ms\":%.1f,\"error\":\"%s\"}",
+		"\"active\":%s,\"fps\":%.1f,\"srcFps\":%.1f,\"ms\":%.1f,"
+		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\"}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps,
-		st->active ? "true" : "false", st->fps, st->src_fps, st->ms, error);
+		st->active ? "true" : "false", st->fps, st->src_fps, st->ms, st->crop.x, st->crop.y,
+		st->crop.w, st->crop.h, error);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	return len;
@@ -367,6 +369,95 @@ void uh_pip_nv12_to_argb1555(const uint8_t *y, const uint8_t *uv, uint32_t sw, u
 			out[i] = lut_px(yrow[sx], g_trv[c[1]], g_tgu[c[0]] + g_tgv[c[1]], g_tbu[c[0]]);
 		}
 		memcpy(dst + (size_t)j * dstride, g_drow, (size_t)dw * 2);
+	}
+}
+
+/* Luma sample at (x, y); px = bytes between pixels, yo = the luma's offset. */
+static inline uint8_t luma_at(const uint8_t *src, uint32_t stride, uint32_t px, uint32_t yo, uint32_t x, uint32_t y)
+{
+	return src[(size_t)y * stride + (size_t)x * px + yo];
+}
+
+/* A row (or column) is a band when at most 1 sample in 32 is brighter than UH_PIP_BAND_Y (noise, a sync spike). */
+static int row_black(const uint8_t *src, uint32_t stride, uint32_t px, uint32_t yo, uint32_t w, uint32_t y)
+{
+	uint32_t n = 0, bright = 0;
+	for (uint32_t x = 0; x < w; x += 4, n++)
+		bright += luma_at(src, stride, px, yo, x, y) > UH_PIP_BAND_Y;
+	return bright * 32 <= n;
+}
+
+static int col_black(const uint8_t *src, uint32_t stride, uint32_t px, uint32_t yo, uint32_t h, uint32_t x)
+{
+	uint32_t n = 0, bright = 0;
+	for (uint32_t y = 0; y < h; y += 4, n++)
+		bright += luma_at(src, stride, px, yo, x, y) > UH_PIP_BAND_Y;
+	return bright * 32 <= n;
+}
+
+static UhRect active(const uint8_t *src, uint32_t w, uint32_t h, uint32_t stride, uint32_t px, uint32_t yo)
+{
+	UhRect all = {0, 0, w, h};
+	uint32_t top = 0, bottom = 0, left = 0, right = 0, mx = w / 8, my = h / 8;
+
+	if (!src || w < 16 || h < 16)
+		return all;
+	while (top < my && row_black(src, stride, px, yo, w, top))
+		top++;
+	if (top == my && row_black(src, stride, px, yo, w, h / 2))
+		return (UhRect){0, 0, 0, 0}; /* black all over (starting, no signal): nothing known */
+	while (bottom < my && row_black(src, stride, px, yo, w, h - 1 - bottom))
+		bottom++;
+	while (left < mx && col_black(src, stride, px, yo, h, left))
+		left++;
+	while (right < mx && col_black(src, stride, px, yo, h, w - 1 - right))
+		right++;
+	left = (left + 1) & ~1u;
+	right = (right + 1) & ~1u;
+	all.x = left;
+	all.y = top;
+	all.w = w - left - right;
+	all.h = h - top - bottom;
+	return all;
+}
+
+UhRect uh_pip_yuyv_active(const uint8_t *src, uint32_t w, uint32_t h, uint32_t stride, int uyvy)
+{
+	return active(src, w, h, stride, 2, uyvy ? 1 : 0);
+}
+
+UhRect uh_pip_nv12_active(const uint8_t *y, uint32_t w, uint32_t h, uint32_t stride)
+{
+	return active(y, w, h, stride, 1, 0);
+}
+
+UhRect uh_pip_crop_merge(UhRect kept, UhRect seen)
+{
+	uint32_t l, t, r, b;
+
+	if (!kept.w || !kept.h)
+		return seen;
+	if (!seen.w || !seen.h)
+		return kept;
+	l = kept.x < seen.x ? kept.x : seen.x;
+	t = kept.y < seen.y ? kept.y : seen.y;
+	r = kept.x + kept.w > seen.x + seen.w ? kept.x + kept.w : seen.x + seen.w;
+	b = kept.y + kept.h > seen.y + seen.h ? kept.y + kept.h : seen.y + seen.h;
+	return (UhRect){l, t, r - l, b - t};
+}
+
+void uh_pip_display_aspect(uint32_t src_w, uint32_t src_h, UhRect crop, uint32_t *aw, uint32_t *ah)
+{
+	uint32_t w = crop.w ? crop.w : src_w, h = crop.h ? crop.h : src_h;
+
+	*aw = w;
+	*ah = h;
+	if (src_w == 720 && src_h == 576) {
+		*aw = w * 16;
+		*ah = h * 15;
+	} else if (src_w == 720 && src_h == 480) {
+		*aw = w * 8;
+		*ah = h * 9;
 	}
 }
 
