@@ -293,6 +293,10 @@ typedef struct {
 	uint32_t dw, dh, sw, sh;
 } PipMaps;
 
+/* One source row and one picture row in cached memory (one converter runs at a time: the PiP worker). */
+static uint8_t g_srow[UH_PIP_MAX_DIM * 2] __attribute__((aligned(32)));
+static uint16_t g_drow[UH_PIP_MAX_DIM] __attribute__((aligned(32)));
+
 static void maps_for(PipMaps *m, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
 {
 	if (m->dw == dw && m->dh == dh && m->sw == sw && m->sh == sh)
@@ -315,10 +319,15 @@ void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint3
 		return;
 	lut_init();
 	maps_for(&m, sw, sh, dw, dh);
+	if (sw > UH_PIP_MAX_DIM)
+		return;
 	for (uint32_t j = 0; j < dh; j++) {
-		const uint8_t *row = src + (size_t)m.ymap[j] * sstride;
-		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		/* the source row and the picture row in cached memory: the V4L2 buffer and the overlay canvas may be
+		 * uncached, where one load or store per pixel costs a bus trip; whole rows move in bursts */
+		const uint8_t *row = g_srow;
+		uint16_t *out = g_drow;
 		uint32_t last = UINT32_MAX;
+		memcpy(g_srow, src + (size_t)m.ymap[j] * sstride, (size_t)sw * 2);
 		int32_t rv = 0, gc = 0, bu = 0;
 		for (uint32_t i = 0; i < dw; i++) {
 			uint32_t sx = m.xmap[i];
@@ -332,6 +341,7 @@ void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint3
 			}
 			out[i] = lut_px(pair[(sx & 1u) ? yo + 2 : yo], rv, gc, bu);
 		}
+		memcpy(dst + (size_t)j * dstride, g_drow, (size_t)dw * 2);
 	}
 }
 
@@ -344,15 +354,19 @@ void uh_pip_nv12_to_argb1555(const uint8_t *y, const uint8_t *uv, uint32_t sw, u
 		return;
 	lut_init();
 	maps_for(&m, sw, sh, dw, dh);
+	if (sw > UH_PIP_MAX_DIM)
+		return;
 	for (uint32_t j = 0; j < dh; j++) {
-		const uint8_t *yrow = y + (size_t)m.ymap[j] * ystride;
-		const uint8_t *uvrow = uv + (size_t)(m.ymap[j] / 2) * uvstride;
-		uint16_t *out = (uint16_t *)(void *)(dst + (size_t)j * dstride);
+		const uint8_t *yrow = g_srow, *uvrow = g_srow + UH_PIP_MAX_DIM;
+		uint16_t *out = g_drow;
+		memcpy(g_srow, y + (size_t)m.ymap[j] * ystride, sw);
+		memcpy(g_srow + UH_PIP_MAX_DIM, uv + (size_t)(m.ymap[j] / 2) * uvstride, sw);
 		for (uint32_t i = 0; i < dw; i++) {
 			uint32_t sx = m.xmap[i];
 			const uint8_t *c = uvrow + (sx & ~1u);
 			out[i] = lut_px(yrow[sx], g_trv[c[1]], g_tgu[c[0]] + g_tgv[c[1]], g_tbu[c[0]]);
 		}
+		memcpy(dst + (size_t)j * dstride, g_drow, (size_t)dw * 2);
 	}
 }
 
