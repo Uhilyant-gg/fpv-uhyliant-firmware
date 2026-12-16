@@ -4,8 +4,8 @@
 #include <stdint.h>
 
 /*
- * FPV Uhyliant: MI_RGN overlays on VPE port0 shared by our windows in the one video stream (the USB picture uh_pip,
- * the zone uh_zone). MI_RGN is one device per process: initialised once, de-initialised when the last user goes.
+ * FPV Uhyliant: MI_RGN overlays on VPE port0 for our windows in the one video stream (the zone uh_zone; the USB
+ * camera is never composed, it goes as its own stream). MI_RGN is one device per process: initialised once, de-initialised when the last user goes.
  * Layouts as in Waybeam's debug_osd.c (the SigmaStar SDK's). Not used together with Waybeam's debug OSD.
  */
 

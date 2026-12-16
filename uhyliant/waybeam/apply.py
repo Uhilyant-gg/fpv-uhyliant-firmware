@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adds our picture-in-picture (uh_pip), the zone window (uh_zone, owner 2026-12-10: the camera crops the chosen
+"""Adds our USB camera as its own second stream (uh_pip + uh_thermal), the zone window (uh_zone, owner 2026-12-10: the camera crops the chosen
 ground from the sensor at full resolution into a window in the stream; both draw through uh_rgn), anti-flicker (uh_flicker) and picture settings (uh_picture) to the pinned Waybeam tree: copies the sources, hooks start/stop into the
 Star6E pipeline and the build. Also our resilience preset «uhyliant» (owner, 2026-12-07: the 1 Hz stutter): intra
 refresh at Waybeam's «balanced» wave (~0.5 s), no SVC-T (OSD-safe), and a GOP so long that a full frame comes only at
@@ -27,8 +27,8 @@ EDITS = [
         "src/star6e_pipeline.c",
         '\t\t\tfprintf(stderr, "WARNING: debug OSD requested but MI_RGN unavailable\\n");\n\t\t}\n\t}\n',
         '\t\t\tfprintf(stderr, "WARNING: debug OSD requested but MI_RGN unavailable\\n");\n\t\t}\n\t}\n'
-        "\t/* FPV Uhyliant: picture-in-picture with a USB camera (overlay on port0, port1 while swapped). */\n"
-        "\tuh_pip_start(state->image_width, state->image_height, state->debug_osd != NULL);\n"
+        "\t/* FPV Uhyliant: a USB camera as its own second stream (uh_pip, uh_thermal; never composed). */\n"
+        "\tuh_pip_start();\n"
         "\t/* FPV Uhyliant: «Зона» — port1 crops the chosen ground from the sensor into a window in the stream. */\n"
         "\tuh_zone_start(state->image_width, state->image_height, state->active_precrop.w, state->active_precrop.h,\n"
         "\t\tstate->venc_channel, &state->stored_fps, state->debug_osd != NULL);\n"
@@ -125,7 +125,7 @@ EDITS = [
         "src/star6e_pipeline.c",
         "\tstar6e_luma_tap_stop(state->luma_tap);\n",
         "\tstar6e_luma_tap_stop(state->luma_tap);\n\n"
-        "\t/* FPV Uhyliant: the zone and picture-in-picture off (port1, port0's crop, the overlays, ROI) before the\n"
+        "\t/* FPV Uhyliant: the zone and the USB stream off (port1, port0's crop, the overlay, ROI) before the\n"
         "\t * VPE ports go. */\n"
         "\tuh_zone_stop();\n"
         "\tuh_pip_stop();\n"

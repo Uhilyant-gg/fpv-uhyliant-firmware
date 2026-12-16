@@ -17,11 +17,11 @@
  *   GET /api/v1/zone?x=5120&y=4300&vx=0&vy=0 the target (0..10000 of the main picture) and its speed; off=1 forgets it
  *   UDP 127.0.0.1:5771                       the same query text, one per datagram (the agent's fast path, every frame)
  *
- * The USB picture (uh_pip) comes first (owner: «Юсб в приорітеті»): when it wants port1 (swapped) or its overlay
- * cannot be made, the zone steps aside and says why (the station says it in the zone's ⚙; it shows no zone of its own).
+ * The USB camera (uh_pip) is never composed into the main video (it goes as its own stream): port1 and MI_RGN are the
+ * zone's alone.
  */
 
-/* Pipeline bring-up (after uh_pip_start): frame = the encoded frame, in = the VPE input (the crop's coordinate
+/* Pipeline bring-up: frame = the encoded frame, in = the VPE input (the crop's coordinate
  * space, the main picture's whole field), venc_chn = the stream's encoder channel, fps = the stream's frame rate (read
  * live), rgn_busy = Waybeam's debug OSD holds MI_RGN. */
 void uh_zone_start(uint32_t frame_w, uint32_t frame_h, uint32_t in_w, uint32_t in_h, int venc_chn,
@@ -32,7 +32,5 @@ void uh_zone_stop(void);
 
 /* 1 = the zone's window is in the stream now. */
 int uh_zone_active(void);
-/* The USB picture needs the room: 1 = the zone steps aside until it is told 0. */
-void uh_zone_usb_yield(int yield);
 
 #endif /* UH_ZONE_H */

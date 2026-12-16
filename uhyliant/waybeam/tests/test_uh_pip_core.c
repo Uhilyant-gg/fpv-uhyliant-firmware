@@ -1,4 +1,4 @@
-/* Host tests for the picture-in-picture core (run by CI's lint job: gcc, no camera). */
+/* Host tests for the USB video (own stream) core (run by CI's lint job: gcc, no camera). */
 #include "uh_pip_core.h"
 #include "uh_usbdev.h"
 
@@ -9,85 +9,28 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
-static void test_small_rect(void)
-{
-	UhRect r = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_TR);
-	CHECK(r.w == 384);            /* 30 % of 1280 */
-	CHECK(r.h == 288);            /* 4:3 */
-	CHECK(r.w % UH_PIP_ALIGN_X == 0 && r.x % UH_PIP_ALIGN_X == 0);
-	CHECK(r.h % UH_PIP_ALIGN_Y == 0 && r.y % UH_PIP_ALIGN_Y == 0);
-	CHECK(r.x + r.w == 1280 && r.y == 0);  /* flush in the top-right corner, no gap */
-	/* the biggest size never takes more than half the height */
-	r = uh_pip_small_rect(1280, 720, 50, 640, 480, UH_PIP_TR);
-	CHECK(r.h <= 360 && r.w % 16 == 0);
-	/* out-of-range size is clamped, unknown source aspect = 4:3 */
-	r = uh_pip_small_rect(1280, 720, 5, 0, 0, UH_PIP_TR);
-	CHECK(r.w == 192 && r.h == 144);
-	/* 16:9 main camera into the small window (swap) */
-	r = uh_pip_small_rect(1280, 720, 25, 1280, 720, UH_PIP_TR);
-	CHECK(r.w == 320 && r.h == 180);
-	/* the four corners: same size, flush with their edges (a margin), aligned */
-	{
-		UhRect tr = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_TR);
-		UhRect tl = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_TL);
-		UhRect bl = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_BL);
-		UhRect br = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_BR);
-		CHECK(tl.w == tr.w && bl.h == tr.h && br.w == tr.w);
-		CHECK(tl.x == 0 && tl.y == 0 && tr.y == 0 && bl.x == 0 && br.x + br.w == 1280);
-		CHECK(bl.y == br.y && bl.y + bl.h == 720);
-		CHECK(tl.x % UH_PIP_ALIGN_X == 0 && bl.y % UH_PIP_ALIGN_Y == 0);
-		/* an unknown corner = top-right */
-		UhRect odd = uh_pip_small_rect(1280, 720, 30, 640, 480, 9);
-		CHECK(odd.x == tr.x && odd.y == tr.y);
-	}
-}
-
-static void test_fit_rect(void)
-{
-	UhRect r = uh_pip_fit_rect(1280, 720, 640, 480);
-	CHECK(r.h == 720 && r.w == 960 && r.x == 160 && r.y == 0);
-	r = uh_pip_fit_rect(1280, 720, 1920, 1080);
-	CHECK(r.x == 0 && r.y == 0 && r.w == 1280 && r.h == 720);
-}
-
-static void test_full_rect(void)
-{
-	/* the PAL thermal picture (16:15 pixels, 672x529 seen): 864x648 in the middle of 1280x720 (E3822A shows it) */
-	UhRect r = uh_pip_full_rect(1280, 720, 4, 3);
-	CHECK(r.w == 864 && r.h == 648 && r.x == 208 && r.y == 36);
-	CHECK(r.w * r.h * 2 < 960 * 720 * 2);  /* 960x720 was not shown */
-	r = uh_pip_full_rect(1280, 720, 16, 9);
-	CHECK(r.w <= 1152 && r.h <= 648 && r.x % UH_PIP_ALIGN_X == 0 && r.y % UH_PIP_ALIGN_Y == 0);
-}
-
 static void test_query(void)
 {
 	UhPipSettings s;
 	char err[64];
 	uh_pip_defaults(&s);
-	CHECK(s.enabled == 1 && s.swap == 0 && s.size == 30);
 	CHECK(uh_pip_apply_query("", &s, err, sizeof(err)) == 0);
-	CHECK(uh_pip_apply_query("size=30", &s, err, sizeof(err)) == 0);
-	CHECK(uh_pip_apply_query("enabled=0&size=40", &s, err, sizeof(err)) == 1);
-	CHECK(s.enabled == 0 && s.size == 40);
-	CHECK(uh_pip_apply_query("swap=toggle", &s, err, sizeof(err)) == 1 && s.swap == 1);
-	CHECK(uh_pip_apply_query("swap=toggle", &s, err, sizeof(err)) == 1 && s.swap == 0);
-	CHECK(uh_pip_apply_query("size=99", &s, err, sizeof(err)) == -1 && s.size == 40 && strstr(err, "size"));
-	CHECK(uh_pip_apply_query("enabled=1&bogus=1", &s, err, sizeof(err)) == -1 && s.enabled == 0);
-	CHECK(uh_pip_apply_query("enabled", &s, err, sizeof(err)) == -1);
-	CHECK(uh_pip_apply_query("size=3x", &s, err, sizeof(err)) == -1);
-	CHECK(s.corner == UH_PIP_TR);
-	CHECK(uh_pip_apply_query("corner=tr", &s, err, sizeof(err)) == 0);
-	CHECK(uh_pip_apply_query("corner=bl", &s, err, sizeof(err)) == 1 && s.corner == UH_PIP_BL);
-	CHECK(uh_pip_apply_query("corner=middle", &s, err, sizeof(err)) == -1 && s.corner == UH_PIP_BL && strstr(err, "corner"));
-	CHECK(uh_pip_corner_parse("tl") == UH_PIP_TL && uh_pip_corner_parse("br") == UH_PIP_BR && uh_pip_corner_parse("") == -1);
-	CHECK(!strcmp(uh_pip_corner_name(UH_PIP_BR), "br") && !strcmp(uh_pip_corner_name(7), "tr"));
+	CHECK(uh_pip_apply_query("bogus=1", &s, err, sizeof(err)) == -1 && strstr(err, "bogus"));
+	CHECK(uh_pip_apply_query("stream", &s, err, sizeof(err)) == -1);
+	/* the removed picture-in-picture's keys: an older station still sends them; taken, ignored, nothing changes */
+	CHECK(uh_pip_apply_query("enabled=0&swap=toggle&size=99&corner=middle", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("enabled=1&size=30&corner=tr&preset=min", &s, err, sizeof(err)) == 1 &&
+	      s.preset == UH_USB_PRESET_MIN);
+	CHECK(uh_pip_apply_query("preset=auto", &s, err, sizeof(err)) == 1);
 	/* the own stream: asked by the station, never saved (2 = changed, nothing to write) */
 	CHECK(s.stream == 0);
 	CHECK(uh_pip_apply_query("stream=1", &s, err, sizeof(err)) == 2 && s.stream == 1);
 	CHECK(uh_pip_apply_query("stream=1", &s, err, sizeof(err)) == 0);
-	CHECK(uh_pip_apply_query("stream=0&size=25", &s, err, sizeof(err)) == 1 && s.stream == 0 && s.size == 25);
+	CHECK(uh_pip_apply_query("stream=0&preset=bal", &s, err, sizeof(err)) == 1 && s.stream == 0 &&
+	      s.preset == UH_USB_PRESET_BAL);
 	CHECK(uh_pip_apply_query("stream=2", &s, err, sizeof(err)) == -1 && strstr(err, "stream"));
+	CHECK(uh_pip_apply_query("stream=1&bogus=1", &s, err, sizeof(err)) == -1 && s.stream == 0);
+	CHECK(uh_pip_apply_query("preset=auto", &s, err, sizeof(err)) == 1);
 	/* the hold (the station is not flying): never saved, 0 at start */
 	CHECK(s.hold == 0);
 	CHECK(uh_pip_apply_query("hold=1", &s, err, sizeof(err)) == 2 && s.hold == 1);
@@ -110,23 +53,34 @@ static void test_query(void)
 static void test_settings_file(void)
 {
 	const char *path = "/tmp/uhpip-test.conf";
-	UhPipSettings a = {0, 1, 45, UH_PIP_BL, 1, UH_USB_PRESET_MIN, "0bda:5830", 1, 5, 1}, b;
+	UhPipSettings a = {1, UH_USB_PRESET_MIN, "0bda:5830", 1, 5, 1}, b;
+	char line[64];
 	CHECK(uh_pip_settings_save(path, &a) == 0);
+	/* only preset and dev are written */
+	{
+		FILE *f = fopen(path, "r");
+		CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "preset=min\n"));
+		CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "dev=0bda:5830\n"));
+		CHECK(f && !fgets(line, sizeof(line), f));
+		if (f)
+			fclose(f);
+	}
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == 0);
-	CHECK(b.enabled == 0 && b.swap == 1 && b.size == 45 && b.corner == UH_PIP_BL && b.stream == 0);
-	CHECK(b.preset == UH_USB_PRESET_MIN && !strcmp(b.dev, "0bda:5830") && b.level == UH_USB_LEVEL_TOP && b.pdelta == 1 && b.hold == 0);
-	/* an older file without corner: top-right */
+	CHECK(b.stream == 0 && b.preset == UH_USB_PRESET_MIN && !strcmp(b.dev, "0bda:5830") &&
+	      b.level == UH_USB_LEVEL_TOP && b.pdelta == 1 && b.hold == 0);
+	/* an older file with the removed picture-in-picture's keys (and an unknown one) still loads: they are ignored */
 	{
 		FILE *f = fopen(path, "w");
-		fputs("enabled=1\nswap=0\nsize=40\n", f);
+		fputs("enabled=0\nswap=1\nsize=45\ncorner=bl\nfuture=7\npreset=max\ndev=534d:2109\n", f);
 		fclose(f);
 		uh_pip_defaults(&b);
-		CHECK(uh_pip_settings_load(path, &b) == 0 && b.size == 40 && b.corner == UH_PIP_TR);
+		CHECK(uh_pip_settings_load(path, &b) == 0 && b.preset == UH_USB_PRESET_MAX && !strcmp(b.dev, "534d:2109"));
+		CHECK(b.stream == 0 && b.hold == 0);
 	}
 	remove(path);
 	uh_pip_defaults(&b);
-	CHECK(uh_pip_settings_load(path, &b) == -1 && b.enabled == 1);
+	CHECK(uh_pip_settings_load(path, &b) == -1 && b.preset == UH_USB_PRESET_AUTO);
 }
 
 static void test_status_json(void)
@@ -138,7 +92,6 @@ static void test_status_json(void)
 	st.usb.present = st.usb.supported = 1;
 	strcpy(st.usb.format, "YUYV");
 	st.usb.width = 640; st.usb.height = 480; st.usb.fps = 30;
-	st.active = 1; st.fps = 14.96;
 	/* the longest possible answer still fits the agent's bridge */
 	memset(st.usb.name, 'N', sizeof(st.usb.name) - 1);
 	memset(st.error, 'E', sizeof(st.error) - 1);
@@ -148,19 +101,31 @@ static void test_status_json(void)
 	st.error[0] = '\0';
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
 	CHECK(strstr(buf, "\"name\":\"USB  Cam  x\"") != NULL);
-	CHECK(strstr(buf, "\"fps\":15.0,") != NULL);
-	CHECK(strstr(buf, "\"size\":30,\"corner\":\"tr\",") != NULL);
+	/* nothing of the removed picture-in-picture is answered */
+	CHECK(!strstr(buf, "\"enabled\"") && !strstr(buf, "\"swap\"") && !strstr(buf, "\"size\"") &&
+	      !strstr(buf, "\"corner\"") && !strstr(buf, "\"active\""));
+	CHECK(!strncmp(buf, "{\"ok\":true,\"usb\":{", 18));
 	st.src_fps = 25.04; st.ms = 7.26;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
 	CHECK(strstr(buf, "\"srcFps\":25.0,\"ms\":7.3,") != NULL);
 	memset(st.usb.name, 'N', sizeof(st.usb.name) - 1);
 	memset(st.error, 'E', sizeof(st.error) - 1);
-	st.fps = 999.9; st.src_fps = 999.9; st.ms = 9999.9;
+	st.src_fps = 999.9; st.ms = 9999.9;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400);
 	CHECK(strstr(buf, "\"present\":true") != NULL);
 	/* the own stream's figures; the longest answer still fits the agent's bridge (ENC_BODY_MAX 1000) */
 	st.set.stream = 1; st.stream_on = 1; st.stream_kbps = 500; st.stream_fps = 25.0; st.stream_kbps_real = 9999;
 	st.stream_ms = 99.99; st.stream_errors = 4000000000u;
+	memset(st.stream_error, 'S', sizeof(st.stream_error) - 1);
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400);
+	/* the encoder could not start: the reason is answered (the station shows «не надсилає» with it) */
+	st.stream_on = 0;
+	strcpy(st.error, "encoder");
+	strcpy(st.stream_error, "venc-start");
+	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strstr(buf, "\"error\":\"encoder\"") &&
+	      strstr(buf, "\"on\":false") && strstr(buf, "\"error\":\"venc-start\""));
+	st.stream_on = 1;
+	memset(st.error, 'E', sizeof(st.error) - 1);
 	memset(st.stream_error, 'S', sizeof(st.stream_error) - 1);
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400);
 	CHECK(strstr(buf, "\"stream\":{\"wanted\":true,\"on\":true,\"pt\":99,\"kbps\":500,") != NULL);
@@ -189,96 +154,6 @@ static void test_status_json(void)
 	CHECK(buf[strlen(buf) - 1] == '}' && buf[strlen(buf) - 2] == ']');
 	CHECK(uh_pip_status_json(buf, 900, &st) == -1);
 	CHECK(uh_pip_status_json(buf, 20, &st) == -1);
-}
-
-static void test_pixels(void)
-{
-	/* black, white, pure-ish red in BT.601 */
-	CHECK(uh_pip_yuv_to_argb1555(16, 128, 128) == 0x8000);
-	CHECK(uh_pip_yuv_to_argb1555(235, 128, 128) == 0xFFFF);
-	CHECK((uh_pip_yuv_to_argb1555(81, 90, 240) & 0x7C00) == 0x7C00);
-
-	/* a 4x2 YUYV picture: left half black, right half white, scaled to 8x4 */
-	uint8_t yuyv[2][8] = {
-		{16, 128, 16, 128, 235, 128, 235, 128},
-		{16, 128, 16, 128, 235, 128, 235, 128},
-	};
-	uint16_t out[4][8];
-	memset(out, 0, sizeof(out));
-	uh_pip_yuyv_to_argb1555(&yuyv[0][0], 4, 2, 8, 0, (uint8_t *)out, 16, 8, 4);
-	CHECK(out[0][0] == 0x8000 && out[3][3] == 0x8000);
-	CHECK(out[0][4] == 0xFFFF && out[3][7] == 0xFFFF);
-
-	/* the same in UYVY */
-	uint8_t uyvy[1][8] = {{128, 16, 128, 16, 128, 235, 128, 235}};
-	memset(out, 0, sizeof(out));
-	uh_pip_yuyv_to_argb1555(&uyvy[0][0], 4, 1, 8, 1, (uint8_t *)out, 16, 8, 1);
-	CHECK(out[0][1] == 0x8000 && out[0][6] == 0xFFFF);
-
-	/* NV12 2x2 grey */
-	uint8_t y[4] = {126, 126, 126, 126}, uv[2] = {128, 128};
-	uint16_t o2[2][4];
-	uh_pip_nv12_to_argb1555(y, uv, 2, 2, 2, 2, (uint8_t *)o2, 8, 4, 2);
-	CHECK(o2[0][0] == o2[1][3] && (o2[0][0] & 0x8000));
-
-	/* frame and fill stay inside their rect */
-	uint16_t c[6][6];
-	memset(c, 0, sizeof(c));
-	UhRect r = {1, 1, 4, 4};
-	uh_pip_frame_argb1555((uint8_t *)c, 12, r, 1, UH_PIP_FRAME);
-	CHECK(c[1][1] == UH_PIP_FRAME && c[4][4] == UH_PIP_FRAME && c[2][2] == 0 && c[0][0] == 0 && c[5][5] == 0);
-}
-
-/* The table conversion (E3822A thermal at 25 fps) gives exactly the reference sums for every Y, U, V and keeps the
- * scaling's pixel choice: a whole 720x576 YUYV / UYVY / NV12 picture into the small window, all random. */
-static void test_fast_conversion_is_exact(void)
-{
-	enum { SW = 720, SH = 576, DW = 380, DH = 304 };
-	static uint8_t src[SW * SH * 2], nv[SW * SH * 3 / 2];
-	static uint16_t out[DH][DW];
-	uint32_t seed = 12345;
-
-	for (int y = 0; y < 256; y++)
-		for (int u = 0; u < 256; u += 3)
-			for (int v = 0; v < 256; v += 5) {
-				uint8_t one[4] = {(uint8_t)y, (uint8_t)u, (uint8_t)y, (uint8_t)v};
-				uint16_t o[2];
-				uh_pip_yuyv_to_argb1555(one, 2, 1, 4, 0, (uint8_t *)o, 4, 2, 1);
-				if (o[0] != uh_pip_yuv_to_argb1555(y, u, v) || o[1] != o[0]) {
-					CHECK(!"yuyv pixel differs from the reference");
-					return;
-				}
-			}
-	for (size_t i = 0; i < sizeof(src); i++) {
-		seed = seed * 1103515245u + 12345u;
-		src[i] = (uint8_t)(seed >> 16);
-	}
-	for (int uyvy = 0; uyvy < 2; uyvy++) {
-		int yo = uyvy ? 1 : 0, uo = uyvy ? 0 : 1, vo = uyvy ? 2 : 3;
-		uh_pip_yuyv_to_argb1555(src, SW, SH, SW * 2, uyvy, (uint8_t *)out, DW * 2, DW, DH);
-		for (int j = 0; j < DH; j++)
-			for (int i = 0; i < DW; i++) {
-				uint32_t sx = (uint32_t)((((uint64_t)SW << 16) / DW * (uint64_t)i + (((uint64_t)SW << 16) / DW) / 2) >> 16);
-				uint32_t sy = (uint32_t)((((uint64_t)SH << 16) / DH * (uint64_t)j + (((uint64_t)SH << 16) / DH) / 2) >> 16);
-				const uint8_t *pair = src + (size_t)sy * SW * 2 + (sx & ~1u) * 2;
-				if (out[j][i] != uh_pip_yuv_to_argb1555(pair[(sx & 1u) ? yo + 2 : yo], pair[uo], pair[vo])) {
-					CHECK(!"yuyv picture differs from the reference");
-					return;
-				}
-			}
-	}
-	memcpy(nv, src, sizeof(nv));
-	uh_pip_nv12_to_argb1555(nv, nv + SW * SH, SW, SH, SW, SW, (uint8_t *)out, DW * 2, DW, DH);
-	for (int j = 0; j < DH; j++)
-		for (int i = 0; i < DW; i++) {
-			uint32_t sx = (uint32_t)((((uint64_t)SW << 16) / DW * (uint64_t)i + (((uint64_t)SW << 16) / DW) / 2) >> 16);
-			uint32_t sy = (uint32_t)((((uint64_t)SH << 16) / DH * (uint64_t)j + (((uint64_t)SH << 16) / DH) / 2) >> 16);
-			const uint8_t *c = nv + SW * SH + (size_t)(sy / 2) * SW + (sx & ~1u);
-			if (out[j][i] != uh_pip_yuv_to_argb1555(nv[(size_t)sy * SW + sx], c[0], c[1])) {
-				CHECK(!"nv12 picture differs from the reference");
-				return;
-			}
-		}
 }
 
 /* A 720x576 YUYV grabber frame: grey picture (luma 120, with a dark area inside) and black bands (luma 16 with
@@ -347,28 +222,13 @@ static void test_black_bands(void)
 		k = uh_pip_crop_merge(k, (UhRect){14, 40, 690, 480});
 		CHECK(k.x == 14 && k.y == 30 && k.w == 690 && k.h == 500);
 	}
-	/* the aspect on screen: PAL pixels are 16:15, NTSC 8:9, others square */
-	{
-		uint32_t aw, ah;
-		uh_pip_display_aspect(720, 576, (UhRect){0, 0, 0, 0}, &aw, &ah);
-		CHECK((uint64_t)aw * 3 == (uint64_t)ah * 4);
-		uh_pip_display_aspect(720, 480, (UhRect){0, 0, 720, 480}, &aw, &ah);
-		CHECK((uint64_t)aw * 3 == (uint64_t)ah * 4);
-		uh_pip_display_aspect(640, 480, (UhRect){0, 6, 630, 474}, &aw, &ah);
-		CHECK(aw == 630 && ah == 474);
-	}
 }
 
 int main(void)
 {
-	test_small_rect();
-	test_fit_rect();
-	test_full_rect();
 	test_query();
 	test_settings_file();
 	test_status_json();
-	test_pixels();
-	test_fast_conversion_is_exact();
 	test_black_bands();
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);

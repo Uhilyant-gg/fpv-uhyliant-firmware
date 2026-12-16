@@ -5,7 +5,7 @@
  * FPV Uhyliant «Зона» on the camera: the parts without hardware (host-tested in our CI).
  *
  * Owner, 2026-12-10: the camera itself crops the chosen ground from the sensor at full resolution and composes it as
- * a window INTO the main video, like the USB picture-in-picture: one stream, so the zone is in the recording and the
+ * a window INTO the main video: one stream, so the zone is in the recording and the
  * broadcast too. The station chooses the target (right click), its tracker follows the point and sends where it is;
  * the camera moves the crop every frame. The window itself stays where the pilot put it (owner 2026-12-10: «щоб воно
  * не гуляло по екрану»): a corner flush against the frame's edges, or the place dragged while arranging the OSD.
@@ -74,7 +74,6 @@ typedef struct {
 	UhZoneSettings set;
 	int active;           /* the window is composed into the stream now */
 	int target;           /* a target is known */
-	int usb_shown;        /* the USB picture is in its corner too */
 	double fps;           /* window pictures drawn per second */
 	unsigned pics;        /* pictures drawn into the window since the start */
 	unsigned pic_err;     /* pictures that could not be drawn (not readable, no canvas) since the start */
@@ -96,7 +95,7 @@ typedef struct {
 	double trk_cpu;       /* % of one CPU core the tracker took (its budget: UH_ZONE_TRK_BUDGET_PCT) */
 	double trk_fps;       /* frames tracked a second */
 	char trk_mode[4];     /* "w" = whole-field frames, "m" = shared with the window (every other frame), "" = off */
-	char trk_err[16];     /* why it cannot track: "usb-swap", "no-input", "flat" (nothing to follow at the click) */
+	char trk_err[16];     /* why it cannot track: "no-input", "flat" (nothing to follow at the click) */
 } UhZoneStatus;
 
 /* The tracker's own commands in the station's query (owner 2026-12-15): "lock=1&x=..&y=..&age=<ms>" = capture the

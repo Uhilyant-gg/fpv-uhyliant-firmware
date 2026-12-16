@@ -1,19 +1,17 @@
 /*
- * FPV Uhyliant picture-in-picture on Star6E (SSC30KQ) — see include/uh_pip.h.
+ * FPV Uhyliant USB video on Star6E (SSC30KQ) — see include/uh_pip.h.
  *
- * Threads: one worker owns the USB camera (V4L2) and the MI_RGN overlay. HTTP handlers only touch the settings/status
- * under g_lock.
+ * Threads: one worker owns the USB camera (V4L2) and feeds the own stream's encoder (uh_thermal). HTTP handlers only
+ * touch the settings/status under g_lock.
  *
- * Load on the camera's CPU: the small picture is composed at most UH_PIP_FPS times a second (nearest-neighbour,
- * YUV → ARGB1555 into the overlay canvas); when swapped the big picture is drawn at UH_PIP_FPS_SWAP. Verified on
- * E3822A (2026-12-16: an analogue thermal core through a MacroSilicon grabber, 720x576 YUYV).
+ * Load on the camera's CPU: each USB picture goes as it is into the hardware encoder (DIVP, or one CPU move); the
+ * grabber is asked for its own rate (usb_want_fps), uh_thermal_push takes only the pictures the preset and the link
+ * want (uh_usb_stream_params). Nothing is composed into the main video (removed 2026-12-16).
  */
 #include "uh_pip.h"
 #include "uh_pip_core.h"
-#include "uh_rgn.h"
 #include "uh_thermal.h"
 #include "uh_usbdev.h"
-#include "uh_zone.h"
 
 #include "star6e.h"
 #include "venc_httpd.h"
@@ -32,36 +30,17 @@
 #include <unistd.h>
 
 #define UH_PIP_CONF "/etc/uhpip.conf"
-/* The small picture: every picture the USB camera gives, at most this many a second (E3822A, 2026-12-16: the analog
- * thermal core's grabber gives 25; at the old 15 a 40-ms source was drawn every other frame or less, ~10 fps). */
-#define UH_PIP_FPS 30
-/* «Тепловізор на весь екран» (swapped): the USB picture big in the middle (uh_pip_full_rect), at most this many a
- * second. E3822A, 2026-12-16: a whole-frame overlay (1280x720, also 960x720) was not shown or showed black, and VPE
- * port1 open under it blacked the stream out; 864x648 and smaller show every time. So: no main camera small then
- * (the pilot swaps back with one key), and the zone gives port1 up meanwhile. */
-#define UH_PIP_FPS_SWAP 15
 #define UH_PIP_SCAN_MS 2000     /* look for a USB camera this often */
-#define UH_PIP_MAX_W 720        /* biggest USB picture taken (analog capture cards: 720x576) */
-#define UH_PIP_MAX_H 576
 #define UH_PIP_BUFS 3
-#define UH_PIP_RGN_HANDLE 7     /* ours; the debug OSD uses 0 */
-#define UH_PIP_RGN_SETTLE_US 50000
-#define UH_PIP_STREAM_RETRY_US 30000000u /* the own stream could not start: composed meanwhile, tried again then */
-
-/* ── The overlay (MI_RGN through uh_rgn, shared with the zone) ────────────────────────────────────────────── */
-typedef struct {
-	int acquired;
-	int attached;
-	UhRect rect;  /* where the region sits in the frame, and its size */
-} Rgn;
+#define UH_PIP_STREAM_RETRY_US 30000000u /* the own stream's encoder could not start: tried again after this */
 
 /* ── USB camera (V4L2) ──────────────────────────────────────────────────────────────────────────────────────── */
 typedef struct {
 	int fd;
 	char path[16];
-	uint32_t fourcc;      /* chosen format, 0 = none we compose */
+	uint32_t fourcc;      /* chosen format, 0 = none the own stream takes */
 	uint32_t w, h, stride, fps;
-	uint32_t image_h;     /* a thermal core's picture rows (its temperature rows under them are not shown) */
+	uint32_t image_h;     /* a thermal core's picture rows (its temperature rows under them are not sent) */
 	int kind;             /* UH_USB_GRABBER / THERMAL / CAMERA */
 	int crop_bands;       /* an analogue grabber: its black bands are cut off */
 	char id[10];          /* "vvvv:pppp" */
@@ -79,40 +58,6 @@ static int g_routes;
 static pthread_t g_worker;
 static int g_worker_started;
 static volatile int g_run;
-static uint32_t g_fw, g_fh;
-static int g_rgn_busy;
-/* For the zone (uh_zone): the USB picture is wanted swapped (the zone gives port1 up then: port1 open under a
- * whole-frame overlay blacks the stream out; owner 2026-12-10 «Юсб в приорітеті»), and where the small USB picture is
- * shown (the zone never covers it). */
-static int g_port1_wanted;
-static int g_shown;
-static UhRect g_shown_rect;
-
-int uh_pip_port1_wanted(void)
-{
-	return __atomic_load_n(&g_port1_wanted, __ATOMIC_RELAXED);
-}
-
-int uh_pip_shown_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h)
-{
-	int shown;
-	pthread_mutex_lock(&g_lock);
-	shown = g_shown;
-	*x = g_shown_rect.x;
-	*y = g_shown_rect.y;
-	*w = g_shown_rect.w;
-	*h = g_shown_rect.h;
-	pthread_mutex_unlock(&g_lock);
-	return shown;
-}
-
-static void set_shown(int shown, UhRect r)
-{
-	pthread_mutex_lock(&g_lock);
-	g_shown = shown;
-	g_shown_rect = r;
-	pthread_mutex_unlock(&g_lock);
-}
 
 static uint64_t now_us(void)
 {
@@ -128,16 +73,6 @@ static void set_error(const char *code)
 	pthread_mutex_unlock(&g_lock);
 }
 
-static void set_active(int active, double fps)
-{
-	pthread_mutex_lock(&g_lock);
-	g_st.active = active;
-	g_st.fps = fps;
-	if (!active && !g_st.stream_on)
-		g_st.src_fps = g_st.ms = 0;
-	pthread_mutex_unlock(&g_lock);
-}
-
 static void set_rates(double src_fps, double ms)
 {
 	pthread_mutex_lock(&g_lock);
@@ -150,6 +85,8 @@ static void set_stream_on(int on)
 {
 	pthread_mutex_lock(&g_lock);
 	g_st.stream_on = on;
+	if (!on)
+		g_st.src_fps = g_st.ms = 0;
 	pthread_mutex_unlock(&g_lock);
 }
 
@@ -509,94 +446,17 @@ static void usb_stop(Usb *u)
 	u->streaming = 0;
 }
 
-/* ── MI_RGN overlay ─────────────────────────────────────────────────────────────────────────────────────────── */
-static void rgn_off(Rgn *r)
-{
-	if (r->attached) {
-		uh_rgn_hide(UH_PIP_RGN_HANDLE);
-		r->attached = 0;
-	}
-	memset(&r->rect, 0, sizeof(r->rect));
-}
-
-static void rgn_deinit(Rgn *r)
-{
-	rgn_off(r);
-	if (r->acquired) {
-		uh_rgn_release();
-		r->acquired = 0;
-	}
-}
-
-/* The overlay at rect (created again only when it moved or changed size). */
-static int rgn_set(Rgn *r, UhRect rect)
-{
-	if (r->attached && !memcmp(&r->rect, &rect, sizeof(rect)))
-		return 0;
-	rgn_off(r);
-	if (!r->acquired) {
-		if (uh_rgn_acquire() != 0)
-			return -1;
-		r->acquired = 1;
-	}
-	if (uh_rgn_show(UH_PIP_RGN_HANDLE, rect.x, rect.y, rect.w, rect.h, UH_RGN_ARGB1555) != 0)
-		return -1;
-	r->attached = 1;
-	r->rect = rect;
-	fprintf(stderr, "[uh_pip] overlay %ux%u at %u,%u\n", rect.w, rect.h, rect.x, rect.y);
-	return 0;
-}
-
-/* ── Composition ────────────────────────────────────────────────────────────────────────────────────────────── */
-/* The USB picture's `crop` (its black bands cut off) scaled into r. */
-static void draw_usb(const Usb *u, const uint8_t *src, UhRect crop, uint8_t *dst, uint32_t dstride, UhRect r)
-{
-	uint8_t *at = dst + (size_t)r.y * dstride + (size_t)r.x * 2;
-	if (u->fourcc == V4L2_PIX_FMT_NV12) {
-		const uint8_t *uv = src + (size_t)u->stride * u->h;
-		uh_pip_nv12_to_argb1555(src + (size_t)crop.y * u->stride + crop.x,
-			uv + (size_t)(crop.y / 2) * u->stride + crop.x, crop.w, crop.h, u->stride, u->stride, at, dstride,
-			r.w, r.h);
-	} else {
-		uh_pip_yuyv_to_argb1555(src + (size_t)crop.y * u->stride + (size_t)crop.x * 2, crop.w, crop.h, u->stride,
-			u->fourcc == V4L2_PIX_FMT_UYVY, at, dstride, r.w, r.h);
-	}
-}
-
-static UhRect inner(UhRect r)
-{
-	UhRect i = {r.x + UH_PIP_BORDER, r.y + UH_PIP_BORDER, r.w - 2 * UH_PIP_BORDER, r.h - 2 * UH_PIP_BORDER};
-	return i;
-}
-
-/* One composed picture into the overlay: the region is the picture itself, a light frame around it. */
-static void compose(Rgn *r, const Usb *u, const uint8_t *src, UhRect crop)
-{
-	struct { uint32_t stride; } cv;
-	UhRect all = {0, 0, r->rect.w, r->rect.h};
-	uint8_t *px;
-
-	if (uh_rgn_canvas(UH_PIP_RGN_HANDLE, &px, &cv.stride) != 0)
-		return;
-	draw_usb(u, src, crop, px, cv.stride, inner(all));
-	uh_pip_frame_argb1555(px, cv.stride, all, UH_PIP_BORDER, UH_PIP_FRAME);
-	uh_rgn_update(UH_PIP_RGN_HANDLE);
-}
-
 /* ── Worker ─────────────────────────────────────────────────────────────────────────────────────────────────── */
 static void *worker(void *arg)
 {
 	Usb u = { .fd = -1 };
-	Rgn rgn;
-	uint64_t next_scan = 0, last_compose = 0, fps_from = now_us(), cpu_us = 0, stream_retry = 0;
+	uint64_t next_scan = 0, fps_from = now_us(), cpu_us = 0, stream_retry = 0;
 	unsigned fps_count = 0, src_count = 0, since_crop = 0;
-	double fps = 0;
 	UhRect crop = {0, 0, 0, 0};
 	char used_for[10] = "";      /* the station's device choice the open device was found for */
 	uint32_t enc_w = 0, enc_h = 0; /* the own stream's encoder picture as opened */
 	(void)arg;
 
-	memset(&rgn, 0, sizeof(rgn));
 	while (g_run) {
 		UhPipSettings set;
 		uint64_t now = now_us();
@@ -631,26 +491,29 @@ static void *worker(void *arg)
 		/* the own stream's quality: the station's preset, the agent's link level, the device's own size */
 		UhUsbStream q;
 		uint32_t src_h = u.image_h ? u.image_h : u.h;
-		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP, no overlay */
+		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP */
 		uh_usb_stream_params(set.preset, set.level, u.w, src_h, u.fps, !raw_only && uh_thermal_can_scale(), &q);
 		uh_thermal_set_port_delta(set.pdelta);
-		/* held (the station is not flying): nothing read, encoded, sent or composed; the device stays chosen */
-		want = set.enabled && !set.hold && u.fd >= 0 && u.fourcc && !g_rgn_busy && (set.stream || !raw_only);
+		/* only as its own stream, only while the station asks for it; held (the station is not flying): nothing
+		 * read, encoded or sent, the device stays chosen */
+		want = set.stream && !set.hold && u.fd >= 0 && u.fourcc;
 		if (uh_thermal_is_open() && (q.w != enc_w || q.h != enc_h))
 			uh_thermal_close(); /* another preset's picture size: the encoder opens again */
-		/* The USB picture as its own stream (uh_thermal.h) while the station asks for it and the encoder is up;
-		 * else (an older station, the encoder refused) it is composed as before, by itself. */
-		if (!want || !set.stream || now < stream_retry) {
+		if (!want || now < stream_retry) {
 			if (uh_thermal_is_open())
 				uh_thermal_close();
-			if (!set.stream)
+			if (!set.stream) {
 				set_stream_error("");
+				stream_retry = 0;
+			}
 		} else if (!uh_thermal_is_open()) {
 			char e[24] = "";
 			uh_thermal_quality(q.kbps, q.fps, q.paused);
 			if (uh_thermal_open(u.w, src_h, q.w, q.h, u.fps ? u.fps : 25, e, sizeof(e)) != 0) {
-				fprintf(stderr, "[uh_pip] own stream not possible (%s): composed into the video\n", e);
-				set_stream_error(e);
+				/* not composed instead (removed): the station shows «не надсилає» with this reason */
+				fprintf(stderr, "[uh_pip] own stream not possible (%s): nothing sent, tried again in %u s\n",
+					e, UH_PIP_STREAM_RETRY_US / 1000000u);
+				set_stream_error(e[0] ? e : "encoder");
 				stream_retry = now + UH_PIP_STREAM_RETRY_US;
 			} else {
 				enc_w = q.w;
@@ -661,21 +524,15 @@ static void *worker(void *arg)
 		if (uh_thermal_is_open())
 			uh_thermal_quality(q.kbps, q.fps, q.paused);
 		int stream_on = want && uh_thermal_is_open();
-		__atomic_store_n(&g_port1_wanted, want && set.swap && !stream_on, __ATOMIC_RELAXED);
-		if ((!want || !u.streaming) && crop.w) {
+		if ((!stream_on || !u.streaming) && crop.w) {
 			crop = (UhRect){0, 0, 0, 0}; /* a new stream (maybe another grabber): its bands are found again */
 			set_crop(crop);
 		}
 		set_stream_on(stream_on);
-		if (!want) {
-			set_shown(0, (UhRect){0, 0, 0, 0});
-			uh_zone_usb_yield(0);
-			rgn_off(&rgn);
+		if (!stream_on) {
+			/* nothing to send: the USB camera is not read (no CPU, no heat), the device stays open */
 			usb_stop(&u);
-			set_active(0, 0);
-			set_error(g_rgn_busy ? "debug-osd"
-				: (u.fd < 0 ? "no-usb" : (!u.fourcc ? "format"
-				: (raw_only && !set.stream && !set.hold ? "pip-format" : ""))));
+			set_error(u.fd < 0 ? "no-usb" : (!u.fourcc ? "format" : (want ? "encoder" : "")));
 			usleep(200000);
 			continue;
 		}
@@ -683,37 +540,14 @@ static void *worker(void *arg)
 		if (!u.streaming && usb_start(&u) != 0) {
 			fprintf(stderr, "[uh_pip] USB camera does not stream: %s\n", strerror(errno));
 			set_error("usb-stream");
+			uh_thermal_close();
 			usb_close(&u);
 			usb_publish(NULL, NULL, 0, 0);
 			continue;
 		}
+		set_error("");
 		if (!u.crop_bands) /* not a grabber: its picture as it is (a thermal core's without its data rows) */
 			crop = (UhRect){0, 0, u.w, src_h};
-
-		if (stream_on) {
-			/* nothing drawn into the main video: no overlay, port1 free for the zone */
-			set_shown(0, (UhRect){0, 0, 0, 0});
-			uh_zone_usb_yield(0);
-			rgn_off(&rgn);
-			set_error("");
-		}
-		/* where things go: the small picture has the USB picture's own aspect, black bands cut off */
-		uint32_t aw, ah;
-		uh_pip_display_aspect(u.w, u.h, crop, &aw, &ah);
-		UhRect small = uh_pip_small_rect(g_fw, g_fh, (uint32_t)set.size, aw, ah, set.corner);
-		UhRect region = set.swap ? uh_pip_full_rect(g_fw, g_fh, aw, ah) : small;
-		const char *err = NULL;
-		if (!stream_on && rgn_set(&rgn, region) != 0) {
-			/* the USB picture first: the zone gives its overlay up and this is tried again */
-			if (uh_zone_active())
-				uh_zone_usb_yield(1);
-			err = "overlay";
-			set_error(err);
-			set_active(0, 0);
-			usleep(500000);
-			continue;
-		}
-		set_error(err ? err : "");
 
 		/* a picture from the USB camera */
 		{
@@ -731,15 +565,16 @@ static void *worker(void *arg)
 				if (errno == EAGAIN)
 					continue;
 				fprintf(stderr, "[uh_pip] USB camera: %s\n", strerror(errno));
-				rgn_off(&rgn);
+				uh_thermal_close();
 				usb_close(&u);
 				usb_publish(NULL, NULL, 0, 0);
-				set_active(0, 0);
+				set_stream_on(0);
 				continue;
 			}
 			now = now_us();
 			src_count++;
-			/* the grabber's black bands: looked for at once and then about once a second */
+			/* the grabber's black bands: looked for at once and then about once a second; the own stream sends
+			 * the picture part only */
 			if (u.crop_bands && b.index < (uint32_t)u.nbufs && (!crop.w || ++since_crop >= 25)) {
 				const uint8_t *f = (const uint8_t *)u.mem[b.index];
 				UhRect seen = u.fourcc == V4L2_PIX_FMT_NV12 ? uh_pip_nv12_active(f, u.w, u.h, u.stride)
@@ -753,43 +588,26 @@ static void *worker(void *arg)
 					set_crop(crop);
 				}
 			}
-			if (stream_on && b.index < (uint32_t)u.nbufs) {
+			if (b.index < (uint32_t)u.nbufs) { /* crop w = 0 (not known yet): the whole picture */
 				/* the pictures the preset and the link want into the encoder (DIVP, or one CPU move) */
 				uint64_t cpu = thread_cpu_us();
 				if (uh_thermal_push((const uint8_t *)u.mem[b.index], u.stride, u.fourcc, now, crop.x,
 					crop.y, crop.w, crop.h) == 0)
 					fps_count++;
 				cpu_us += thread_cpu_us() - cpu;
-			} else
-			/* a 2-ms slack: a 25-fps source jitters around its 40 ms and must never skip a picture for it */
-			if (!stream_on && b.index < (uint32_t)u.nbufs &&
-			    now - last_compose + 2000u >= 1000000u / (set.swap ? UH_PIP_FPS_SWAP : UH_PIP_FPS)) {
-				uint64_t cpu = thread_cpu_us();
-				last_compose = now;
-				compose(&rgn, &u, (const uint8_t *)u.mem[b.index], crop.w ? crop
-					: (UhRect){0, 0, u.w, u.h});
-				cpu_us += thread_cpu_us() - cpu;
-				set_shown(!set.swap, small);
-				fps_count++;
 			}
 			(void)xioctl(u.fd, VIDIOC_QBUF, &b);
 		}
 		if (now - fps_from >= 2000000u) {
-			fps = fps_count * 1e6 / (double)(now - fps_from);
 			set_rates(src_count * 1e6 / (double)(now - fps_from), fps_count ? cpu_us / 1000.0 / fps_count : 0);
 			fps_from = now;
 			fps_count = src_count = 0;
 			cpu_us = 0;
 		}
-		/* «active» = composed into the main video (the agent holds the main video at 30 fps only then) */
-		set_active(!stream_on, fps);
 	}
 	uh_thermal_close();
-	rgn_deinit(&rgn);
 	usb_close(&u);
-	set_active(0, 0);
-	set_shown(0, (UhRect){0, 0, 0, 0});
-	__atomic_store_n(&g_port1_wanted, 0, __ATOMIC_RELAXED);
+	set_stream_on(0);
 	return NULL;
 }
 
@@ -826,7 +644,7 @@ static int handle_pip(int fd, const HttpRequest *req, void *ctx)
 	return httpd_send_json(fd, 200, json);
 }
 
-void uh_pip_start(uint32_t frame_w, uint32_t frame_h, int rgn_busy)
+void uh_pip_start(void)
 {
 	pthread_mutex_lock(&g_lock);
 	if (!g_loaded) {
@@ -843,9 +661,6 @@ void uh_pip_start(uint32_t frame_w, uint32_t frame_h, int rgn_busy)
 	}
 	if (g_worker_started)
 		return;
-	g_fw = frame_w;
-	g_fh = frame_h;
-	g_rgn_busy = rgn_busy;
 	g_run = 1;
 	if (pthread_create(&g_worker, NULL, worker, NULL) == 0)
 		g_worker_started = 1;

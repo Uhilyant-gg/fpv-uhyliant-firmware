@@ -239,13 +239,13 @@ int uh_zone_status_json(char *buf, size_t n, const UhZoneStatus *st)
 		snprintf(pt, sizeof(pt), "null");
 	len = snprintf(buf, n,
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"zoom\":%d,\"place\":\"%s\",\"wx\":%d,\"wy\":%d,"
-		"\"roi\":%d,\"active\":%s,\"target\":%s,\"usb\":%s,\"fps\":%.1f,\"cpu\":%.1f,"
+		"\"roi\":%d,\"active\":%s,\"target\":%s,\"fps\":%.1f,\"cpu\":%.1f,"
 		"\"win\":[%u,%u,%u,%u],\"frame\":[%u,%u],\"in\":[%u,%u],\"native\":%d,\"zoomNow\":%d,"
 		"\"crop\":[%u,%u,%u,%u],\"pics\":%u,\"picErr\":%u,\"fmt\":\"%s\",\"roiOn\":%s,\"pt\":%s,\"error\":\"%s\","
 		"\"trk\":{\"s\":%d,\"x\":%d,\"y\":%d,\"q\":%d,\"cpu\":%.1f,\"fps\":%.1f,\"m\":\"%s\",\"e\":\"%s\"}}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size, st->set.zoom,
 		uh_zone_place_name(st->set.place), st->set.wx, st->set.wy, st->set.roi, st->active ? "true" : "false",
-		st->target ? "true" : "false", st->usb_shown ? "true" : "false", st->fps, st->cpu, st->win.x, st->win.y,
+		st->target ? "true" : "false", st->fps, st->cpu, st->win.x, st->win.y,
 		st->win.w, st->win.h, st->frame_w, st->frame_h, st->in_w, st->in_h, st->native, st->zoom_now, st->crop.x,
 		st->crop.y, st->crop.w, st->crop.h, st->pics, st->pic_err, fmt,
 		st->roi_on ? "true" : "false", pt, error, st->trk, st->trk_x, st->trk_y, st->trk_q, st->trk_cpu, st->trk_fps,
