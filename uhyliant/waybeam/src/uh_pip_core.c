@@ -12,6 +12,7 @@ void uh_pip_defaults(UhPipSettings *s)
 	s->enabled = 1;
 	s->swap = 0;
 	s->size = UH_PIP_SIZE_DEFAULT;
+	s->corner = UH_PIP_CORNER_DEFAULT;
 }
 
 void uh_pip_sanitize(UhPipSettings *s)
@@ -22,6 +23,23 @@ void uh_pip_sanitize(UhPipSettings *s)
 		s->size = UH_PIP_SIZE_MIN;
 	if (s->size > UH_PIP_SIZE_MAX)
 		s->size = UH_PIP_SIZE_MAX;
+	if (s->corner < UH_PIP_TL || s->corner > UH_PIP_BR)
+		s->corner = UH_PIP_CORNER_DEFAULT;
+}
+
+static const char *const corner_names[] = {"tl", "tr", "bl", "br"};
+
+int uh_pip_corner_parse(const char *v)
+{
+	for (int i = 0; i < 4; i++)
+		if (v && !strcmp(v, corner_names[i]))
+			return i;
+	return -1;
+}
+
+const char *uh_pip_corner_name(int corner)
+{
+	return corner >= UH_PIP_TL && corner <= UH_PIP_BR ? corner_names[corner] : corner_names[UH_PIP_CORNER_DEFAULT];
 }
 
 static uint32_t align_down(uint32_t v, uint32_t a)
@@ -29,10 +47,10 @@ static uint32_t align_down(uint32_t v, uint32_t a)
 	return v - v % a;
 }
 
-UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h)
+UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h,
+	int corner)
 {
 	UhRect r = {0, 0, 0, 0};
-	uint32_t margin_x, margin_y;
 
 	if (!frame_w || !frame_h)
 		return r;
@@ -52,12 +70,9 @@ UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, 
 		r.h = align_down(frame_h / 2, UH_PIP_ALIGN_Y);
 		r.w = align_down((uint32_t)((uint64_t)r.h * src_w / src_h), UH_PIP_ALIGN_X);
 	}
-	margin_x = align_down(frame_w * 2 / 100, UH_PIP_ALIGN_X);
-	if (margin_x < UH_PIP_ALIGN_X)
-		margin_x = UH_PIP_ALIGN_X;
-	margin_y = align_down(frame_h * 3 / 100, UH_PIP_ALIGN_Y);
-	r.x = frame_w > r.w + margin_x ? align_down(frame_w - r.w - margin_x, UH_PIP_ALIGN_X) : 0;
-	r.y = margin_y;
+	/* flush in its corner, no gap to the frame's edges (owner 2026-12-16: «відстань від верху і правого краю») */
+	r.x = (corner == UH_PIP_TL || corner == UH_PIP_BL) ? 0 : align_down(frame_w - r.w, UH_PIP_ALIGN_X);
+	r.y = (corner == UH_PIP_BL || corner == UH_PIP_BR) ? align_down(frame_h - r.h, UH_PIP_ALIGN_Y) : 0;
 	return r;
 }
 
@@ -75,6 +90,17 @@ UhRect uh_pip_fit_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint3
 		r.h = align_down((uint32_t)((uint64_t)frame_w * src_h / src_w), UH_PIP_ALIGN_Y);
 		r.y = align_down((frame_h - r.h) / 2, UH_PIP_ALIGN_Y);
 	}
+	return r;
+}
+
+UhRect uh_pip_full_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint32_t src_h)
+{
+	UhRect r = uh_pip_fit_rect(frame_w * UH_PIP_FULL_PCT / 100, frame_h * UH_PIP_FULL_PCT / 100, src_w, src_h);
+
+	r.w = align_down(r.w, UH_PIP_ALIGN_X);
+	r.h = align_down(r.h, UH_PIP_ALIGN_Y);
+	r.x = frame_w > r.w ? align_down((frame_w - r.w) / 2, UH_PIP_ALIGN_X) : 0;
+	r.y = frame_h > r.h ? align_down((frame_h - r.h) / 2, UH_PIP_ALIGN_Y) : 0;
 	return r;
 }
 
@@ -135,12 +161,19 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				return -1;
 			}
 			next.size = (int)v;
+		} else if (!strcmp(key, "corner")) {
+			int c = uh_pip_corner_parse(val);
+			if (c < 0) {
+				snprintf(err, errlen, "corner must be tl, tr, bl or br");
+				return -1;
+			}
+			next.corner = c;
 		} else {
 			snprintf(err, errlen, "unknown key %.20s", key);
 			return -1;
 		}
 	}
-	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size)
+	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size && next.corner == s->corner)
 		return 0;
 	*s = next;
 	return 1;
@@ -175,7 +208,8 @@ int uh_pip_settings_save(const char *path, const UhPipSettings *s)
 	f = fopen(tmp, "w");
 	if (!f)
 		return -1;
-	fprintf(f, "enabled=%d\nswap=%d\nsize=%d\n", s->enabled, s->swap, s->size);
+	fprintf(f, "enabled=%d\nswap=%d\nsize=%d\ncorner=%s\n", s->enabled, s->swap, s->size,
+		uh_pip_corner_name(s->corner));
 	if (fclose(f) != 0)
 		return -1;
 	return rename(tmp, path);
@@ -201,12 +235,13 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 	json_safe(fmt, sizeof(fmt), st->usb.format);
 	json_safe(error, sizeof(error), st->error);
 	len = snprintf(buf, n,
-		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,"
+		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"corner\":\"%s\","
 		"\"usb\":{\"present\":%s,\"supported\":%s,\"name\":\"%s\",\"format\":\"%s\","
 		"\"width\":%u,\"height\":%u,\"fps\":%u},"
 		"\"active\":%s,\"fps\":%.1f,\"srcFps\":%.1f,\"ms\":%.1f,"
 		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\"}",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
+		uh_pip_corner_name(st->set.corner),
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps,
 		st->active ? "true" : "false", st->fps, st->src_fps, st->ms, st->crop.x, st->crop.y,
@@ -329,6 +364,11 @@ void uh_pip_yuyv_to_argb1555(const uint8_t *src, uint32_t sw, uint32_t sh, uint3
 		const uint8_t *row = g_srow;
 		uint16_t *out = g_drow;
 		uint32_t last = UINT32_MAX;
+		if (j && m.ymap[j] == m.ymap[j - 1]) {
+			/* enlarged (the whole frame): the same source row again — the picture row is already made */
+			memcpy(dst + (size_t)j * dstride, g_drow, (size_t)dw * 2);
+			continue;
+		}
 		memcpy(g_srow, src + (size_t)m.ymap[j] * sstride, (size_t)sw * 2);
 		int32_t rv = 0, gc = 0, bu = 0;
 		for (uint32_t i = 0; i < dw; i++) {
@@ -361,6 +401,10 @@ void uh_pip_nv12_to_argb1555(const uint8_t *y, const uint8_t *uv, uint32_t sw, u
 	for (uint32_t j = 0; j < dh; j++) {
 		const uint8_t *yrow = g_srow, *uvrow = g_srow + UH_PIP_MAX_DIM;
 		uint16_t *out = g_drow;
+		if (j && m.ymap[j] == m.ymap[j - 1]) {
+			memcpy(dst + (size_t)j * dstride, g_drow, (size_t)dw * 2);
+			continue;
+		}
 		memcpy(g_srow, y + (size_t)m.ymap[j] * ystride, sw);
 		memcpy(g_srow + UH_PIP_MAX_DIM, uv + (size_t)(m.ymap[j] / 2) * uvstride, sw);
 		for (uint32_t i = 0; i < dw; i++) {

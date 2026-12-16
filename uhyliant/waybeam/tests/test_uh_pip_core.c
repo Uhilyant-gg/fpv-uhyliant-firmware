@@ -10,22 +10,35 @@ static int failures;
 
 static void test_small_rect(void)
 {
-	UhRect r = uh_pip_small_rect(1280, 720, 30, 640, 480);
+	UhRect r = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_TR);
 	CHECK(r.w == 384);            /* 30 % of 1280 */
 	CHECK(r.h == 288);            /* 4:3 */
 	CHECK(r.w % UH_PIP_ALIGN_X == 0 && r.x % UH_PIP_ALIGN_X == 0);
 	CHECK(r.h % UH_PIP_ALIGN_Y == 0 && r.y % UH_PIP_ALIGN_Y == 0);
-	CHECK(r.x + r.w <= 1280 && r.x + r.w >= 1280 - 48);  /* the right edge, with a small margin */
-	CHECK(r.y > 0 && r.y < 40);                          /* the top */
+	CHECK(r.x + r.w == 1280 && r.y == 0);  /* flush in the top-right corner, no gap */
 	/* the biggest size never takes more than half the height */
-	r = uh_pip_small_rect(1280, 720, 50, 640, 480);
+	r = uh_pip_small_rect(1280, 720, 50, 640, 480, UH_PIP_TR);
 	CHECK(r.h <= 360 && r.w % 16 == 0);
 	/* out-of-range size is clamped, unknown source aspect = 4:3 */
-	r = uh_pip_small_rect(1280, 720, 5, 0, 0);
+	r = uh_pip_small_rect(1280, 720, 5, 0, 0, UH_PIP_TR);
 	CHECK(r.w == 192 && r.h == 144);
 	/* 16:9 main camera into the small window (swap) */
-	r = uh_pip_small_rect(1280, 720, 25, 1280, 720);
+	r = uh_pip_small_rect(1280, 720, 25, 1280, 720, UH_PIP_TR);
 	CHECK(r.w == 320 && r.h == 180);
+	/* the four corners: same size, flush with their edges (a margin), aligned */
+	{
+		UhRect tr = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_TR);
+		UhRect tl = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_TL);
+		UhRect bl = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_BL);
+		UhRect br = uh_pip_small_rect(1280, 720, 30, 640, 480, UH_PIP_BR);
+		CHECK(tl.w == tr.w && bl.h == tr.h && br.w == tr.w);
+		CHECK(tl.x == 0 && tl.y == 0 && tr.y == 0 && bl.x == 0 && br.x + br.w == 1280);
+		CHECK(bl.y == br.y && bl.y + bl.h == 720);
+		CHECK(tl.x % UH_PIP_ALIGN_X == 0 && bl.y % UH_PIP_ALIGN_Y == 0);
+		/* an unknown corner = top-right */
+		UhRect odd = uh_pip_small_rect(1280, 720, 30, 640, 480, 9);
+		CHECK(odd.x == tr.x && odd.y == tr.y);
+	}
 }
 
 static void test_fit_rect(void)
@@ -34,6 +47,16 @@ static void test_fit_rect(void)
 	CHECK(r.h == 720 && r.w == 960 && r.x == 160 && r.y == 0);
 	r = uh_pip_fit_rect(1280, 720, 1920, 1080);
 	CHECK(r.x == 0 && r.y == 0 && r.w == 1280 && r.h == 720);
+}
+
+static void test_full_rect(void)
+{
+	/* the PAL thermal picture (16:15 pixels, 672x529 seen): 864x648 in the middle of 1280x720 (E3822A shows it) */
+	UhRect r = uh_pip_full_rect(1280, 720, 4, 3);
+	CHECK(r.w == 864 && r.h == 648 && r.x == 208 && r.y == 36);
+	CHECK(r.w * r.h * 2 < 960 * 720 * 2);  /* 960x720 was not shown */
+	r = uh_pip_full_rect(1280, 720, 16, 9);
+	CHECK(r.w <= 1152 && r.h <= 648 && r.x % UH_PIP_ALIGN_X == 0 && r.y % UH_PIP_ALIGN_Y == 0);
 }
 
 static void test_query(void)
@@ -52,16 +75,30 @@ static void test_query(void)
 	CHECK(uh_pip_apply_query("enabled=1&bogus=1", &s, err, sizeof(err)) == -1 && s.enabled == 0);
 	CHECK(uh_pip_apply_query("enabled", &s, err, sizeof(err)) == -1);
 	CHECK(uh_pip_apply_query("size=3x", &s, err, sizeof(err)) == -1);
+	CHECK(s.corner == UH_PIP_TR);
+	CHECK(uh_pip_apply_query("corner=tr", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("corner=bl", &s, err, sizeof(err)) == 1 && s.corner == UH_PIP_BL);
+	CHECK(uh_pip_apply_query("corner=middle", &s, err, sizeof(err)) == -1 && s.corner == UH_PIP_BL && strstr(err, "corner"));
+	CHECK(uh_pip_corner_parse("tl") == UH_PIP_TL && uh_pip_corner_parse("br") == UH_PIP_BR && uh_pip_corner_parse("") == -1);
+	CHECK(!strcmp(uh_pip_corner_name(UH_PIP_BR), "br") && !strcmp(uh_pip_corner_name(7), "tr"));
 }
 
 static void test_settings_file(void)
 {
 	const char *path = "/tmp/uhpip-test.conf";
-	UhPipSettings a = {0, 1, 45}, b;
+	UhPipSettings a = {0, 1, 45, UH_PIP_BL}, b;
 	CHECK(uh_pip_settings_save(path, &a) == 0);
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == 0);
-	CHECK(b.enabled == 0 && b.swap == 1 && b.size == 45);
+	CHECK(b.enabled == 0 && b.swap == 1 && b.size == 45 && b.corner == UH_PIP_BL);
+	/* an older file without corner: top-right */
+	{
+		FILE *f = fopen(path, "w");
+		fputs("enabled=1\nswap=0\nsize=40\n", f);
+		fclose(f);
+		uh_pip_defaults(&b);
+		CHECK(uh_pip_settings_load(path, &b) == 0 && b.size == 40 && b.corner == UH_PIP_TR);
+	}
 	remove(path);
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == -1 && b.enabled == 1);
@@ -87,6 +124,7 @@ static void test_status_json(void)
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
 	CHECK(strstr(buf, "\"name\":\"USB  Cam  x\"") != NULL);
 	CHECK(strstr(buf, "\"fps\":15.0,") != NULL);
+	CHECK(strstr(buf, "\"size\":30,\"corner\":\"tr\",") != NULL);
 	st.src_fps = 25.04; st.ms = 7.26;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0);
 	CHECK(strstr(buf, "\"srcFps\":25.0,\"ms\":7.3,") != NULL);
@@ -273,6 +311,7 @@ int main(void)
 {
 	test_small_rect();
 	test_fit_rect();
+	test_full_rect();
 	test_query();
 	test_settings_file();
 	test_status_json();

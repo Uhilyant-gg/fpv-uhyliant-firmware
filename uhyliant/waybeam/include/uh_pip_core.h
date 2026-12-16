@@ -5,7 +5,8 @@
  * FPV Uhyliant picture-in-picture: the parts without hardware (host-tested in our CI).
  *
  * One video stream composed on the camera (owner, 2026-12-07): the main camera plus a USB (UVC) camera, the small
- * picture in the top-right corner. The station switches it on/off, swaps the two and sets the small picture's size.
+ * picture in a corner (top-right by default). The station switches it on/off, swaps the two («тепловізор на весь
+ * екран»), sets the small picture's size and its corner (owner 2026-12-16, E3822A's thermal core).
  */
 
 #include <stddef.h>
@@ -18,10 +19,15 @@
 #define UH_PIP_ALIGN_Y 2
 #define UH_PIP_BORDER 2        /* px of a light frame around the small picture */
 
+/* The small picture's corner. */
+enum { UH_PIP_TL = 0, UH_PIP_TR = 1, UH_PIP_BL = 2, UH_PIP_BR = 3 };
+#define UH_PIP_CORNER_DEFAULT UH_PIP_TR
+
 typedef struct {
 	int enabled; /* the small picture is shown (when a USB camera is there) */
 	int swap;    /* 1 = the USB camera is the big picture, the main camera the small one */
 	int size;    /* the small picture's width in % of the frame (UH_PIP_SIZE_MIN..MAX) */
+	int corner;  /* UH_PIP_TL / TR / BL / BR: where the small picture sits (the main camera's too when swapped) */
 } UhPipSettings;
 
 typedef struct {
@@ -51,17 +57,25 @@ void uh_pip_defaults(UhPipSettings *s);
 /* Clamp to the allowed values. */
 void uh_pip_sanitize(UhPipSettings *s);
 
-/* The small picture's place: top-right corner with a margin, width = size % of the frame, height by the source's
- * aspect (src_w:src_h), aligned for MI_RGN, never more than half the frame high. */
-UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h);
-/* The biggest rect of the source's aspect centred in the frame (the USB camera as the big picture). */
+/* The small picture's place: flush in `corner` (no gap to the edges), width = size % of the frame, height by the source's aspect
+ * (src_w:src_h), aligned for MI_RGN, never more than half the frame high. */
+UhRect uh_pip_small_rect(uint32_t frame_w, uint32_t frame_h, uint32_t size_pct, uint32_t src_w, uint32_t src_h,
+	int corner);
+/* "tl", "tr", "bl", "br" ↔ UH_PIP_TL...; -1 / "tr" for anything else. */
+int uh_pip_corner_parse(const char *v);
+const char *uh_pip_corner_name(int corner);
+/* «Тепловізор на весь екран»: the source's aspect, UH_PIP_FULL_PCT of the frame at most, centred, aligned for MI_RGN
+ * (a whole-frame overlay is not shown on the SSC30KQ: E3822A, 2026-12-16). */
+#define UH_PIP_FULL_PCT 90
+UhRect uh_pip_full_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint32_t src_h);
+/* The biggest rect of the source's aspect centred in the frame. */
 UhRect uh_pip_fit_rect(uint32_t frame_w, uint32_t frame_h, uint32_t src_w, uint32_t src_h);
 
-/* "enabled=1&swap=0&size=30" (any subset, any order) onto *s. Returns 1 when something changed, 0 when not,
+/* "enabled=1&swap=0&size=30&corner=tr" (any subset, any order) onto *s. Returns 1 when something changed, 0 when not,
  * -1 on a bad key or value (err says which; *s unchanged then). */
 int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t errlen);
 
-/* /etc/uhpip.conf: "enabled=1\nswap=0\nsize=30\n". load: 0 when read (missing keys keep defaults), -1 none. */
+/* /etc/uhpip.conf: "enabled=1\nswap=0\nsize=30\ncorner=tr\n" (an older file without corner: top-right). load: 0 when read (missing keys keep defaults), -1 none. */
 int uh_pip_settings_load(const char *path, UhPipSettings *s);
 int uh_pip_settings_save(const char *path, const UhPipSettings *s);
 
