@@ -62,6 +62,10 @@ want = {
     ("audio", "sampleRate"): 48000,
     ("audio", "channels"): 1,
     ("audio", "mute"): False,
+    # Waybeam's audio.volume is the microphone's digital gain (−60 + volume × 0,9 dB): its 80 = +12 dB put E3822A's
+    # steady hiss at −19 dBFS and left no room for 12S motors (2.1.31, owner: «дуже фонить»). 67 = 0 dB; the station
+    # takes the hiss out itself (camera_audio.NoiseCleaner: SigmaStar's VQE needs libAPC_LINUX.so, not in OpenIPC).
+    ("audio", "volume"): 67,
     ("outgoing", "audioPort"): 0,
     ("outgoing", "connectedUdp"): False,
     ("outgoing", "maxPayloadSize"): 1360,

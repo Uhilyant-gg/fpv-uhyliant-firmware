@@ -41,6 +41,7 @@ static void test_query(void)
 	CHECK(s.preset == UH_USB_PRESET_AUTO && s.level == UH_USB_LEVEL_TOP && s.pdelta == 1 && !s.dev[0]);
 	CHECK(uh_pip_apply_query("preset=max", &s, err, sizeof(err)) == 1 && s.preset == UH_USB_PRESET_MAX);
 	CHECK(uh_pip_apply_query("preset=x", &s, err, sizeof(err)) == -1 && strstr(err, "preset"));
+	CHECK(uh_pip_apply_query("preset=k600", &s, err, sizeof(err)) == 1 && s.preset == UH_USB_PRESET_LADDER + 2);
 	CHECK(uh_pip_apply_query("dev=534d:2109", &s, err, sizeof(err)) == 1 && !strcmp(s.dev, "534d:2109"));
 	CHECK(uh_pip_apply_query("dev=534d2109", &s, err, sizeof(err)) == -1 && strstr(err, "dev"));
 	CHECK(uh_pip_apply_query("dev=", &s, err, sizeof(err)) == 1 && !s.dev[0]);
@@ -148,7 +149,7 @@ static void test_status_json(void)
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400);
 	CHECK(strstr(buf, "\"devices\":[{\"id\":\"ffff:ffff\"") != NULL && strstr(buf, "\"kind\":\"thermal\"") != NULL);
 	CHECK(strstr(buf, "\"kind\":\"grabber\",\"id\":\"ffff:ffff\"") != NULL);
-	CHECK(strstr(buf, "\"preset\":\"auto\",\"dev\":\"ffff:ffff\",\"level\":3,\"hold\":false") != NULL);
+	CHECK(strstr(buf, "\"preset\":\"auto\",\"ladder\":true,\"dev\":\"ffff:ffff\",\"level\":3,\"hold\":false") != NULL);
 	st.set.hold = 1;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400 && strstr(buf, "\"hold\":true"));
 	CHECK(buf[strlen(buf) - 1] == '}' && buf[strlen(buf) - 2] == ']');

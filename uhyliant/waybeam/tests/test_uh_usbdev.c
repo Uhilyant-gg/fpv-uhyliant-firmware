@@ -148,16 +148,45 @@ static void test_auto_yields_first(void)
 	uh_usb_stream_params(UH_USB_PRESET_AUTO, 2, 720, 576, 25, 1, &s); /* first the bitrate */
 	assert(!s.paused && s.fps == 25 && s.w == 720);
 	k2 = s.kbps;
-	uh_usb_stream_params(UH_USB_PRESET_AUTO, 1, 720, 576, 25, 1, &s); /* then the frames */
-	assert(!s.paused && s.fps == 10 && s.w == 720);
+	uh_usb_stream_params(UH_USB_PRESET_AUTO, 1, 720, 576, 25, 1, &s); /* then a smaller picture, frames kept */
+	assert(!s.paused && s.fps == 25 && s.w == 352 && s.h == 288);
 	k1 = s.kbps;
-	assert(k3 == 400 && k2 == 200 && k1 == 150);
+	assert(k3 == 400 && k2 == 200 && k1 == 100);
+	/* a thermal core's 9 frames stay 9; no scaler: the frames still stay (owner: smooth over sharp) */
+	uh_usb_stream_params(UH_USB_PRESET_AUTO, 1, 720, 576, 25, 0, &s);
+	assert(s.fps == 25 && s.w == 720);
 	uh_usb_stream_params(UH_USB_PRESET_AUTO, 0, 720, 576, 25, 1, &s); /* then a pause */
 	assert(s.paused);
 	/* a preset chosen by hand stays, paused only on a very bad link */
 	uh_usb_stream_params(UH_USB_PRESET_MAX, 1, 720, 576, 25, 1, &s);
 	assert(!s.paused && s.kbps == 1000);
 	uh_usb_stream_params(UH_USB_PRESET_MAX, 0, 720, 576, 25, 1, &s);
+	assert(s.paused);
+}
+
+static void test_ladder(void)
+{
+	UhUsbStream s;
+	/* the station's ladder: the bitrate as it is, this device's frames, the picture halved below 0,6 Mbit/s */
+	assert(uh_usb_preset_parse("k1200") == UH_USB_PRESET_LADDER + 3 && uh_usb_preset_parse("k1000") == -1);
+	assert(!strcmp(uh_usb_preset_name(UH_USB_PRESET_LADDER), "k100"));
+	assert(!strcmp(uh_usb_preset_name(UH_USB_PRESET_LAST), "k6144"));
+	assert(uh_usb_preset_parse(uh_usb_preset_name(UH_USB_PRESET_LAST)) == UH_USB_PRESET_LAST);
+	uh_usb_stream_params(uh_usb_preset_parse("k100"), 3, 720, 576, 25, 1, &s);
+	assert(s.kbps == 100 && s.fps == 15 && s.w == 352 && s.h == 288 && !s.paused);
+	uh_usb_stream_params(uh_usb_preset_parse("k300"), 3, 720, 576, 25, 1, &s);
+	assert(s.kbps == 300 && s.fps == 25 && s.w == 352);
+	uh_usb_stream_params(uh_usb_preset_parse("k600"), 3, 720, 576, 25, 1, &s);
+	assert(s.kbps == 600 && s.fps == 25 && s.w == 720 && s.h == 576);
+	uh_usb_stream_params(uh_usb_preset_parse("k6144"), 3, 720, 576, 25, 1, &s);
+	assert(s.kbps == 6144 && s.fps == 25 && s.w == 720);
+	/* a 256x192 thermal core at 9 frames: never halved, its own 9 */
+	uh_usb_stream_params(uh_usb_preset_parse("k100"), 3, 256, 192, 9, 1, &s);
+	assert(s.kbps == 100 && s.fps == 9 && s.w == 256 && s.h == 192);
+	/* by hand: the link level pauses it only at 0 */
+	uh_usb_stream_params(uh_usb_preset_parse("k2560"), 1, 720, 576, 25, 1, &s);
+	assert(!s.paused && s.kbps == 2560);
+	uh_usb_stream_params(uh_usb_preset_parse("k2560"), 0, 720, 576, 25, 1, &s);
 	assert(s.paused);
 }
 
@@ -197,6 +226,7 @@ int main(void)
 	test_webcam_and_unsupported();
 	test_presets();
 	test_auto_yields_first();
+	test_ladder();
 	test_y16();
 	puts("uh_usbdev: all passed");
 	return 0;

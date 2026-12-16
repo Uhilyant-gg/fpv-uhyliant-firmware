@@ -70,7 +70,15 @@ const char *uh_usb_kind_name(int kind);
 
 /* The second stream's quality. */
 enum { UH_USB_PRESET_AUTO = 0, UH_USB_PRESET_MIN = 1, UH_USB_PRESET_BAL = 2, UH_USB_PRESET_MAX = 3 };
-#define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 fewer frames, 0 paused */
+/* The station's ladder (owner 2026-12-16: the same steps for both cameras, «Авто · 0,1 · 0,3 · 0,6 · 1,2 · 2,5 · 4 ·
+ * 6 Мбіт/с»): a fixed bitrate each, the picture and the frames follow this device (uh_usb_stream_params). Named
+ * "k100"…"k6144" (kbit/s as the encoder counts them, 1024 bits); the station sends them only to a firmware that says
+ * "ladder":true. */
+#define UH_USB_PRESET_LADDER 4 /* the first ladder step */
+#define UH_USB_LADDER_STEPS 7
+#define UH_USB_PRESET_LAST (UH_USB_PRESET_LADDER + UH_USB_LADDER_STEPS - 1)
+extern const uint32_t UH_USB_LADDER_KBPS[UH_USB_LADDER_STEPS];
+#define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 a smaller picture, 0 paused */
 
 typedef struct {
 	int paused;          /* no pictures now (a very bad link); the encoder stays open */
@@ -83,7 +91,7 @@ typedef struct {
  * there (else the encoder takes the device's own size). */
 void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h, uint32_t src_fps, int can_scale,
 	UhUsbStream *out);
-/* "auto", "min", "bal", "max" ↔ UH_USB_PRESET_*; -1 for anything else. */
+/* "auto", "min", "bal", "max", "k100"…"k6144" ↔ UH_USB_PRESET_*; -1 for anything else. */
 int uh_usb_preset_parse(const char *v);
 const char *uh_usb_preset_name(int preset);
 

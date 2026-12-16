@@ -57,6 +57,7 @@ REQUIRED = [
 # leave to the station (set live).
 IMAGE_KEYS = [
     ".audio.enabled",
+    ".audio.volume",  # 0 dB: the hiss and motors fit (2.1.31, «дуже фонить»)
     ".snapshot.enabled",
     ".video0.resilience",
     ".video0.qpDelta",

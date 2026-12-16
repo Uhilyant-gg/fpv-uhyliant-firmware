@@ -23,7 +23,7 @@ void uh_pip_sanitize(UhPipSettings *s)
 {
 	s->stream = s->stream ? 1 : 0;
 	s->hold = s->hold ? 1 : 0;
-	if (s->preset < UH_USB_PRESET_AUTO || s->preset > UH_USB_PRESET_MAX)
+	if (s->preset < UH_USB_PRESET_AUTO || s->preset > UH_USB_PRESET_LAST)
 		s->preset = UH_USB_PRESET_AUTO;
 }
 
@@ -98,7 +98,7 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 		} else if (!strcmp(key, "preset")) {
 			int p = uh_usb_preset_parse(val);
 			if (p < 0) {
-				snprintf(err, errlen, "preset must be auto, min, bal or max");
+				snprintf(err, errlen, "preset must be auto, min, bal, max or a ladder step k100…k6144");
 				return -1;
 			}
 			next.preset = p;
@@ -204,7 +204,7 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\","
 		"\"stream\":{\"wanted\":%s,\"on\":%s,\"pt\":99,\"kbps\":%u,\"fps\":%.1f,\"kbpsReal\":%.0f,\"ms\":%.2f,"
 		"\"errors\":%u,\"error\":\"%s\",\"w\":%u,\"h\":%u,\"fpsSet\":%u,\"paused\":%s,\"pdelta\":%d},"
-		"\"preset\":\"%s\",\"dev\":\"%s\",\"level\":%d,\"hold\":%s,\"devices\":[",
+		"\"preset\":\"%s\",\"ladder\":true,\"dev\":\"%s\",\"level\":%d,\"hold\":%s,\"devices\":[",
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps, uh_usb_kind_name(st->usb.kind), st->usb.id,
 		st->src_fps, st->ms, st->crop.x, st->crop.y,
