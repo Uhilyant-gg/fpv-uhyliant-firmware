@@ -1,0 +1,95 @@
+#ifndef UH_USBDEV_H
+#define UH_USBDEV_H
+
+/*
+ * FPV Uhyliant: any USB video device as the camera's second stream (owner 2026-12-16: «в юсб може бути звичайна
+ * денна аналогова камера чи цифровий тепловізор»). The parts without hardware (host-tested in our CI):
+ *
+ *  - what the device is (uh_usb_classify): an analogue grabber (MacroSilicon / EasyCap: it cannot tell a thermal
+ *    core from a day camera), a digital USB thermal camera (InfiRay / Topdon / HIKMICRO / PureThermal type cores:
+ *    Y16 or YUYV at 160x120 … 640x512, sometimes the picture and its temperature rows stacked in one frame), or any
+ *    other UVC camera; by USB VID:PID first, then by what it offers;
+ *  - which of its formats is taken: raw pictures into the camera's hardware H.265 encoder (YUYV / NV12 / UYVY, then
+ *    Y16 / GREY made 8-bit with auto contrast). MJPEG / H.264 only: «не підтримується» with the reason (decoding them
+ *    on the camera's CPU would overload it, and sent as they are they need 5–10× the link of the H.265 stream);
+ *  - the second stream's quality (uh_usb_stream_params): the station's preset «Авто / Мінімум / Баланс / Максимум»
+ *    scaled to the device's own resolution, and the agent's link level (owner decision A: on a weak link the second
+ *    stream gives way FIRST: bitrate, then frames, then a pause; back by itself when the link recovers);
+ *  - Y16 → 8-bit luma with auto contrast (2 %…98 % of a sampled histogram, smoothed so it does not flicker).
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define UH_USB_FMT_MAX 8
+#define UH_USB_SIZE_MAX 12
+
+/* V4L2 fourccs (as <linux/videodev2.h>; repeated here so the host tests need no kernel headers). */
+#define UH_FCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define UH_FCC_YUYV UH_FCC('Y', 'U', 'Y', 'V')
+#define UH_FCC_UYVY UH_FCC('U', 'Y', 'V', 'Y')
+#define UH_FCC_NV12 UH_FCC('N', 'V', '1', '2')
+#define UH_FCC_Y16 UH_FCC('Y', '1', '6', ' ')
+#define UH_FCC_GREY UH_FCC('G', 'R', 'E', 'Y')
+#define UH_FCC_MJPG UH_FCC('M', 'J', 'P', 'G')
+#define UH_FCC_H264 UH_FCC('H', '2', '6', '4')
+
+typedef struct {
+	uint32_t w, h, fps; /* fps: the most this size gives (0 = not told) */
+} UhUsbSize;
+
+typedef struct {
+	uint32_t fourcc;
+	int nsizes;
+	UhUsbSize sizes[UH_USB_SIZE_MAX];
+} UhUsbFormat;
+
+typedef struct {
+	uint16_t vid, pid;  /* 0 = not known */
+	char card[33];      /* VIDIOC_QUERYCAP card */
+	int nformats;
+	UhUsbFormat formats[UH_USB_FMT_MAX];
+} UhUsbInfo;
+
+enum { UH_USB_GRABBER = 1, UH_USB_THERMAL = 2, UH_USB_CAMERA = 3 };
+
+typedef struct {
+	int kind;            /* UH_USB_GRABBER / THERMAL / CAMERA */
+	int supported;       /* a format we take */
+	char reason[16];     /* why not: "mjpeg", "h264", "format", "" */
+	uint32_t fourcc;     /* the chosen format */
+	uint32_t w, h, fps;  /* the chosen size (as the device sends it) and the frames asked for */
+	uint32_t image_h;    /* rows of the picture itself (stacked picture + temperature rows: less than h) */
+	int crop_bands;      /* analogue grabbers: their black bands are cut off */
+} UhUsbChoice;
+
+/* What the device is and which of its formats/sizes is taken. */
+void uh_usb_classify(const UhUsbInfo *in, UhUsbChoice *out);
+/* "grabber", "thermal", "camera" (the station names it in plain words). */
+const char *uh_usb_kind_name(int kind);
+
+/* The second stream's quality. */
+enum { UH_USB_PRESET_AUTO = 0, UH_USB_PRESET_MIN = 1, UH_USB_PRESET_BAL = 2, UH_USB_PRESET_MAX = 3 };
+#define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 fewer frames, 0 paused */
+
+typedef struct {
+	int paused;          /* no pictures now (a very bad link); the encoder stays open */
+	uint32_t w, h;       /* the encoder's picture (the device's own, halved for «Мінімум» when it is big) */
+	uint32_t fps;        /* pictures given to the encoder each second */
+	uint32_t kbps;       /* the stream's bitrate */
+} UhUsbStream;
+
+/* src_w x src_h at src_fps: the device's picture (black bands already cut off); can_scale: the hardware scaler is
+ * there (else the encoder takes the device's own size). */
+void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h, uint32_t src_fps, int can_scale,
+	UhUsbStream *out);
+/* "auto", "min", "bal", "max" ↔ UH_USB_PRESET_*; -1 for anything else. */
+int uh_usb_preset_parse(const char *v);
+const char *uh_usb_preset_name(int preset);
+
+/* Y16 (little endian, any bit depth) → 8-bit luma 16…235 with auto contrast. *lo / *hi carry the range between
+ * frames (start them at 0 / 0): they follow the picture smoothly. */
+void uh_usb_y16_to_y8(const uint16_t *src, uint32_t w, uint32_t h, uint32_t stride_px, uint8_t *dst,
+	uint32_t dstride, uint32_t *lo, uint32_t *hi);
+
+#endif /* UH_USBDEV_H */

@@ -13,11 +13,14 @@
 #include "rtp_packetizer.h"
 #include "star6e.h"
 #include "star6e_output.h"
+#include "uh_usbdev.h"
 
 #include <arm_neon.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <linux/videodev2.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,8 +33,6 @@
 int uh_star6e_venc_start(uint32_t w, uint32_t h, uint32_t kbps, uint32_t fps, uint32_t gop, MI_VENC_CHN *chn);
 void uh_star6e_venc_stop(MI_VENC_CHN chn);
 
-/* Test day: the encoder takes the grabber's YUYV as it is (no NV12 move at all) when this file exists. */
-#define UH_THERMAL_YUYV_FLAG "/etc/uhthermal-yuyv"
 
 /* ── MI_SYS input buffers (layout as Waybeam's star6e_framing_stab.c, verified on Star6E) ─────────────────── */
 typedef struct {
@@ -120,13 +121,20 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER; /* stats */
 static int g_open;
 static MI_VENC_CHN g_chn = UH_THERMAL_CHN;
 static MI_SYS_ChnPort_t g_port;
-static uint32_t g_w, g_h, g_fps, g_kbps;
-static int g_yuyv;
+static uint32_t g_w, g_h, g_fps, g_kbps;   /* the encoder's picture, frames and bitrate as opened/set */
+/* What the station's preset and the link want now (uh_thermal_quality): pictures a second, bitrate, a pause. */
+static uint32_t g_want_fps, g_want_kbps;
+static int g_paused, g_was_paused;
+static uint64_t g_last_push_us;
+static uint32_t g_y16_lo, g_y16_hi;          /* Y16 auto contrast, carried between pictures */
+/* Its own socket and port (never the main video's: an older station would take its packets for the video). */
+static int g_sock4 = -1, g_sock6 = -1;
+static volatile int g_pdelta = 1;
 static pthread_t g_sender;
 static volatile int g_send_run;
 static RtpPacketizerState g_rtp;
 static UhThermalStats g_stats;
-static uint64_t g_cnt_from, g_cnt_bytes, g_cnt_cpu_us, g_last_rate_us;
+static uint64_t g_cnt_from, g_cnt_bytes, g_cnt_cpu_us;
 static uint32_t g_cnt_frames, g_cnt_pushed;
 
 static uint64_t now_us(void)
@@ -152,7 +160,12 @@ void uh_thermal_set_output(const void *video_output, uint16_t max_payload)
 	pthread_mutex_unlock(&g_out_lock);
 }
 
-/* ── RTP out (the video's own socket and destination, as the microphone's Opus) ────────────────────────────── */
+void uh_thermal_set_port_delta(int delta)
+{
+	g_pdelta = delta ? delta : 1;
+}
+
+/* ── RTP out: its own socket, to the video's address at the video's port + g_pdelta ──────────────────────────── */
 typedef struct {
 	int fd;
 	struct sockaddr_storage dst;
@@ -180,7 +193,6 @@ static int target_now(Target *t, size_t *max_payload)
 				continue;
 			if (g_out->socket_handle < 0 || g_out->ring || g_out->frame_ring || g_out->dst_len == 0)
 				break;
-			t->fd = g_out->socket_handle;
 			memcpy(&t->dst, &g_out->dst, sizeof(t->dst));
 			t->dst_len = g_out->dst_len;
 			if (__atomic_load_n(&g_out->transport_gen, __ATOMIC_ACQUIRE) == gen)
@@ -189,7 +201,28 @@ static int target_now(Target *t, size_t *max_payload)
 	}
 	*max_payload = g_max_payload;
 	pthread_mutex_unlock(&g_out_lock);
-	return ok;
+	if (ok)
+		return ok;
+	/* the same address (LAN, IPv6, WireGuard, the station's public address: every path the video takes, switched
+	 * together with it), the next port: the station listens there for this stream only */
+	if (t->dst.ss_family == AF_INET) {
+		struct sockaddr_in *a = (struct sockaddr_in *)&t->dst;
+		a->sin_port = htons((uint16_t)(ntohs(a->sin_port) + g_pdelta));
+		if (g_sock4 < 0)
+			g_sock4 = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		t->fd = g_sock4;
+	} else if (t->dst.ss_family == AF_INET6) {
+		struct sockaddr_in6 a6;
+		memcpy(&a6, &t->dst, sizeof(a6));
+		a6.sin6_port = htons((uint16_t)(ntohs(a6.sin6_port) + g_pdelta));
+		memcpy(&t->dst, &a6, sizeof(a6));
+		if (g_sock6 < 0)
+			g_sock6 = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		t->fd = g_sock6;
+	} else {
+		return -1;
+	}
+	return t->fd >= 0 ? 0 : -1;
 }
 
 /* Test day: the stream as it is encoded into /tmp/uhthermal.h265 (Annex B, ≤ 2 MB) while /tmp/uhthermal-dump exists. */
@@ -329,52 +362,45 @@ static int syms(void)
 	return g_in_get && g_in_put ? 0 : -1;
 }
 
-/* The main video's bitrate now (kbit/s), 0 = unknown. */
-static uint32_t main_kbps(void)
+/* The bitrate the encoder is given: the wanted one, more when fewer pictures than it was opened for come (CBR
+ * spreads its bits over the pictures it expects). */
+static uint32_t enc_kbps(void)
 {
-	MI_VENC_ChnAttr_t attr;
-	uint32_t bits = 0;
-	if (MI_VENC_GetChnAttr(0, &attr) != 0)
-		return 0;
-	switch (attr.rate.mode) {
-	case I6_VENC_RATEMODE_H265CBR: bits = attr.rate.h265Cbr.bitrate; break;
-	case I6_VENC_RATEMODE_H264CBR: bits = attr.rate.h264Cbr.bitrate; break;
-	case I6_VENC_RATEMODE_H265VBR: bits = attr.rate.h265Vbr.maxBitrate; break;
-	case I6_VENC_RATEMODE_H264VBR: bits = attr.rate.h264Vbr.maxBitrate; break;
-	case I6_VENC_RATEMODE_H265AVBR: bits = attr.rate.h265Avbr.maxBitrate; break;
-	case I6_VENC_RATEMODE_H264AVBR: bits = attr.rate.h264Avbr.maxBitrate; break;
-	default: break;
-	}
-	return bits / 1024u;
+	uint32_t k = g_want_kbps ? g_want_kbps : UH_THERMAL_KBPS_DEFAULT;
+	if (g_want_fps && g_fps > g_want_fps)
+		k = k * g_fps / g_want_fps;
+	return k < UH_THERMAL_KBPS_MIN ? UH_THERMAL_KBPS_MIN : k;
 }
 
-static uint32_t want_kbps(void)
-{
-	uint32_t m = main_kbps(), k;
-	if (!m)
-		return UH_THERMAL_KBPS_MAX;
-	k = m * UH_THERMAL_SHARE_PCT / 100u;
-	if (k < UH_THERMAL_KBPS_MIN)
-		k = UH_THERMAL_KBPS_MIN;
-	if (k > UH_THERMAL_KBPS_MAX)
-		k = UH_THERMAL_KBPS_MAX;
-	return k;
-}
-
-/* Follows the main video's bitrate (a change of ≥ 20 % only: SetChnAttr makes the encoder start a new GOP). */
-static void follow_rate(void)
+static void apply_rate(void)
 {
 	MI_VENC_ChnAttr_t attr;
-	uint32_t k = want_kbps();
-	if (k * 5 >= g_kbps * 4 && k * 5 <= g_kbps * 6)
+	uint32_t k = enc_kbps();
+	if (k == g_kbps)
 		return;
 	if (MI_VENC_GetChnAttr(g_chn, &attr) != 0 || attr.rate.mode != I6_VENC_RATEMODE_H265CBR)
 		return;
 	attr.rate.h265Cbr.bitrate = k * 1024u;
 	if (MI_VENC_SetChnAttr(g_chn, &attr) == 0) {
-		fprintf(stderr, "[uh_thermal] bitrate %u -> %u kbit/s\n", g_kbps, k);
+		fprintf(stderr, "[uh_thermal] bitrate %u -> %u kbit/s (%u fps wanted)\n", g_kbps, k, g_want_fps);
 		g_kbps = k;
 	}
+}
+
+void uh_thermal_quality(uint32_t kbps, uint32_t fps, int paused)
+{
+	pthread_mutex_lock(&g_lock);
+	g_want_kbps = kbps;
+	g_want_fps = fps;
+	g_paused = paused;
+	pthread_mutex_unlock(&g_lock);
+	if (g_open)
+		apply_rate();
+}
+
+int uh_thermal_can_scale(void)
+{
+	return syms() == 0 && g_stretch && g_mma_alloc && g_mmap && g_flush && access(UH_THERMAL_NO_DIVP_FLAG, F_OK) != 0;
 }
 
 static void divp_close(void)
@@ -412,7 +438,7 @@ static void divp_open(uint32_t w, uint32_t h)
 	g_divp = 1;
 }
 
-int uh_thermal_open(uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen)
+int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen)
 {
 	MI_U32 dev = 0;
 	int ret;
@@ -434,7 +460,8 @@ int uh_thermal_open(uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen)
 		fps = 25;
 	w &= ~15u;   /* the encoder's own steps */
 	h &= ~1u;
-	g_kbps = want_kbps();
+	g_fps = fps;
+	g_kbps = enc_kbps();
 	g_chn = UH_THERMAL_CHN;
 	ret = uh_star6e_venc_start(w, h, g_kbps, fps, fps * UH_THERMAL_GOP_S, &g_chn);
 	if (ret != 0) {
@@ -446,9 +473,10 @@ int uh_thermal_open(uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen)
 	g_port = (MI_SYS_ChnPort_t){ .module = I6_SYS_MOD_VENC, .device = dev, .channel = g_chn, .port = 0 };
 	g_w = w;
 	g_h = h;
-	g_fps = fps;
-	g_yuyv = access(UH_THERMAL_YUYV_FLAG, F_OK) == 0;
-	divp_open(w, h);
+	g_y16_lo = g_y16_hi = 0;
+	g_last_push_us = 0;
+	g_was_paused = 0;
+	divp_open(src_w, src_h);
 	memset(&g_rtp, 0, sizeof(g_rtp));
 	g_rtp.payload_type = UH_THERMAL_PT;
 	g_rtp.seq = (uint16_t)(rand() & 0xFFFF);
@@ -458,7 +486,6 @@ int uh_thermal_open(uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen)
 	g_cnt_from = now_us();
 	g_cnt_frames = g_cnt_pushed = 0;
 	g_cnt_bytes = g_cnt_cpu_us = 0;
-	g_last_rate_us = g_cnt_from;
 	pthread_mutex_unlock(&g_lock);
 	g_send_run = 1;
 	if (pthread_create(&g_sender, NULL, sender, NULL) != 0) {
@@ -468,8 +495,8 @@ int uh_thermal_open(uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen)
 		return -1;
 	}
 	g_open = 1;
-	fprintf(stderr, "[uh_thermal] own stream: %ux%u %u fps %u kbit/s, RTP type %d, %s\n", w, h, fps, g_kbps,
-		UH_THERMAL_PT, g_yuyv ? "YUYV as is" : (g_divp ? "DIVP crop + NV12" : "NEON NV12"));
+	fprintf(stderr, "[uh_thermal] own stream: %ux%u (from %ux%u) %u fps %u kbit/s, RTP type %d, port +%d, %s\n", w,
+		h, src_w, src_h, fps, g_kbps, UH_THERMAL_PT, g_pdelta, g_divp ? "DIVP crop + NV12" : "CPU NV12");
 	return 0;
 }
 
@@ -577,15 +604,33 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 	ThBufInfo buf;
 	MI_S32 handle = 0;
 	uint64_t cpu = thread_cpu_us(), now;
-	int yuyv_direct = g_yuyv && fourcc == V4L2_PIX_FMT_YUYV;
 	MI_S32 ret;
+	int paused;
+	uint32_t want_fps;
 
 	if (!g_open)
 		return -1;
+	pthread_mutex_lock(&g_lock);
+	paused = g_paused;
+	want_fps = g_want_fps ? g_want_fps : g_fps;
+	pthread_mutex_unlock(&g_lock);
+	/* a very bad link (owner decision A): no pictures at all; the main video keeps the link */
+	if (paused) {
+		g_was_paused = 1;
+		return 1;
+	}
+	/* fewer pictures than the device gives (the preset, the link): every 1/want_fps (2 ms slack for jitter) */
+	if (want_fps && g_last_push_us && pts_us - g_last_push_us + 2000u < 1000000u / want_fps)
+		return 1;
+	g_last_push_us = pts_us;
+	if (g_was_paused) {
+		g_was_paused = 0;
+		(void)MI_VENC_RequestIdr(g_chn, 1); /* back after a pause: a whole picture at once */
+	}
 	memset(&conf, 0, sizeof(conf));
 	conf.eBufType = TH_BUFDATA_FRAME;
 	conf.u64TargetPts = pts_us;
-	conf.stFrameCfg.eFormat = yuyv_direct ? I6_PIXFMT_YUV422_YUYV : I6_PIXFMT_YUV420SP;
+	conf.stFrameCfg.eFormat = I6_PIXFMT_YUV420SP;
 	conf.stFrameCfg.eFrameScanMode = 0;
 	conf.stFrameCfg.u16Width = (MI_U16)g_w;
 	conf.stFrameCfg.u16Height = (MI_U16)g_h;
@@ -599,7 +644,7 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 	}
 	{
 		ThFrameData *d = &buf.stFrameData;
-		if (!yuyv_direct && g_divp) {
+		if (g_divp && (fourcc == V4L2_PIX_FMT_YUYV || fourcc == V4L2_PIX_FMT_UYVY)) {
 			if (divp_push(src, stride, fourcc, cx, cy, cw, ch, d) != 0) {
 				fprintf(stderr, "[uh_thermal] DIVP refused the picture: NEON path from now\n");
 				divp_close();
@@ -607,10 +652,17 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 				goto filled;
 			}
 		}
-		if (yuyv_direct) {
-			for (uint32_t row = 0; row < g_h; row++)
-				memcpy((uint8_t *)d->pVirAddr[0] + (size_t)row * d->u32Stride[0], src + (size_t)row * stride,
-					(size_t)g_w * 2);
+		if (fourcc == V4L2_PIX_FMT_Y16 || fourcc == V4L2_PIX_FMT_GREY) {
+			/* a digital thermal core's raw picture: 8-bit luma (Y16: auto contrast), no colour */
+			if (fourcc == V4L2_PIX_FMT_Y16)
+				uh_usb_y16_to_y8((const uint16_t *)(const void *)src + (size_t)cy * (stride / 2) + cx, g_w, g_h,
+					stride / 2, d->pVirAddr[0], d->u32Stride[0], &g_y16_lo, &g_y16_hi);
+			else
+				for (uint32_t row = 0; row < g_h; row++)
+					memcpy((uint8_t *)d->pVirAddr[0] + (size_t)row * d->u32Stride[0],
+						src + (size_t)(cy + row) * stride + cx, g_w);
+			for (uint32_t row = 0; row < g_h / 2; row++)
+				memset((uint8_t *)d->pVirAddr[1] + (size_t)row * d->u32Stride[1], 0x80, g_w);
 		} else if (fourcc == V4L2_PIX_FMT_NV12) {
 			for (uint32_t row = 0; row < g_h; row++)
 				memcpy((uint8_t *)d->pVirAddr[0] + (size_t)row * d->u32Stride[0], src + (size_t)row * stride, g_w);
@@ -644,10 +696,6 @@ filled:
 		g_cnt_bytes = g_cnt_cpu_us = 0;
 	}
 	pthread_mutex_unlock(&g_lock);
-	if (now - g_last_rate_us >= 2000000u) {
-		g_last_rate_us = now;
-		follow_rate();
-	}
 	return ret == 0 ? 0 : -1;
 }
 
@@ -656,6 +704,10 @@ void uh_thermal_stats(UhThermalStats *out)
 	pthread_mutex_lock(&g_lock);
 	*out = g_stats;
 	out->on = g_open;
-	out->kbps = g_open ? g_kbps : 0;
+	out->kbps = g_open ? (g_want_kbps ? g_want_kbps : g_kbps) : 0;
+	out->w = g_open ? g_w : 0;
+	out->h = g_open ? g_h : 0;
+	out->fps_set = g_open ? (g_want_fps ? g_want_fps : g_fps) : 0;
+	out->paused = g_open && g_paused;
 	pthread_mutex_unlock(&g_lock);
 }

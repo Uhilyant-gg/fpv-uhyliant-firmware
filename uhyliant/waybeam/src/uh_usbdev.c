@@ -1,0 +1,301 @@
+/*
+ * FPV Uhyliant: any USB video device as the camera's second stream — see include/uh_usbdev.h.
+ */
+#include "uh_usbdev.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* ── What the device is ──────────────────────────────────────────────────────────────────────────────────── */
+typedef struct {
+	uint16_t vid, pid; /* pid 0 = any of this maker */
+	int kind;
+} KnownUsb;
+
+static const KnownUsb KNOWN[] = {
+	{0x534d, 0x2109, UH_USB_GRABBER}, /* MacroSilicon MS2109 (E3822A's grabber) */
+	{0x534d, 0x2130, UH_USB_GRABBER}, /* MacroSilicon MS2130 */
+	{0x345f, 0x2130, UH_USB_GRABBER}, /* MacroSilicon MS2130 (other id) */
+	{0x1b71, 0x3002, UH_USB_GRABBER}, /* Fushicai UTV007 «EasyCap» */
+	{0x05e1, 0x0408, UH_USB_GRABBER}, /* Syntek STK1160 «EasyCap» */
+	{0xeb1a, 0x0000, UH_USB_GRABBER}, /* Empia em28xx capture sticks */
+	{0x0bda, 0x5830, UH_USB_THERMAL}, /* InfiRay P2 / Topdon TC001 (Realtek bridge) */
+	{0x0bda, 0x5840, UH_USB_THERMAL}, /* InfiRay P2 Pro */
+	{0x2bdf, 0x0000, UH_USB_THERMAL}, /* HIKMICRO */
+	{0x1e4e, 0x0100, UH_USB_THERMAL}, /* GroupGets PureThermal (FLIR Lepton) */
+	{0x09cb, 0x0000, UH_USB_THERMAL}, /* FLIR */
+	{0x3474, 0x0000, UH_USB_THERMAL}, /* Raptor / InfiRay modules */
+};
+
+/* Sizes only thermal cores have (and the same with their temperature rows stacked under the picture). */
+static int thermal_size(uint32_t w, uint32_t h)
+{
+	static const uint32_t S[][2] = {{160, 120}, {256, 192}, {256, 384}, {256, 392}, {384, 288}, {384, 576},
+		{640, 512}, {640, 1024}, {80, 60}, {160, 240}};
+	for (size_t i = 0; i < sizeof(S) / sizeof(S[0]); i++)
+		if (S[i][0] == w && S[i][1] == h)
+			return 1;
+	return 0;
+}
+
+static int raw_rank(uint32_t f)
+{
+	switch (f) {
+	case UH_FCC_YUYV: return 5;
+	case UH_FCC_NV12: return 4;
+	case UH_FCC_UYVY: return 3;
+	case UH_FCC_Y16: return 2;
+	case UH_FCC_GREY: return 1;
+	default: return 0;
+	}
+}
+
+static int known_kind(uint16_t vid, uint16_t pid)
+{
+	for (size_t i = 0; i < sizeof(KNOWN) / sizeof(KNOWN[0]); i++)
+		if (KNOWN[i].vid == vid && (!KNOWN[i].pid || KNOWN[i].pid == pid))
+			return KNOWN[i].kind;
+	return 0;
+}
+
+static int name_has(const char *card, const char *what)
+{
+	char low[sizeof(((UhUsbInfo *)0)->card)];
+	size_t i;
+	for (i = 0; card[i] && i + 1 < sizeof(low); i++)
+		low[i] = (char)(card[i] >= 'A' && card[i] <= 'Z' ? card[i] + 32 : card[i]);
+	low[i] = 0;
+	return strstr(low, what) != NULL;
+}
+
+static int guess_kind(const UhUsbInfo *in)
+{
+	int kind = known_kind(in->vid, in->pid);
+	uint32_t biggest = 0;
+	int analog = 0, thermal = 0;
+	if (kind)
+		return kind;
+	if (name_has(in->card, "thermal") || name_has(in->card, "infiray") || name_has(in->card, "topdon") ||
+	    name_has(in->card, "hikmicro") || name_has(in->card, "purethermal") || name_has(in->card, "lepton"))
+		return UH_USB_THERMAL;
+	if (name_has(in->card, "macrosilicon") || name_has(in->card, "easycap") || name_has(in->card, "av to usb") ||
+	    name_has(in->card, "usb2.0 pc camera"))
+		return UH_USB_GRABBER;
+	for (int f = 0; f < in->nformats; f++) {
+		const UhUsbFormat *fm = &in->formats[f];
+		if (fm->fourcc == UH_FCC_Y16)
+			thermal = 1;
+		if (!raw_rank(fm->fourcc))
+			continue;
+		for (int s = 0; s < fm->nsizes; s++) {
+			uint32_t w = fm->sizes[s].w, h = fm->sizes[s].h;
+			if (thermal_size(w, h))
+				thermal = 1;
+			if (w == 720 && (h == 576 || h == 480))
+				analog = 1;
+			if (w * h > biggest)
+				biggest = w * h;
+		}
+	}
+	if (thermal)
+		return UH_USB_THERMAL;
+	if (analog && biggest <= 720u * 576u)
+		return UH_USB_GRABBER;
+	return UH_USB_CAMERA;
+}
+
+/* A thermal core's frame may be its picture with its temperature rows under it (InfiRay P2: 256x384 = 256x192
+ * picture + 192 rows of data; some add 4 header rows: 256x392). The picture's own rows, else h. */
+static uint32_t picture_rows(uint32_t w, uint32_t h)
+{
+	const uint32_t cand[2] = {w * 3 / 4, w * 4 / 5};
+	for (int i = 0; i < 2; i++)
+		if (cand[i] && h >= 2 * cand[i] && h <= 2 * cand[i] + 8)
+			return cand[i];
+	return h;
+}
+
+void uh_usb_classify(const UhUsbInfo *in, UhUsbChoice *out)
+{
+	uint32_t max_w, max_h;
+	int best_rank = 0;
+	int any_mjpg = 0, any_h264 = 0;
+	memset(out, 0, sizeof(*out));
+	out->kind = guess_kind(in);
+	if (out->kind == UH_USB_GRABBER) {
+		max_w = 720;
+		max_h = 576;
+	} else if (out->kind == UH_USB_THERMAL) {
+		max_w = 1280;
+		max_h = 1024;
+	} else {
+		max_w = 1280;
+		max_h = 720;
+	}
+	for (int f = 0; f < in->nformats; f++) {
+		const UhUsbFormat *fm = &in->formats[f];
+		int rank = raw_rank(fm->fourcc);
+		any_mjpg |= fm->fourcc == UH_FCC_MJPG;
+		any_h264 |= fm->fourcc == UH_FCC_H264;
+		if (!rank)
+			continue;
+		/* A digital thermal camera's own picture (its palette, its contrast) before its raw Y16. */
+		for (int pass = 0; pass < 2; pass++) {
+			for (int s = 0; s < fm->nsizes; s++) {
+				const UhUsbSize *z = &fm->sizes[s];
+				uint32_t px = z->w * z->h, best_px = out->w * out->h;
+				int fast = !z->fps || z->fps >= 20 || out->kind != UH_USB_CAMERA;
+				if (z->w > max_w || z->h > max_h || z->w < 64 || z->h < 48)
+					continue;
+				if (pass == 0 && !fast)
+					continue; /* a webcam's big size at 5 fps: only when nothing faster */
+				if (rank > best_rank || (rank == best_rank && px > best_px)) {
+					best_rank = rank;
+					out->fourcc = fm->fourcc;
+					out->w = z->w;
+					out->h = z->h;
+					out->fps = z->fps;
+				}
+			}
+			if (out->fourcc == fm->fourcc)
+				break;
+		}
+	}
+	if (!out->fourcc) {
+		snprintf(out->reason, sizeof(out->reason), "%s", any_mjpg ? "mjpeg" : (any_h264 ? "h264" : "format"));
+		return;
+	}
+	out->supported = 1;
+	if (!out->fps || out->fps > 30)
+		out->fps = 30;
+	out->image_h = out->kind == UH_USB_THERMAL ? picture_rows(out->w, out->h) : out->h;
+	out->crop_bands = out->kind == UH_USB_GRABBER;
+}
+
+const char *uh_usb_kind_name(int kind)
+{
+	switch (kind) {
+	case UH_USB_GRABBER: return "grabber";
+	case UH_USB_THERMAL: return "thermal";
+	default: return "camera";
+	}
+}
+
+/* ── The second stream's quality ─────────────────────────────────────────────────────────────────────────── */
+/* «Мінімум / Баланс / Максимум» for an analogue 720x576 picture (owner's numbers); other sizes scaled by pixels. */
+static const uint32_t PRESET_KBPS[4] = {400, 150, 400, 1000};
+static const uint32_t PRESET_FPS[4] = {25, 10, 25, 25};
+#define REF_PX (720u * 576u)
+
+static uint32_t scaled(uint32_t kbps, uint32_t px)
+{
+	uint64_t pct = (uint64_t)px * 100u / REF_PX;
+	if (pct < 35)
+		pct = 35;
+	if (pct > 160)
+		pct = 160;
+	kbps = (uint32_t)(kbps * pct / 100u);
+	return kbps < 64 ? 64 : kbps;
+}
+
+void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h, uint32_t src_fps, int can_scale,
+	UhUsbStream *out)
+{
+	uint32_t fps, kbps;
+	if (preset < UH_USB_PRESET_AUTO || preset > UH_USB_PRESET_MAX)
+		preset = UH_USB_PRESET_AUTO;
+	if (level < 0)
+		level = 0;
+	if (level > UH_USB_LEVEL_TOP)
+		level = UH_USB_LEVEL_TOP;
+	if (!src_fps || src_fps > 30)
+		src_fps = 25;
+	memset(out, 0, sizeof(*out));
+	out->w = src_w & ~15u;
+	out->h = src_h & ~1u;
+	if (preset == UH_USB_PRESET_MIN && can_scale && src_w >= 640) {
+		out->w = (src_w / 2) & ~15u;
+		out->h = (src_h / 2) & ~1u;
+	}
+	kbps = scaled(PRESET_KBPS[preset], out->w * out->h);
+	fps = PRESET_FPS[preset];
+	if (level == 0) {
+		out->paused = 1; /* a very bad link (or no station): the main video keeps all of it */
+	} else if (preset == UH_USB_PRESET_AUTO && level == 2) {
+		kbps /= 2; /* first the bitrate… */
+	} else if (preset == UH_USB_PRESET_AUTO && level == 1) {
+		kbps = scaled(PRESET_KBPS[UH_USB_PRESET_MIN], out->w * out->h); /* …then the frames too */
+		fps = PRESET_FPS[UH_USB_PRESET_MIN];
+	}
+	out->fps = fps < src_fps ? fps : src_fps;
+	out->kbps = kbps < 64 ? 64 : kbps;
+}
+
+int uh_usb_preset_parse(const char *v)
+{
+	static const char *N[] = {"auto", "min", "bal", "max"};
+	for (int i = 0; i < 4; i++)
+		if (v && !strcmp(v, N[i]))
+			return i;
+	return -1;
+}
+
+const char *uh_usb_preset_name(int preset)
+{
+	static const char *N[] = {"auto", "min", "bal", "max"};
+	return preset >= 0 && preset <= 3 ? N[preset] : "auto";
+}
+
+/* ── Y16 → 8 bit ─────────────────────────────────────────────────────────────────────────────────────────── */
+void uh_usb_y16_to_y8(const uint16_t *src, uint32_t w, uint32_t h, uint32_t stride_px, uint8_t *dst,
+	uint32_t dstride, uint32_t *lo, uint32_t *hi)
+{
+	uint32_t mn = 0xFFFF, mx = 0, hist[256], n = 0, a = 0, b = 0, want_lo, want_hi, span;
+	if (!w || !h)
+		return;
+	for (uint32_t y = 0; y < h; y += 4)
+		for (uint32_t x = 0; x < w; x += 4) {
+			uint32_t v = src[(size_t)y * stride_px + x];
+			if (v < mn)
+				mn = v;
+			if (v > mx)
+				mx = v;
+		}
+	memset(hist, 0, sizeof(hist));
+	span = mx > mn ? mx - mn : 1;
+	for (uint32_t y = 0; y < h; y += 4)
+		for (uint32_t x = 0; x < w; x += 4) {
+			hist[(uint64_t)(src[(size_t)y * stride_px + x] - mn) * 255u / span]++;
+			n++;
+		}
+	for (uint32_t i = 0, acc = 0; i < 256; i++) {
+		acc += hist[i];
+		if (acc * 50u <= n) /* 2 % */
+			a = i;
+		if (acc * 50u < n * 49u) /* 98 % */
+			b = i + 1;
+	}
+	want_lo = mn + a * span / 255u;
+	want_hi = mn + (b > 255 ? 255 : b) * span / 255u;
+	if (want_hi <= want_lo)
+		want_hi = want_lo + 1;
+	if (*hi == 0 || *hi <= *lo) {
+		*lo = want_lo;
+		*hi = want_hi;
+	} else { /* smoothly: a hot object coming in does not make the picture jump */
+		*lo = (*lo * 7u + want_lo) / 8u;
+		*hi = (*hi * 7u + want_hi + 7u) / 8u;
+		if (*hi <= *lo)
+			*hi = *lo + 1;
+	}
+	for (uint32_t y = 0; y < h; y++) {
+		const uint16_t *s = src + (size_t)y * stride_px;
+		uint8_t *d = dst + (size_t)y * dstride;
+		uint32_t l = *lo, r = *hi - *lo;
+		for (uint32_t x = 0; x < w; x++) {
+			uint32_t v = s[x];
+			uint32_t o = v <= l ? 0 : (v - l >= r ? 219u : (v - l) * 219u / r);
+			d[x] = (uint8_t)(16u + o);
+		}
+	}
+}

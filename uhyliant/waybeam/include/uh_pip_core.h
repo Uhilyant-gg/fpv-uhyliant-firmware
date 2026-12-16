@@ -30,11 +30,28 @@ typedef struct {
 	int corner;  /* UH_PIP_TL / TR / BL / BR: where the small picture sits (the main camera's too when swapped) */
 	int stream;  /* the station takes the USB picture as its OWN stream (uh_thermal.h); not saved: a station that
 	              * never asks (an older one) gets the picture composed into the video */
+	int preset;  /* the own stream's quality: UH_USB_PRESET_AUTO / MIN / BAL / MAX (uh_usbdev.h); saved */
+	char dev[10];/* the USB video device the station chose ("vvvv:pppp"; "" = the first one that works); saved */
+	int level;   /* the agent's link level 0..3 (owner decision A: the own stream gives way first); not saved */
+	int pdelta;  /* the own stream's port = the video's port + pdelta (1; the station's router may map it
+	              * elsewhere); not saved */
 } UhPipSettings;
 
 typedef struct {
 	uint32_t x, y, w, h;
 } UhRect;
+
+/* One USB video device the camera sees (the station lists them in «USB-пристрої»). */
+#define UH_PIP_DEVS 4
+typedef struct {
+	char id[10];     /* "vvvv:pppp" (USB vendor:product), "" = not known */
+	char name[25];
+	int kind;        /* UH_USB_GRABBER / THERMAL / CAMERA */
+	int supported;
+	char reason[8];  /* why not: "mjpeg", "h264", "format" */
+	char format[5];
+	uint32_t width, height, fps;
+} UhPipDev;
 
 typedef struct {
 	int present;     /* a V4L2 capture device is there */
@@ -42,6 +59,8 @@ typedef struct {
 	char name[33];   /* the device's own name (VIDIOC_QUERYCAP card) */
 	char format[5];  /* "YUYV", "UYVY", "NV12", "MJPG", ... */
 	uint32_t width, height, fps;
+	int kind;        /* UH_USB_GRABBER / THERMAL / CAMERA */
+	char id[10];     /* "vvvv:pppp" */
 } UhPipUsb;
 
 typedef struct {
@@ -58,6 +77,10 @@ typedef struct {
 	uint32_t stream_kbps;     /* its encoder's bitrate */
 	double stream_fps, stream_kbps_real, stream_ms;
 	uint32_t stream_errors;   /* pictures the encoder did not take */
+	uint32_t stream_w, stream_h, stream_fps_set; /* the own stream's picture and frames (its preset, the link) */
+	int stream_paused;        /* the link is very bad: no pictures now (the main video keeps all of it) */
+	int ndevs;
+	UhPipDev devs[UH_PIP_DEVS];
 } UhPipStatus;
 
 void uh_pip_defaults(UhPipSettings *s);
@@ -86,7 +109,7 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 int uh_pip_settings_load(const char *path, UhPipSettings *s);
 int uh_pip_settings_save(const char *path, const UhPipSettings *s);
 
-/* The status answer (compact JSON, under the agent's 600-byte bridge limit). Returns the length or -1. */
+/* The status answer (compact JSON, under the agent's 1400-byte bridge limit). Returns the length or -1. */
 int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st);
 
 /* Pixels: nearest-neighbour scale of a source picture into a dw x dh ARGB1555 area (opaque) at dst. */

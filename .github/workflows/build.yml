@@ -33,8 +33,12 @@ jobs:
           PATH=/tmp/bb:$PATH UHWG_SH="busybox sh" python3 -m unittest tools/test_uhwg.py tools/test_uhircut.py tools/test_uhnetwatch.py tools/test_uhguard.py tools/test_uhwbwatch.py tools/test_uhfc.py tools/test_uhssh.py -v
       - name: Picture-in-picture core (host tests)
         run: |
-          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_core             uhyliant/waybeam/tests/test_uh_pip_core.c uhyliant/waybeam/src/uh_pip_core.c
+          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_core             uhyliant/waybeam/tests/test_uh_pip_core.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c
           /tmp/test_uh_pip_core
+      - name: USB video devices core (host tests)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_usbdev uhyliant/waybeam/tests/test_uh_usbdev.c uhyliant/waybeam/src/uh_usbdev.c
+          /tmp/test_uh_usbdev
       - name: Zone window core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_zone_core uhyliant/waybeam/tests/test_uh_zone_core.c uhyliant/waybeam/src/uh_zone_core.c

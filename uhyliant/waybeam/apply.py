@@ -20,7 +20,7 @@ EDITS = [
     (
         "Makefile",
         "STAR6E_ONLY_SRC := src/star6e_output.c",
-        "STAR6E_ONLY_SRC := src/uh_rgn.c src/uh_pip.c src/uh_pip_core.c src/uh_thermal.c src/uh_zone.c src/uh_zone_core.c src/uh_track_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/uh_fps.c src/uh_fps_core.c src/star6e_output.c",
+        "STAR6E_ONLY_SRC := src/uh_rgn.c src/uh_pip.c src/uh_pip_core.c src/uh_thermal.c src/uh_usbdev.c src/uh_zone.c src/uh_zone_core.c src/uh_track_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/uh_fps.c src/uh_fps_core.c src/star6e_output.c",
     ),
     ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n#include "uh_venc_floor.h"\n#include "uh_zone.h"\n'),
     (
@@ -199,6 +199,8 @@ def main(argv):
         "include/uh_pip_core.h",
         "src/uh_thermal.c",
         "include/uh_thermal.h",
+        "src/uh_usbdev.c",
+        "include/uh_usbdev.h",
         "src/uh_flicker.c",
         "src/uh_flicker_core.c",
         "include/uh_flicker.h",
