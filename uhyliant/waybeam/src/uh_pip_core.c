@@ -2,6 +2,7 @@
  * FPV Uhyliant picture-in-picture: geometry, settings, status and pixel conversion (no hardware here).
  */
 #include "uh_pip_core.h"
+#include "uh_usbdev.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,11 @@ void uh_pip_defaults(UhPipSettings *s)
 	s->swap = 0;
 	s->size = UH_PIP_SIZE_DEFAULT;
 	s->corner = UH_PIP_CORNER_DEFAULT;
+	s->stream = 0;
+	s->preset = UH_USB_PRESET_AUTO;
+	s->dev[0] = '\0';
+	s->level = UH_USB_LEVEL_TOP;
+	s->pdelta = 1;
 }
 
 void uh_pip_sanitize(UhPipSettings *s)
@@ -25,6 +31,21 @@ void uh_pip_sanitize(UhPipSettings *s)
 		s->size = UH_PIP_SIZE_MAX;
 	if (s->corner < UH_PIP_TL || s->corner > UH_PIP_BR)
 		s->corner = UH_PIP_CORNER_DEFAULT;
+	if (s->preset < UH_USB_PRESET_AUTO || s->preset > UH_USB_PRESET_MAX)
+		s->preset = UH_USB_PRESET_AUTO;
+}
+
+/* "vvvv:pppp" (hex) or "" */
+static int dev_id_ok(const char *v)
+{
+	if (!*v)
+		return 1;
+	if (strlen(v) != 9 || v[4] != ':')
+		return 0;
+	for (int i = 0; i < 9; i++)
+		if (i != 4 && !((v[i] >= '0' && v[i] <= '9') || (v[i] >= 'a' && v[i] <= 'f')))
+			return 0;
+	return 1;
 }
 
 static const char *const corner_names[] = {"tl", "tr", "bl", "br"};
@@ -168,13 +189,50 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				return -1;
 			}
 			next.corner = c;
+		} else if (!strcmp(key, "stream")) {
+			if (parse_flag(val, &next.stream)) {
+				snprintf(err, errlen, "stream must be 0 or 1");
+				return -1;
+			}
+		} else if (!strcmp(key, "preset")) {
+			int p = uh_usb_preset_parse(val);
+			if (p < 0) {
+				snprintf(err, errlen, "preset must be auto, min, bal or max");
+				return -1;
+			}
+			next.preset = p;
+		} else if (!strcmp(key, "dev")) {
+			if (!dev_id_ok(val)) {
+				snprintf(err, errlen, "dev must be vvvv:pppp");
+				return -1;
+			}
+			snprintf(next.dev, sizeof(next.dev), "%s", val);
+		} else if (!strcmp(key, "level")) {
+			if (strlen(val) != 1 || val[0] < '0' || val[0] > '0' + UH_USB_LEVEL_TOP) {
+				snprintf(err, errlen, "level must be 0..%d", UH_USB_LEVEL_TOP);
+				return -1;
+			}
+			next.level = val[0] - '0';
+		} else if (!strcmp(key, "pdelta")) {
+			char *end = NULL;
+			long v = strtol(val, &end, 10);
+			if (!*val || *end || v < -1000 || v > 1000 || v == 0) {
+				snprintf(err, errlen, "pdelta must be -1000..1000, not 0");
+				return -1;
+			}
+			next.pdelta = (int)v;
 		} else {
 			snprintf(err, errlen, "unknown key %.20s", key);
 			return -1;
 		}
 	}
-	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size && next.corner == s->corner)
-		return 0;
+	if (next.enabled == s->enabled && next.swap == s->swap && next.size == s->size && next.corner == s->corner &&
+	    next.preset == s->preset && !strcmp(next.dev, s->dev)) {
+		/* only what is never kept changed (2: the own-stream wish, the link level, the port): nothing to save */
+		int only = next.stream != s->stream || next.level != s->level || next.pdelta != s->pdelta;
+		*s = next;
+		return only ? 2 : 0;
+	}
 	*s = next;
 	return 1;
 }
@@ -208,8 +266,8 @@ int uh_pip_settings_save(const char *path, const UhPipSettings *s)
 	f = fopen(tmp, "w");
 	if (!f)
 		return -1;
-	fprintf(f, "enabled=%d\nswap=%d\nsize=%d\ncorner=%s\n", s->enabled, s->swap, s->size,
-		uh_pip_corner_name(s->corner));
+	fprintf(f, "enabled=%d\nswap=%d\nsize=%d\ncorner=%s\npreset=%s\ndev=%s\n", s->enabled, s->swap, s->size,
+		uh_pip_corner_name(s->corner), uh_usb_preset_name(s->preset), s->dev);
 	if (fclose(f) != 0)
 		return -1;
 	return rename(tmp, path);
@@ -229,25 +287,54 @@ static void json_safe(char *out, size_t n, const char *in)
 int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 {
 	char name[sizeof(st->usb.name)], fmt[sizeof(st->usb.format)], error[sizeof(st->error)];
+	char serr[sizeof(st->stream_error)];
 	int len;
 
 	json_safe(name, sizeof(name), st->usb.name);
 	json_safe(fmt, sizeof(fmt), st->usb.format);
 	json_safe(error, sizeof(error), st->error);
+	json_safe(serr, sizeof(serr), st->stream_error);
 	len = snprintf(buf, n,
 		"{\"ok\":true,\"enabled\":%s,\"swap\":%s,\"size\":%d,\"corner\":\"%s\","
 		"\"usb\":{\"present\":%s,\"supported\":%s,\"name\":\"%s\",\"format\":\"%s\","
-		"\"width\":%u,\"height\":%u,\"fps\":%u},"
+		"\"width\":%u,\"height\":%u,\"fps\":%u,\"kind\":\"%s\",\"id\":\"%s\"},"
 		"\"active\":%s,\"fps\":%.1f,\"srcFps\":%.1f,\"ms\":%.1f,"
-		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\"}",
+		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\","
+		"\"stream\":{\"wanted\":%s,\"on\":%s,\"pt\":99,\"kbps\":%u,\"fps\":%.1f,\"kbpsReal\":%.0f,\"ms\":%.2f,"
+		"\"errors\":%u,\"error\":\"%s\",\"w\":%u,\"h\":%u,\"fpsSet\":%u,\"paused\":%s,\"pdelta\":%d},"
+		"\"preset\":\"%s\",\"dev\":\"%s\",\"level\":%d,\"devices\":[",
 		st->set.enabled ? "true" : "false", st->set.swap ? "true" : "false", st->set.size,
 		uh_pip_corner_name(st->set.corner),
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
-		st->usb.width, st->usb.height, st->usb.fps,
+		st->usb.width, st->usb.height, st->usb.fps, uh_usb_kind_name(st->usb.kind), st->usb.id,
 		st->active ? "true" : "false", st->fps, st->src_fps, st->ms, st->crop.x, st->crop.y,
-		st->crop.w, st->crop.h, error);
+		st->crop.w, st->crop.h, error, st->set.stream ? "true" : "false", st->stream_on ? "true" : "false",
+		st->stream_kbps, st->stream_fps, st->stream_kbps_real, st->stream_ms, st->stream_errors, serr,
+		st->stream_w, st->stream_h, st->stream_fps_set, st->stream_paused ? "true" : "false", st->set.pdelta,
+		uh_usb_preset_name(st->set.preset), st->set.dev, st->set.level);
 	if (len < 0 || (size_t)len >= n)
 		return -1;
+	for (int i = 0; i < st->ndevs && i < UH_PIP_DEVS; i++) {
+		const UhPipDev *d = &st->devs[i];
+		char dn[sizeof(d->name)], dr[sizeof(d->reason)], df[sizeof(d->format)];
+		int add;
+		json_safe(dn, sizeof(dn), d->name);
+		json_safe(dr, sizeof(dr), d->reason);
+		json_safe(df, sizeof(df), d->format);
+		add = snprintf(buf + len, n - (size_t)len,
+			"%s{\"id\":\"%s\",\"name\":\"%s\",\"kind\":\"%s\",\"ok\":%s,\"why\":\"%s\",\"fmt\":\"%s\","
+			"\"w\":%u,\"h\":%u,\"fps\":%u}",
+			i ? "," : "", d->id, dn, uh_usb_kind_name(d->kind), d->supported ? "true" : "false", dr, df,
+			d->width, d->height, d->fps);
+		if (add < 0 || (size_t)(len + add) >= n)
+			return -1;
+		len += add;
+	}
+	if ((size_t)len + 3 >= n)
+		return -1;
+	buf[len++] = ']';
+	buf[len++] = '}';
+	buf[len] = '\0';
 	return len;
 }
 
