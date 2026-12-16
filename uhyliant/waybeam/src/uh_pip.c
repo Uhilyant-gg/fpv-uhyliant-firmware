@@ -573,6 +573,15 @@ static void *worker(void *arg)
 			}
 			now = now_us();
 			src_count++;
+			/* The picture's own moment for its stream: when the USB device began sending it (uvcvideo's
+			 * monotonic time of its first packet), not when it was taken here (the whole frame's USB transfer
+			 * later, ≈ one frame). The station shows camera 2 in step with the main video by these times. */
+			uint64_t pts = now;
+			if ((b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
+				uint64_t t = (uint64_t)b.timestamp.tv_sec * 1000000u + (uint64_t)b.timestamp.tv_usec;
+				if (t && t <= now && now - t < 500000u)
+					pts = t;
+			}
 			/* the grabber's black bands: looked for at once and then about once a second; the own stream sends
 			 * the picture part only */
 			if (u.crop_bands && b.index < (uint32_t)u.nbufs && (!crop.w || ++since_crop >= 25)) {
@@ -591,7 +600,7 @@ static void *worker(void *arg)
 			if (b.index < (uint32_t)u.nbufs) { /* crop w = 0 (not known yet): the whole picture */
 				/* the pictures the preset and the link want into the encoder (DIVP, or one CPU move) */
 				uint64_t cpu = thread_cpu_us();
-				if (uh_thermal_push((const uint8_t *)u.mem[b.index], u.stride, u.fourcc, now, crop.x,
+				if (uh_thermal_push((const uint8_t *)u.mem[b.index], u.stride, u.fourcc, pts, crop.x,
 					crop.y, crop.w, crop.h) == 0)
 					fps_count++;
 				cpu_us += thread_cpu_us() - cpu;
