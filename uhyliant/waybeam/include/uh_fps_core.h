@@ -21,7 +21,8 @@
 /* The proc file of the encoder and of the sensor (SigmaStar MI): a header line of names, the values on the next line. */
 #define UH_FPS_VENC_PROC "/proc/mi_modules/mi_venc/mi_venc0"
 #define UH_FPS_SNR_PROC "/proc/mi_modules/mi_sensor/mi_sensor0"
-/* The watcher's own report for the camera's agent: «sensor <now> <want> kicks <n> venc <fps×10> ir <lines> <fps>». */
+/* The watcher's own report for the camera's agent: «sensor <now> <want> kicks <n> venc <fps×10> ir <lines> <fps>
+ * rest <fps>» (rest 0 = not resting; older agents read the first six fields only). */
 #define UH_FPS_STATUS "/tmp/uhfps"
 
 /* The fewest frames an intra-refresh wave is spread over (720p: at most 4 of its 23 rows a frame). Waybeam spreads
@@ -44,8 +45,25 @@ uint32_t uh_fps_ir_lines(uint32_t height, uint32_t fps, uint32_t target_ms);
  * `basis` unchanged. Rounded to whole frames; under 1 = unchanged. */
 uint32_t uh_fps_ir_basis(uint32_t basis, double last, double now);
 
+/* The camera's rest (owner 2026-12-17, bench 2.1.36: on the station's home screen the video is paused, nothing is
+ * sent, but the sensor and the ISP went on at 30 fps of 2560×1920 and the camera stood at 84–85 °C). The camera's
+ * agent asks for it while the station's pause lasts (GET /api/v1/rest?on=1[&fps=N], again every few seconds) and ends
+ * it BEFORE the video goes out again (on=0: the sensor back at once, the next frame at the full rate). A rest nobody
+ * renews ends by itself after UH_FPS_REST_LEASE_S (an agent that stopped never leaves the sensor slow). */
+#define UH_FPS_REST_FPS 10     /* the sensor's rate while resting, unless the query names another */
+#define UH_FPS_REST_MIN_FPS 3  /* the IMX335's slowest mode rate (mi_sensor «MinFps») */
+#define UH_FPS_REST_LEASE_S 15
+
+/* The rate the sensor should run at now: `rest_fps` while a rest's lease runs (`now` < `rest_until`), never above
+ * `want` and never under UH_FPS_REST_MIN_FPS; else `want`. */
+uint32_t uh_fps_target(uint32_t want, uint32_t rest_fps, double rest_until, double now);
+
+/* The rest query «on=0|1[&fps=N]» (any order, other keys refused). 0 and *on / *fps (UH_FPS_REST_FPS when no fps);
+ * -1 when malformed. */
+int uh_fps_rest_query(const char *query, int *on, uint32_t *fps);
+
 /* The status line (see UH_FPS_STATUS). */
 int uh_fps_status_line(char *buf, size_t len, uint32_t sensor, uint32_t want, uint32_t kicks, double venc,
-	uint32_t ir_lines, uint32_t ir_fps);
+	uint32_t ir_lines, uint32_t ir_fps, uint32_t rest);
 
 #endif /* UH_FPS_CORE_H */
