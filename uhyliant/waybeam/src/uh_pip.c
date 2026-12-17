@@ -12,6 +12,7 @@
 #include "uh_pip_core.h"
 #include "uh_thermal.h"
 #include "uh_usbdev.h"
+#include "uh_usbctl.h"
 
 #include "star6e.h"
 #include "venc_httpd.h"
@@ -135,6 +136,7 @@ static void usb_close(Usb *u)
 {
 	if (u->fd < 0)
 		return;
+	uh_usbctl_detach(); /* camera 2's picture settings: no more ioctls on this fd */
 	if (u->streaming) {
 		enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 		(void)xioctl(u->fd, VIDIOC_STREAMOFF, &t);
@@ -378,6 +380,7 @@ static int usb_find(Usb *u, const char *want_id)
 		}
 	}
 	u->fps = fps;
+	uh_usbctl_attach(u->fd, u->id); /* its picture settings read, the kept ones put on it, mains 50 Hz */
 	usb_publish(u, in.card, in.nformats ? in.formats[0].fourcc : 0, fps);
 	fprintf(stderr, "[uh_pip] USB video %s %s \"%s\" (%s): %s %ux%u (picture %u rows) %u fps%s%s\n", u->path, u->id,
 		in.card, uh_usb_kind_name(c.kind), u->fourcc ? "using" : "not supported", u->w, u->h, u->image_h, fps,
@@ -423,6 +426,7 @@ static int usb_start(Usb *u)
 	if (xioctl(u->fd, VIDIOC_STREAMON, &t) < 0)
 		return -1;
 	u->streaming = 1;
+	uh_usbctl_reapply(); /* some devices reset their controls with the stream */
 	return 0;
 }
 
@@ -668,6 +672,7 @@ void uh_pip_start(void)
 		else
 			fprintf(stderr, "[uh_pip] could not add /api/v1/pip\n");
 	}
+	uh_usbctl_start();
 	if (g_worker_started)
 		return;
 	g_run = 1;
