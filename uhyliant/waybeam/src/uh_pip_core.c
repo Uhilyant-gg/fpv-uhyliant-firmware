@@ -14,6 +14,7 @@ void uh_pip_defaults(UhPipSettings *s)
 	s->stream = 0;
 	s->preset = UH_USB_PRESET_AUTO;
 	s->amin = s->amax = 0;
+	s->kbps = UH_USB_STEP_KBPS_DEFAULT;
 	s->dev[0] = '\0';
 	s->level = UH_USB_LEVEL_TOP;
 	s->pdelta = 1;
@@ -30,6 +31,8 @@ void uh_pip_sanitize(UhPipSettings *s)
 		s->amax = UH_USB_AUTO_KBPS_MAX;
 	if (s->amin > s->amax)
 		s->amin = s->amax;
+	if (s->kbps < UH_USB_AUTO_KBPS_MIN || s->kbps > UH_USB_AUTO_KBPS_MAX)
+		s->kbps = UH_USB_STEP_KBPS_DEFAULT;
 }
 
 /* «Авто»'s limit: 0 (the firmware's own) or UH_USB_AUTO_KBPS_MIN…MAX kbit/s */
@@ -112,9 +115,10 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				return -1;
 			}
 		} else if (!strcmp(key, "preset")) {
-			int p = uh_usb_preset_parse(val);
+			int p = uh_usb_preset_parse(val, &next.kbps);
 			if (p < 0) {
-				snprintf(err, errlen, "preset must be auto, min, bal, max or a ladder step k100…k6144");
+				snprintf(err, errlen, "preset must be auto, min, bal, max or a step k%d…k%d", UH_USB_AUTO_KBPS_MIN,
+					 UH_USB_AUTO_KBPS_MAX);
 				return -1;
 			}
 			next.preset = p;
@@ -150,7 +154,8 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 	}
 	if (next.amin > next.amax)
 		next.amin = next.amax; /* both in one query: the lowest never over the highest */
-	if (next.preset == s->preset && next.amin == s->amin && next.amax == s->amax && !strcmp(next.dev, s->dev)) {
+	if (next.preset == s->preset && next.amin == s->amin && next.amax == s->amax &&
+	    (next.preset != UH_USB_PRESET_STEP || next.kbps == s->kbps) && !strcmp(next.dev, s->dev)) {
 		/* only what is never kept changed (2: the own-stream wish, the link level, the port, the hold): nothing to
 		 * save */
 		int only = next.stream != s->stream || next.level != s->level || next.pdelta != s->pdelta ||
@@ -192,7 +197,9 @@ int uh_pip_settings_save(const char *path, const UhPipSettings *s)
 	f = fopen(tmp, "w");
 	if (!f)
 		return -1;
-	fprintf(f, "preset=%s\namax=%u\namin=%u\ndev=%s\n", uh_usb_preset_name(s->preset), (unsigned)s->amax,
+	char name[16];
+	fprintf(f, "preset=%s\namax=%u\namin=%u\ndev=%s\n", uh_usb_preset_name(s->preset, s->kbps, name, sizeof(name)),
+		(unsigned)s->amax,
 		(unsigned)s->amin, s->dev);
 	if (fclose(f) != 0)
 		return -1;
@@ -213,7 +220,7 @@ static void json_safe(char *out, size_t n, const char *in)
 int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 {
 	char name[sizeof(st->usb.name)], fmt[sizeof(st->usb.format)], error[sizeof(st->error)];
-	char serr[sizeof(st->stream_error)];
+	char serr[sizeof(st->stream_error)], pname[16];
 	int len;
 
 	json_safe(name, sizeof(name), st->usb.name);
@@ -228,7 +235,7 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\","
 		"\"stream\":{\"wanted\":%s,\"on\":%s,\"pt\":99,\"kbps\":%u,\"fps\":%.1f,\"kbpsReal\":%.0f,\"ms\":%.2f,"
 		"\"errors\":%u,\"error\":\"%s\",\"w\":%u,\"h\":%u,\"fpsSet\":%u,\"paused\":%s,\"pdelta\":%d},"
-		"\"preset\":\"%s\",\"ladder\":true,\"steps\":[%u,%u,%u,%u,%u,%u,%u,%u],\"amin\":%u,\"amax\":%u,"
+		"\"preset\":\"%s\",\"ladder\":true,\"anyKbps\":true,\"amin\":%u,\"amax\":%u,"
 		"\"dev\":\"%s\",\"level\":%d,\"hold\":%s,\"devices\":[",
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps, uh_usb_kind_name(st->usb.kind), st->usb.id,
@@ -236,10 +243,7 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		st->crop.w, st->crop.h, error, st->set.stream ? "true" : "false", st->stream_on ? "true" : "false",
 		st->stream_kbps, st->stream_fps, st->stream_kbps_real, st->stream_ms, st->stream_errors, serr,
 		st->stream_w, st->stream_h, st->stream_fps_set, st->stream_paused ? "true" : "false", st->set.pdelta,
-		uh_usb_preset_name(st->set.preset), (unsigned)UH_USB_LADDER_KBPS[0], (unsigned)UH_USB_LADDER_KBPS[1],
-		(unsigned)UH_USB_LADDER_KBPS[2], (unsigned)UH_USB_LADDER_KBPS[3], (unsigned)UH_USB_LADDER_KBPS[4],
-		(unsigned)UH_USB_LADDER_KBPS[5], (unsigned)UH_USB_LADDER_KBPS[6], (unsigned)UH_USB_LADDER_KBPS[7],
-		(unsigned)st->set.amin, (unsigned)st->set.amax, st->set.dev, st->set.level, st->set.hold ? "true" : "false");
+		uh_usb_preset_name(st->set.preset, st->set.kbps, pname, sizeof(pname)), (unsigned)st->set.amin, (unsigned)st->set.amax, st->set.dev, st->set.level, st->set.hold ? "true" : "false");
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	for (int i = 0; i < st->ndevs && i < UH_PIP_DEVS; i++) {
