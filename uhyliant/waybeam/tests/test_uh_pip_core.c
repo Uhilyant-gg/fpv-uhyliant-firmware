@@ -41,7 +41,20 @@ static void test_query(void)
 	CHECK(s.preset == UH_USB_PRESET_AUTO && s.level == UH_USB_LEVEL_TOP && s.pdelta == 1 && !s.dev[0]);
 	CHECK(uh_pip_apply_query("preset=max", &s, err, sizeof(err)) == 1 && s.preset == UH_USB_PRESET_MAX);
 	CHECK(uh_pip_apply_query("preset=x", &s, err, sizeof(err)) == -1 && strstr(err, "preset"));
-	CHECK(uh_pip_apply_query("preset=k600", &s, err, sizeof(err)) == 1 && s.preset == UH_USB_PRESET_LADDER + 2);
+	/* a step (owner 2026-12-17: editable at the station): its bitrate exactly, kept */
+	CHECK(uh_pip_apply_query("preset=k600", &s, err, sizeof(err)) == 1 && s.preset == UH_USB_PRESET_STEP && s.kbps == 600);
+	CHECK(uh_pip_apply_query("preset=k600", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("preset=k2560", &s, err, sizeof(err)) == 1 && s.kbps == 2560);
+	CHECK(uh_pip_apply_query("preset=k30", &s, err, sizeof(err)) == -1 && s.kbps == 2560);
+	/* «Авто»'s limits (owner 2026-12-17: «Авто 1» / «Авто 2»): kept; the lowest never over the highest */
+	CHECK(s.amin == 0 && s.amax == 0);
+	CHECK(uh_pip_apply_query("preset=auto&amin=100&amax=1229", &s, err, sizeof(err)) == 1 && s.amin == 100 &&
+	      s.amax == 1229 && s.preset == UH_USB_PRESET_AUTO);
+	CHECK(uh_pip_apply_query("amin=100&amax=1229", &s, err, sizeof(err)) == 0);
+	CHECK(uh_pip_apply_query("amin=2000", &s, err, sizeof(err)) == 1 && s.amin == 1229);
+	CHECK(uh_pip_apply_query("amax=50", &s, err, sizeof(err)) == -1 && strstr(err, "amax") && s.amax == 1229);
+	CHECK(uh_pip_apply_query("amin=x", &s, err, sizeof(err)) == -1 && strstr(err, "amin"));
+	CHECK(uh_pip_apply_query("amax=0&amin=0", &s, err, sizeof(err)) == 1 && !s.amax && !s.amin);
 	CHECK(uh_pip_apply_query("dev=534d:2109", &s, err, sizeof(err)) == 1 && !strcmp(s.dev, "534d:2109"));
 	CHECK(uh_pip_apply_query("dev=534d2109", &s, err, sizeof(err)) == -1 && strstr(err, "dev"));
 	CHECK(uh_pip_apply_query("dev=", &s, err, sizeof(err)) == 1 && !s.dev[0]);
@@ -54,13 +67,15 @@ static void test_query(void)
 static void test_settings_file(void)
 {
 	const char *path = "/tmp/uhpip-test.conf";
-	UhPipSettings a = {1, UH_USB_PRESET_MIN, "0bda:5830", 1, 5, 1}, b;
+	UhPipSettings a = {1, UH_USB_PRESET_STEP, "0bda:5830", 1, 5, 1, 300, 1229, 1946}, b;
 	char line[64];
 	CHECK(uh_pip_settings_save(path, &a) == 0);
-	/* only preset and dev are written */
+	/* only preset, «Авто»'s limits and dev are written */
 	{
 		FILE *f = fopen(path, "r");
-		CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "preset=min\n"));
+		CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "preset=k1946\n"));
+		CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "amax=1229\n"));
+		CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "amin=300\n"));
 		CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "dev=0bda:5830\n"));
 		CHECK(f && !fgets(line, sizeof(line), f));
 		if (f)
@@ -68,7 +83,8 @@ static void test_settings_file(void)
 	}
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == 0);
-	CHECK(b.stream == 0 && b.preset == UH_USB_PRESET_MIN && !strcmp(b.dev, "0bda:5830") &&
+	CHECK(b.stream == 0 && b.preset == UH_USB_PRESET_STEP && b.kbps == 1946 && !strcmp(b.dev, "0bda:5830") && b.amin == 300 &&
+	      b.amax == 1229 &&
 	      b.level == UH_USB_LEVEL_TOP && b.pdelta == 1 && b.hold == 0);
 	/* an older file with the removed picture-in-picture's keys (and an unknown one) still loads: they are ignored */
 	{
@@ -149,7 +165,8 @@ static void test_status_json(void)
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400);
 	CHECK(strstr(buf, "\"devices\":[{\"id\":\"ffff:ffff\"") != NULL && strstr(buf, "\"kind\":\"thermal\"") != NULL);
 	CHECK(strstr(buf, "\"kind\":\"grabber\",\"id\":\"ffff:ffff\"") != NULL);
-	CHECK(strstr(buf, "\"preset\":\"auto\",\"ladder\":true,\"dev\":\"ffff:ffff\",\"level\":3,\"hold\":false") != NULL);
+	CHECK(strstr(buf, "\"preset\":\"auto\",\"ladder\":true,\"anyKbps\":true,"
+		"\"amin\":0,\"amax\":0,\"dev\":\"ffff:ffff\",\"level\":3,\"hold\":false") != NULL);
 	st.set.hold = 1;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400 && strstr(buf, "\"hold\":true"));
 	CHECK(buf[strlen(buf) - 1] == '}' && buf[strlen(buf) - 2] == ']');

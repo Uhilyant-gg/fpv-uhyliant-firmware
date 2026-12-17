@@ -4,6 +4,7 @@
 #include "uh_usbdev.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── What the device is ──────────────────────────────────────────────────────────────────────────────────── */
@@ -198,8 +199,7 @@ static uint32_t scaled(uint32_t kbps, uint32_t px)
 	return kbps < 64 ? 64 : kbps;
 }
 
-const uint32_t UH_USB_LADDER_KBPS[UH_USB_LADDER_STEPS] = {100, 300, 600, 1200, 2560, 4096, 6144};
-#define LADDER_HALF_BELOW 600 /* a ladder step under this: a big picture (≥640 wide) halved, the frames kept */
+#define LADDER_HALF_BELOW 600 /* a step under this: a big picture (≥640 wide) halved, the frames kept */
 #define LADDER_FEW_FPS_BELOW 200 /* …and under this at most LADDER_FEW_FPS frames */
 #define LADDER_FEW_FPS 15
 
@@ -214,6 +214,11 @@ void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h,
 {
 	uint32_t fps, kbps;
 	int big = can_scale && src_w >= 640;
+	if (preset == UH_USB_PRESET_STEP) {
+		/* a step with no bitrate given: uh_usb_stream_params_lim gives it */
+		uh_usb_stream_params_lim(preset, UH_USB_STEP_KBPS_DEFAULT, level, 0, 0, src_w, src_h, src_fps, can_scale, out);
+		return;
+	}
 	if (preset < UH_USB_PRESET_AUTO || preset > UH_USB_PRESET_LAST)
 		preset = UH_USB_PRESET_AUTO;
 	if (level < 0)
@@ -225,21 +230,6 @@ void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h,
 	memset(out, 0, sizeof(*out));
 	out->w = src_w & ~15u;
 	out->h = src_h & ~1u;
-	if (preset >= UH_USB_PRESET_LADDER) {
-		/* a ladder step: its bitrate as it is, this device's own frames (a thermal core's 9 or 25), the picture
-		 * halved only on the low steps */
-		kbps = UH_USB_LADDER_KBPS[preset - UH_USB_PRESET_LADDER];
-		fps = src_fps;
-		if (kbps < LADDER_HALF_BELOW && big)
-			halve(src_w, src_h, out);
-		if (kbps < LADDER_FEW_FPS_BELOW && fps > LADDER_FEW_FPS)
-			fps = LADDER_FEW_FPS;
-		if (level == 0)
-			out->paused = 1;
-		out->fps = fps;
-		out->kbps = kbps;
-		return;
-	}
 	if (preset == UH_USB_PRESET_MIN && big)
 		halve(src_w, src_h, out);
 	kbps = scaled(PRESET_KBPS[preset], out->w * out->h);
@@ -259,25 +249,76 @@ void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h,
 	out->kbps = kbps < 64 ? 64 : kbps;
 }
 
-int uh_usb_preset_parse(const char *v)
+static uint32_t clamp_kbps(uint32_t k)
+{
+	return k < UH_USB_AUTO_KBPS_MIN ? UH_USB_AUTO_KBPS_MIN : (k > UH_USB_AUTO_KBPS_MAX ? UH_USB_AUTO_KBPS_MAX : k);
+}
+
+void uh_usb_stream_params_lim(int preset, uint32_t step_kbps, int level, uint32_t amin, uint32_t amax, uint32_t src_w,
+	uint32_t src_h, uint32_t src_fps, int can_scale, UhUsbStream *out)
+{
+	uint32_t kbps;
+	int big = can_scale && src_w >= 640;
+	int step = preset == UH_USB_PRESET_STEP;
+	if (!step && (preset != UH_USB_PRESET_AUTO || !amax)) {
+		uh_usb_stream_params(preset, level, src_w, src_h, src_fps, can_scale, out);
+		return;
+	}
+	if (level < 0)
+		level = 0;
+	if (level > UH_USB_LEVEL_TOP)
+		level = UH_USB_LEVEL_TOP;
+	if (!src_fps || src_fps > 30)
+		src_fps = 25;
+	memset(out, 0, sizeof(*out));
+	out->w = src_w & ~15u;
+	out->h = src_h & ~1u;
+	if (step) {
+		/* a step: its bitrate as it is, this device's own frames (a thermal core's 9 or 25), the picture halved only
+		 * on the low steps; the link level pauses it only at 0 */
+		kbps = clamp_kbps(step_kbps ? step_kbps : UH_USB_STEP_KBPS_DEFAULT);
+		if (kbps < LADDER_HALF_BELOW && big)
+			halve(src_w, src_h, out);
+	} else {
+		amax = clamp_kbps(amax);
+		if (amin > amax)
+			amin = amax;
+		kbps = level >= UH_USB_LEVEL_TOP ? amax : (level == 2 ? amax / 2 : amax / 4); /* first the bitrate… */
+		kbps = clamp_kbps(kbps < amin ? amin : kbps);
+		if (big && (level == 1 || kbps < LADDER_HALF_BELOW))
+			halve(src_w, src_h, out); /* …then a smaller picture, the frames kept (owner: smooth over sharp) */
+	}
+	out->fps = kbps < LADDER_FEW_FPS_BELOW && src_fps > LADDER_FEW_FPS ? LADDER_FEW_FPS : src_fps;
+	out->paused = level == 0;
+	out->kbps = kbps;
+}
+
+int uh_usb_preset_parse(const char *v, uint32_t *kbps)
 {
 	static const char *N[] = {"auto", "min", "bal", "max"};
-	char name[12];
+	char *end = NULL;
+	unsigned long k;
 	for (int i = 0; i < 4; i++)
 		if (v && !strcmp(v, N[i]))
 			return i;
-	for (int i = 0; v && i < UH_USB_LADDER_STEPS; i++) {
-		snprintf(name, sizeof(name), "k%u", (unsigned)UH_USB_LADDER_KBPS[i]);
-		if (!strcmp(v, name))
-			return UH_USB_PRESET_LADDER + i;
-	}
-	return -1;
+	if (!v || v[0] != 'k' || v[1] < '1' || v[1] > '9')
+		return -1;
+	k = strtoul(v + 1, &end, 10);
+	if (*end || k < UH_USB_AUTO_KBPS_MIN || k > UH_USB_AUTO_KBPS_MAX)
+		return -1;
+	if (kbps)
+		*kbps = (uint32_t)k;
+	return UH_USB_PRESET_STEP;
 }
 
-const char *uh_usb_preset_name(int preset)
+const char *uh_usb_preset_name(int preset, uint32_t kbps, char *buf, size_t n)
 {
-	static const char *N[] = {"auto", "min", "bal", "max", "k100", "k300", "k600", "k1200", "k2560", "k4096", "k6144"};
-	return preset >= 0 && preset <= UH_USB_PRESET_LAST ? N[preset] : "auto";
+	static const char *N[] = {"auto", "min", "bal", "max"};
+	if (preset == UH_USB_PRESET_STEP && buf && n) {
+		snprintf(buf, n, "k%u", (unsigned)clamp_kbps(kbps ? kbps : UH_USB_STEP_KBPS_DEFAULT));
+		return buf;
+	}
+	return preset >= 0 && preset < UH_USB_PRESET_STEP ? N[preset] : "auto";
 }
 
 /* ── Y16 → 8 bit ─────────────────────────────────────────────────────────────────────────────────────────── */

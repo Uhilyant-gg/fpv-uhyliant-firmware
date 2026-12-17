@@ -70,14 +70,13 @@ const char *uh_usb_kind_name(int kind);
 
 /* The second stream's quality. */
 enum { UH_USB_PRESET_AUTO = 0, UH_USB_PRESET_MIN = 1, UH_USB_PRESET_BAL = 2, UH_USB_PRESET_MAX = 3 };
-/* The station's ladder (owner 2026-12-16: the same steps for both cameras, «Авто · 0,1 · 0,3 · 0,6 · 1,2 · 2,5 · 4 ·
- * 6 Мбіт/с»): a fixed bitrate each, the picture and the frames follow this device (uh_usb_stream_params). Named
- * "k100"…"k6144" (kbit/s as the encoder counts them, 1024 bits); the station sends them only to a firmware that says
- * "ladder":true. */
-#define UH_USB_PRESET_LADDER 4 /* the first ladder step */
-#define UH_USB_LADDER_STEPS 7
-#define UH_USB_PRESET_LAST (UH_USB_PRESET_LADDER + UH_USB_LADDER_STEPS - 1)
-extern const uint32_t UH_USB_LADDER_KBPS[UH_USB_LADDER_STEPS];
+/* A step of the station's one set of presets (owner 2026-12-17: «Авто 1 · Авто 2 · 0,1 · 0,2 · 0,3 · 0,6 · 1 · 1,9 ·
+ * 3,4 · 6 Мбіт/с», each step's bitrate editable at the station): "k<kbit/s>" (as the encoder counts them, 1024 bits),
+ * any UH_USB_AUTO_KBPS_MIN…MAX; the picture and the frames follow this device (uh_usb_stream_params_lim). The status
+ * says "anyKbps":true. An older station's k1200 / k2560 / k4096 are steps like any other. */
+#define UH_USB_PRESET_STEP 4
+#define UH_USB_PRESET_LAST UH_USB_PRESET_STEP
+#define UH_USB_STEP_KBPS_DEFAULT 1024
 #define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 a smaller picture, 0 paused */
 
 typedef struct {
@@ -91,9 +90,19 @@ typedef struct {
  * there (else the encoder takes the device's own size). */
 void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h, uint32_t src_fps, int can_scale,
 	UhUsbStream *out);
-/* "auto", "min", "bal", "max", "k100"…"k6144" ↔ UH_USB_PRESET_*; -1 for anything else. */
-int uh_usb_preset_parse(const char *v);
-const char *uh_usb_preset_name(int preset);
+/* The same with what the station sets (owner 2026-12-17): a step's bitrate (UH_USB_PRESET_STEP, step_kbps) and
+ * «Авто»'s limits («Авто 1» / «Авто 2», each its own lowest and highest, kbit/s): «Авто» with amax > 0 runs between
+ * them — the highest on a good link, then half, then a quarter and a smaller picture (never under amin), then a pause;
+ * the device's frames kept. amax 0 = the firmware's own «Авто». */
+#define UH_USB_AUTO_KBPS_MIN 64
+#define UH_USB_AUTO_KBPS_MAX 20000
+void uh_usb_stream_params_lim(int preset, uint32_t step_kbps, int level, uint32_t amin, uint32_t amax, uint32_t src_w,
+	uint32_t src_h, uint32_t src_fps, int can_scale, UhUsbStream *out);
+/* "auto", "min", "bal", "max" ↔ UH_USB_PRESET_*, "k<kbit/s>" → UH_USB_PRESET_STEP with *kbps (may be NULL); -1 for
+ * anything else. */
+int uh_usb_preset_parse(const char *v, uint32_t *kbps);
+/* The preset's name ("k<kbit/s>" for a step, written into buf). */
+const char *uh_usb_preset_name(int preset, uint32_t kbps, char *buf, size_t n);
 
 /* Y16 (little endian, any bit depth) → 8-bit luma 16…235 with auto contrast. *lo / *hi carry the range between
  * frames (start them at 0 / 0): they follow the picture smoothly. */

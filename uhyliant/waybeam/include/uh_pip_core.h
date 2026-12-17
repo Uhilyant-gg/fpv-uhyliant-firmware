@@ -16,13 +16,16 @@
 typedef struct {
 	int stream;  /* the station takes the USB picture as its own stream (uh_thermal.h); not saved: 0 at start, the
 	              * USB camera is not read until the station asks (an older station never does) */
-	int preset;  /* the own stream's quality: UH_USB_PRESET_AUTO / MIN / BAL / MAX (uh_usbdev.h); saved */
+	int preset;  /* the own stream's quality: UH_USB_PRESET_AUTO / MIN / BAL / MAX / STEP (uh_usbdev.h); saved */
 	char dev[10];/* the USB video device the station chose ("vvvv:pppp"; "" = the first one that works); saved */
 	int level;   /* the agent's link level 0..3 (owner decision A: the own stream gives way first); not saved */
 	int pdelta;  /* the own stream's port = the video's port + pdelta (1; the station's router may map it
 	              * elsewhere); not saved */
 	int hold;    /* the station is not flying (owner 2026-12-16, «Автоперевірка 2.1.31»): the USB picture is not
 	              * read, encoded or sent; the device and every setting stay. Not saved: 0 at start */
+	uint32_t amin, amax; /* «Авто»'s bitrate limits from the station, kbit/s (owner 2026-12-17: «Авто 1» / «Авто 2»);
+	                      * amax 0 = the firmware's own tuning; saved */
+	uint32_t kbps;       /* UH_USB_PRESET_STEP's bitrate, kbit/s (the station's step, editable there); saved */
 } UhPipSettings;
 
 typedef struct {
@@ -73,7 +76,7 @@ void uh_pip_defaults(UhPipSettings *s);
 /* Clamp to the allowed values. */
 void uh_pip_sanitize(UhPipSettings *s);
 
-/* "stream=1&preset=auto&dev=534d:2109&hold=0" (any subset, any order) onto *s. Returns 1 when a saved setting changed,
+/* "stream=1&preset=k1946&amin=100&amax=1229&dev=534d:2109&hold=0" (any subset, any order) onto *s. Returns 1 when a saved setting changed,
  * 2 when only an unsaved one did, 0 when nothing, -1 on a bad key or value (err says which; *s unchanged then).
  * The old picture-in-picture keys (enabled, swap, size, corner) are accepted and ignored: older stations still send
  * them. */
