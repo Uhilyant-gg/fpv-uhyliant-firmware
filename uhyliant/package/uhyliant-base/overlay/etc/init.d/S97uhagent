@@ -4,8 +4,10 @@
 # the agent first, the first picture came 3.7–3.95 s after «▶ Політ» when the flight began ≈25 s after a restart).
 # /etc/uhagent.boot is written by the station (0600, only when it changes): the agent's config with a key of its own for
 # this camera, and the owning station's lines (owner, wkey, owner_name) the agent ignores. Whatever the file says, the
-# agent started here never has the flight controller's port nor the controls: the station turns the controls on only by
-# starting its own agent with a fresh key, exactly as before. No file = nothing starts (an older station, a new camera).
+# agent started here never has the controls (control=0, no receiver input, no failsafe values): the station turns the
+# controls on only by starting its own agent with a fresh key, exactly as before. The flight controller's port (its data,
+# read-only questions) only when this boot already holds it at that very speed (the camera's own scan, S00uhfc:
+# /tmp/uh-uart-boot): nothing here opens a port first or changes a speed. No file = nothing starts (an older station).
 # After Waybeam (S95): a full frame can be asked as soon as the agent answers.
 BOOT=${UHAGENT_BOOT:-/etc/uhagent.boot}
 AGENT=${UHAGENT_BIN:-/usr/bin/uhagent}
@@ -13,8 +15,28 @@ CONF=${UHAGENT_CONF:-/tmp/uhagent.boot.conf}
 PID=${UHAGENT_PID:-/tmp/uhagent.pid}
 SESSION=${UHAGENT_SESSION:-/tmp/uhagent.session}
 UPTIME=${UHAGENT_UPTIME:-/proc/uptime}
-# Never from the boot file: the flight controller's port and speed, the controls, the receiver input, failsafe values.
+HELD=${UHAGENT_HELD:-/tmp/uh-uart-boot /tmp/uh-fc-speed}
+# Never from the boot file: the controls, the receiver input, failsafe values (the port: below, only when held).
 NOT_AT_BOOT='^(key|control|port|baud|protocol|rc_port|rc_baud|rc_protocol|fs)='
+
+value() {
+	sed -n "s/^$1=//p" "$BOOT" | head -n 1
+}
+
+# The flight controller's port lines, only when this boot holds the port at that speed and the protocol is one the agent
+# reads; else nothing (the station puts the port in later, by its own rules).
+fc_lines() {
+	port=$(value port)
+	baud=$(value baud)
+	protocol=$(value protocol)
+	case "$port" in /dev/*) ;; *) return 0 ;; esac
+	case "$port$baud" in *[!a-zA-Z0-9/_.-]*) return 0 ;; esac
+	case "$baud" in "" | *[!0-9]*) return 0 ;; esac
+	case "$protocol" in msp | mavlink | crsf) ;; *) return 0 ;; esac
+	# shellcheck disable=SC2086
+	grep -qx "$port $baud" $HELD 2>/dev/null || return 0
+	printf 'port=%s\nbaud=%s\nprotocol=%s\n' "$port" "$baud" "$protocol"
+}
 
 case "$1" in
 start)
@@ -30,11 +52,13 @@ start)
 	{
 		grep '^key=' "$BOOT"
 		grep -Ev "$NOT_AT_BOOT" "$BOOT" | grep -Ev '^(owner|wkey|owner_name)='
+		fc_lines
 		echo control=0
 	} >"$CONF"
 	# The session file the station reads (READ_SESSION): the config without its key, the owning station, the start.
 	{
 		grep -Ev "$NOT_AT_BOOT" "$BOOT"
+		fc_lines
 		echo control=0
 		echo "started=$(cut -d. -f1 "$UPTIME")"
 	} >"$SESSION"

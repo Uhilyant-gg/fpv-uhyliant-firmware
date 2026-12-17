@@ -51,6 +51,7 @@ class UhagentBootTest(unittest.TestCase):
             UHAGENT_PID=str(self.root / "uhagent.pid"),
             UHAGENT_SESSION=str(self.root / "session"),
             UHAGENT_UPTIME=str(self.root / "uptime"),
+            UHAGENT_HELD=f"{self.root / 'uart-boot'} {self.root / 'fc-speed'}",
         )
         shell = os.environ.get("UHWG_SH", "sh").split()
         done = subprocess.run([*shell, str(INIT), *args], capture_output=True, text=True, env=env, timeout=30)
@@ -76,11 +77,42 @@ class UhagentBootTest(unittest.TestCase):
         conf = self.lines("read.conf")
         self.assertIn(f"key={KEY}", conf)
         self.assertEqual([x for x in conf if x.startswith("control=")], ["control=0"])
-        for gone in ("port=", "baud=", "protocol=", "rc_", "fs=", "owner", "wkey="):
+        for gone in ("port=", "baud=", "protocol=", "rc_", "fs=", "owner", "wkey="):  # the port is not held: none
             self.assertFalse([x for x in conf if x.startswith(gone)], gone)
         self.assertIn("encoder=127.0.0.1:80", conf)
         self.assertIn("id=st1", conf)
         self.assertIn("logger -t uhagent started at boot (status only)", self.calls())
+
+    def test_the_port_only_when_this_boot_holds_it_at_that_speed(self):
+        self.boot()
+        (self.root / "uart-boot").write_text("/dev/ttyS2 115200\n/dev/ttyS3 115200\n")
+        self.run_it("start")
+        conf = self.lines("read.conf")
+        self.assertIn("port=/dev/ttyS3", conf)
+        self.assertIn("baud=115200", conf)
+        self.assertIn("protocol=msp", conf)
+        self.assertFalse([x for x in conf if x.startswith(("rc_", "fs="))])
+        self.assertEqual([x for x in conf if x.startswith("control=")], ["control=0"])
+        self.assertIn("port=/dev/ttyS3", self.lines("session"))
+
+    def test_a_port_at_another_speed_or_an_odd_one_stays_out(self):
+        for held, text in (
+            ("/dev/ttyS3 57600\n", BOOT),
+            ("/dev/ttyS3 115200\n", BOOT.replace("protocol=msp", "protocol=ltm")),
+            ("/dev/tty;S3 115200\n", BOOT.replace("port=/dev/ttyS3", "port=/dev/tty;S3")),
+        ):
+            with self.subTest(held=held):
+                (self.root / "uart-boot").write_text(held)
+                (self.root / "uhagent.pid").unlink(missing_ok=True)
+                self.boot(text)
+                self.run_it("start")
+                self.assertFalse([x for x in self.lines("read.conf") if x.startswith(("port=", "baud="))])
+
+    def test_the_port_the_station_set_in_this_boot_counts_too(self):
+        self.boot()
+        (self.root / "fc-speed").write_text("/dev/ttyS3 115200\n")
+        self.run_it("start")
+        self.assertIn("port=/dev/ttyS3", self.lines("read.conf"))
 
     def test_the_session_names_the_owner_without_the_key(self):
         self.boot()
