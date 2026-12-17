@@ -492,7 +492,8 @@ static void *worker(void *arg)
 		UhUsbStream q;
 		uint32_t src_h = u.image_h ? u.image_h : u.h;
 		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP */
-		uh_usb_stream_params(set.preset, set.level, u.w, src_h, u.fps, !raw_only && uh_thermal_can_scale(), &q);
+		uh_usb_stream_params_lim(set.preset, set.level, set.amin, set.amax, u.w, src_h, u.fps,
+			!raw_only && uh_thermal_can_scale(), &q);
 		uh_thermal_set_port_delta(set.pdelta);
 		/* only as its own stream, only while the station asks for it; held (the station is not flying): nothing
 		 * read, encoded or sent, the device stays chosen */

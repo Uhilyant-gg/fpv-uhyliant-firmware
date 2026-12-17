@@ -13,6 +13,7 @@ void uh_pip_defaults(UhPipSettings *s)
 {
 	s->stream = 0;
 	s->preset = UH_USB_PRESET_AUTO;
+	s->amin = s->amax = 0;
 	s->dev[0] = '\0';
 	s->level = UH_USB_LEVEL_TOP;
 	s->pdelta = 1;
@@ -25,6 +26,21 @@ void uh_pip_sanitize(UhPipSettings *s)
 	s->hold = s->hold ? 1 : 0;
 	if (s->preset < UH_USB_PRESET_AUTO || s->preset > UH_USB_PRESET_LAST)
 		s->preset = UH_USB_PRESET_AUTO;
+	if (s->amax > UH_USB_AUTO_KBPS_MAX)
+		s->amax = UH_USB_AUTO_KBPS_MAX;
+	if (s->amin > s->amax)
+		s->amin = s->amax;
+}
+
+/* «Авто»'s limit: 0 (the firmware's own) or UH_USB_AUTO_KBPS_MIN…MAX kbit/s */
+static int parse_kbps(const char *v, uint32_t *out)
+{
+	char *end = NULL;
+	unsigned long k = strtoul(v, &end, 10);
+	if (!*v || *end || (k && (k < UH_USB_AUTO_KBPS_MIN || k > UH_USB_AUTO_KBPS_MAX)))
+		return -1;
+	*out = (uint32_t)k;
+	return 0;
 }
 
 /* "vvvv:pppp" (hex) or "" */
@@ -102,6 +118,11 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				return -1;
 			}
 			next.preset = p;
+		} else if (!strcmp(key, "amin") || !strcmp(key, "amax")) {
+			if (parse_kbps(val, key[1] == 'm' && key[2] == 'i' ? &next.amin : &next.amax)) {
+				snprintf(err, errlen, "%s must be 0 or %d..%d kbit/s", key, UH_USB_AUTO_KBPS_MIN, UH_USB_AUTO_KBPS_MAX);
+				return -1;
+			}
 		} else if (!strcmp(key, "dev")) {
 			if (!dev_id_ok(val)) {
 				snprintf(err, errlen, "dev must be vvvv:pppp");
@@ -127,7 +148,9 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 			return -1;
 		}
 	}
-	if (next.preset == s->preset && !strcmp(next.dev, s->dev)) {
+	if (next.amin > next.amax)
+		next.amin = next.amax; /* both in one query: the lowest never over the highest */
+	if (next.preset == s->preset && next.amin == s->amin && next.amax == s->amax && !strcmp(next.dev, s->dev)) {
 		/* only what is never kept changed (2: the own-stream wish, the link level, the port, the hold): nothing to
 		 * save */
 		int only = next.stream != s->stream || next.level != s->level || next.pdelta != s->pdelta ||
@@ -169,7 +192,8 @@ int uh_pip_settings_save(const char *path, const UhPipSettings *s)
 	f = fopen(tmp, "w");
 	if (!f)
 		return -1;
-	fprintf(f, "preset=%s\ndev=%s\n", uh_usb_preset_name(s->preset), s->dev);
+	fprintf(f, "preset=%s\namax=%u\namin=%u\ndev=%s\n", uh_usb_preset_name(s->preset), (unsigned)s->amax,
+		(unsigned)s->amin, s->dev);
 	if (fclose(f) != 0)
 		return -1;
 	return rename(tmp, path);
@@ -204,14 +228,18 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		"\"crop\":[%u,%u,%u,%u],\"error\":\"%s\","
 		"\"stream\":{\"wanted\":%s,\"on\":%s,\"pt\":99,\"kbps\":%u,\"fps\":%.1f,\"kbpsReal\":%.0f,\"ms\":%.2f,"
 		"\"errors\":%u,\"error\":\"%s\",\"w\":%u,\"h\":%u,\"fpsSet\":%u,\"paused\":%s,\"pdelta\":%d},"
-		"\"preset\":\"%s\",\"ladder\":true,\"dev\":\"%s\",\"level\":%d,\"hold\":%s,\"devices\":[",
+		"\"preset\":\"%s\",\"ladder\":true,\"steps\":[%u,%u,%u,%u,%u,%u,%u,%u],\"amin\":%u,\"amax\":%u,"
+		"\"dev\":\"%s\",\"level\":%d,\"hold\":%s,\"devices\":[",
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps, uh_usb_kind_name(st->usb.kind), st->usb.id,
 		st->src_fps, st->ms, st->crop.x, st->crop.y,
 		st->crop.w, st->crop.h, error, st->set.stream ? "true" : "false", st->stream_on ? "true" : "false",
 		st->stream_kbps, st->stream_fps, st->stream_kbps_real, st->stream_ms, st->stream_errors, serr,
 		st->stream_w, st->stream_h, st->stream_fps_set, st->stream_paused ? "true" : "false", st->set.pdelta,
-		uh_usb_preset_name(st->set.preset), st->set.dev, st->set.level, st->set.hold ? "true" : "false");
+		uh_usb_preset_name(st->set.preset), (unsigned)UH_USB_LADDER_KBPS[0], (unsigned)UH_USB_LADDER_KBPS[1],
+		(unsigned)UH_USB_LADDER_KBPS[2], (unsigned)UH_USB_LADDER_KBPS[3], (unsigned)UH_USB_LADDER_KBPS[4],
+		(unsigned)UH_USB_LADDER_KBPS[5], (unsigned)UH_USB_LADDER_KBPS[6], (unsigned)UH_USB_LADDER_KBPS[7],
+		(unsigned)st->set.amin, (unsigned)st->set.amax, st->set.dev, st->set.level, st->set.hold ? "true" : "false");
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	for (int i = 0; i < st->ndevs && i < UH_PIP_DEVS; i++) {

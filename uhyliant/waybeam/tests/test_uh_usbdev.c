@@ -167,8 +167,17 @@ static void test_auto_yields_first(void)
 static void test_ladder(void)
 {
 	UhUsbStream s;
-	/* the station's ladder: the bitrate as it is, this device's frames, the picture halved below 0,6 Mbit/s */
-	assert(uh_usb_preset_parse("k1200") == UH_USB_PRESET_LADDER + 3 && uh_usb_preset_parse("k1000") == -1);
+	/* the station's ladder (owner 2026-12-17: 0,1 · 0,2 · 0,3 · 0,6 · 1 · 1,9 · 3,4 · 6): the bitrate as it is, this
+	 * device's frames, the picture halved below 0,6 Mbit/s */
+	assert(uh_usb_preset_parse("k1024") == UH_USB_PRESET_LADDER + 4 && uh_usb_preset_parse("k200") == UH_USB_PRESET_LADDER + 1);
+	/* an older station's steps: the nearest */
+	assert(uh_usb_preset_parse("k1200") == UH_USB_PRESET_LADDER + 4 && uh_usb_preset_parse("k2560") == UH_USB_PRESET_LADDER + 5);
+	assert(uh_usb_preset_parse("k4096") == UH_USB_PRESET_LADDER + 6 && uh_usb_preset_parse("k1000") == UH_USB_PRESET_LADDER + 4);
+	assert(uh_usb_preset_parse("k0") == -1 && uh_usb_preset_parse("k12x") == -1 && uh_usb_preset_parse("k") == -1);
+	assert(uh_usb_preset_parse("k99999") == -1 && uh_usb_preset_parse("k063") == -1);
+	for (int i = UH_USB_PRESET_LADDER; i <= UH_USB_PRESET_LAST; i++)
+		assert(uh_usb_preset_parse(uh_usb_preset_name(i)) == i);
+	assert(!strcmp(uh_usb_preset_name(UH_USB_PRESET_LADDER + 6), "k3482"));
 	assert(!strcmp(uh_usb_preset_name(UH_USB_PRESET_LADDER), "k100"));
 	assert(!strcmp(uh_usb_preset_name(UH_USB_PRESET_LAST), "k6144"));
 	assert(uh_usb_preset_parse(uh_usb_preset_name(UH_USB_PRESET_LAST)) == UH_USB_PRESET_LAST);
@@ -184,10 +193,39 @@ static void test_ladder(void)
 	uh_usb_stream_params(uh_usb_preset_parse("k100"), 3, 256, 192, 9, 1, &s);
 	assert(s.kbps == 100 && s.fps == 9 && s.w == 256 && s.h == 192);
 	/* by hand: the link level pauses it only at 0 */
-	uh_usb_stream_params(uh_usb_preset_parse("k2560"), 1, 720, 576, 25, 1, &s);
-	assert(!s.paused && s.kbps == 2560);
-	uh_usb_stream_params(uh_usb_preset_parse("k2560"), 0, 720, 576, 25, 1, &s);
+	uh_usb_stream_params(uh_usb_preset_parse("k1946"), 1, 720, 576, 25, 1, &s);
+	assert(!s.paused && s.kbps == 1946);
+	uh_usb_stream_params(uh_usb_preset_parse("k1946"), 0, 720, 576, 25, 1, &s);
 	assert(s.paused);
+}
+
+static void test_auto_limits(void)
+{
+	UhUsbStream s;
+	/* «Авто 2» 0,1…1,2 (owner 2026-12-17): the highest on a good link, then half, a quarter with a smaller picture */
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 3, 100, 1229, 720, 576, 25, 1, &s);
+	assert(s.kbps == 1229 && s.fps == 25 && s.w == 720 && s.h == 576 && !s.paused);
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 2, 100, 1229, 720, 576, 25, 1, &s);
+	assert(s.kbps == 614 && s.w == 720);
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 1, 100, 1229, 720, 576, 25, 1, &s);
+	assert(s.kbps == 307 && s.w == 352 && s.h == 288 && s.fps == 25);
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 100, 1229, 720, 576, 25, 1, &s);
+	assert(s.paused);
+	/* never under the lowest; under 0,2 at most 15 frames */
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 1, 600, 1229, 720, 576, 25, 1, &s);
+	assert(s.kbps == 600);
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 1, 100, 400, 720, 576, 25, 1, &s);
+	assert(s.kbps == 100 && s.fps == 15);
+	/* a thermal core keeps its size and frames */
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 1, 100, 6144, 256, 192, 9, 1, &s);
+	assert(s.kbps == 1536 && s.w == 256 && s.fps == 9);
+	/* no limits (an older station) or a preset: as before */
+	UhUsbStream old;
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 3, 0, 0, 720, 576, 25, 1, &s);
+	uh_usb_stream_params(UH_USB_PRESET_AUTO, 3, 720, 576, 25, 1, &old);
+	assert(!memcmp(&s, &old, sizeof(s)));
+	uh_usb_stream_params_lim(UH_USB_PRESET_LADDER, 3, 100, 1229, 720, 576, 25, 1, &s);
+	assert(s.kbps == 100);
 }
 
 static void test_y16(void)
@@ -227,6 +265,7 @@ int main(void)
 	test_presets();
 	test_auto_yields_first();
 	test_ladder();
+	test_auto_limits();
 	test_y16();
 	puts("uh_usbdev: all passed");
 	return 0;
