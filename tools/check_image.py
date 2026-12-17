@@ -244,6 +244,8 @@ def check(
             errors.append("waybeam has no anti-flicker (/api/v1/flicker)")
         if b"/api/v1/picture" not in waybeam_bin:
             errors.append("waybeam has no picture settings (/api/v1/picture)")
+        if b"/api/v1/usbctl" not in waybeam_bin:
+            errors.append("waybeam has no camera 2 picture settings (/api/v1/usbctl)")
         if b"invalid IP address" not in waybeam_bin:
             errors.append("waybeam cannot send to an IPv6 address (waybeam-ipv6.patch)")
         if b"uhyliant" not in waybeam_bin:

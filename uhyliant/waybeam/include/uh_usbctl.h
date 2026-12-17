@@ -1,0 +1,17 @@
+#ifndef UH_USBCTL_H
+#define UH_USBCTL_H
+
+/*
+ * FPV Uhyliant: camera 2's picture settings on the device itself (V4L2 controls), GET /api/v1/usbctl — see
+ * include/uh_usbctl_core.h. uh_pip's worker owns the device: it tells this module when one is opened (attach: its
+ * controls read, 50 Hz power-line set, the kept choices put on it) and before it is closed (detach); the HTTP handler
+ * only touches the device between the two, under this module's lock. NOT verified on the real SSC30KQ yet.
+ */
+
+void uh_usbctl_start(void);
+void uh_usbctl_attach(int fd, const char *id);
+/* The stream started (some devices reset their controls with it): the kept choices put on again. */
+void uh_usbctl_reapply(void);
+void uh_usbctl_detach(void);
+
+#endif
