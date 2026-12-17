@@ -53,10 +53,32 @@ int main(void)
 	assert(uh_fps_ir_basis(30, 0.0, 0.4) == 30);    /* nothing encoded */
 	assert(uh_fps_ir_basis(0, 4.9, 5.0) == 5);
 
-	assert(uh_fps_status_line(line, sizeof(line), 5, 30, 1, 4.99, 4, 5) > 0);
-	assert(!strcmp(line, "sensor 5 30 kicks 1 venc 50 ir 4 5\n"));
-	assert(uh_fps_status_line(line, sizeof(line), 0, 0, 0, -1, 0, 0) > 0);
-	assert(!strcmp(line, "sensor 0 0 kicks 0 venc 0 ir 0 0\n"));
+	assert(uh_fps_status_line(line, sizeof(line), 5, 30, 1, 4.99, 4, 5, 0) > 0);
+	assert(!strcmp(line, "sensor 5 30 kicks 1 venc 50 ir 4 5 rest 0\n"));
+	assert(uh_fps_status_line(line, sizeof(line), 0, 0, 0, -1, 0, 0, 10) > 0);
+	assert(!strcmp(line, "sensor 0 0 kicks 0 venc 0 ir 0 0 rest 10\n"));
+
+	/* The rest: its rate while the lease runs, never above the start's rate nor under the mode's slowest. */
+	assert(uh_fps_target(30, 10, 115.0, 100.0) == 10);
+	assert(uh_fps_target(30, 10, 115.0, 115.0) == 30); /* the lease ran out: the full rate */
+	assert(uh_fps_target(30, 0, 115.0, 100.0) == 30);  /* not resting */
+	assert(uh_fps_target(30, 1, 115.0, 100.0) == UH_FPS_REST_MIN_FPS);
+	assert(uh_fps_target(8, 10, 115.0, 100.0) == 8);   /* a slower start rate than the rest's stays */
+	assert(uh_fps_target(0, 10, 115.0, 100.0) == 0);   /* the start rate not known: never touched */
+
+	{
+		int on = -1;
+		uint32_t fps = 0;
+		assert(uh_fps_rest_query("on=1", &on, &fps) == 0 && on == 1 && fps == UH_FPS_REST_FPS);
+		assert(uh_fps_rest_query("fps=5&on=1", &on, &fps) == 0 && on == 1 && fps == 5);
+		assert(uh_fps_rest_query("on=0", &on, &fps) == 0 && on == 0);
+		assert(uh_fps_rest_query("", &on, &fps) == -1);
+		assert(uh_fps_rest_query("on=2", &on, &fps) == -1);
+		assert(uh_fps_rest_query("on=1&fps=0", &on, &fps) == -1);
+		assert(uh_fps_rest_query("on=1&x=1", &on, &fps) == -1);
+		assert(uh_fps_rest_query("on=1x", &on, &fps) == -1);
+		assert(uh_fps_rest_query(NULL, &on, &fps) == -1);
+	}
 	puts("uh_fps_core: ok");
 	return 0;
 }
