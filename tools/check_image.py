@@ -52,6 +52,7 @@ REQUIRED = [
     "usr/share/uhyliant/waybeam-image.conf",
     "usr/bin/uhssh",
     "etc/init.d/S51uhssh",
+    "etc/init.d/S97uhagent",
 ]
 # Waybeam keys every image must set again after an update (S01uhforget, waybeam-image.conf), and the ones it must
 # leave to the station (set live).

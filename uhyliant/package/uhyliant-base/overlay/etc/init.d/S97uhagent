@@ -1,0 +1,55 @@
+#!/bin/sh
+# FPV Uhyliant: the station's agent starts at boot by itself, STATUS ONLY, so a flight begun right after a camera restart
+# or an update has its full frame and the camera's report at once (bench 2.1.33: the station had to log in and start
+# the agent first, the first picture came 3.7–3.95 s after «▶ Політ» when the flight began ≈25 s after a restart).
+# /etc/uhagent.boot is written by the station (0600, only when it changes): the agent's config with a key of its own for
+# this camera, and the owning station's lines (owner, wkey, owner_name) the agent ignores. Whatever the file says, the
+# agent started here never has the flight controller's port nor the controls: the station turns the controls on only by
+# starting its own agent with a fresh key, exactly as before. No file = nothing starts (an older station, a new camera).
+# After Waybeam (S95): a full frame can be asked as soon as the agent answers.
+BOOT=${UHAGENT_BOOT:-/etc/uhagent.boot}
+AGENT=${UHAGENT_BIN:-/usr/bin/uhagent}
+CONF=${UHAGENT_CONF:-/tmp/uhagent.boot.conf}
+PID=${UHAGENT_PID:-/tmp/uhagent.pid}
+SESSION=${UHAGENT_SESSION:-/tmp/uhagent.session}
+UPTIME=${UHAGENT_UPTIME:-/proc/uptime}
+# Never from the boot file: the flight controller's port and speed, the controls, the receiver input, failsafe values.
+NOT_AT_BOOT='^(key|control|port|baud|protocol|rc_port|rc_baud|rc_protocol|fs)='
+
+case "$1" in
+start)
+	[ -f "$BOOT" ] && [ -x "$AGENT" ] || exit 0
+	grep -q '^key=[0-9a-fA-F]\{32\}$' "$BOOT" || {
+		logger -t uhagent "boot config without a key: not started" 2>/dev/null
+		exit 0
+	}
+	if [ -f "$PID" ] && kill -0 "$(cat "$PID" 2>/dev/null)" 2>/dev/null; then
+		exit 0 # the station started its own agent already
+	fi
+	umask 077
+	{
+		grep '^key=' "$BOOT"
+		grep -Ev "$NOT_AT_BOOT" "$BOOT" | grep -Ev '^(owner|wkey|owner_name)='
+		echo control=0
+	} >"$CONF"
+	# The session file the station reads (READ_SESSION): the config without its key, the owning station, the start.
+	{
+		grep -Ev "$NOT_AT_BOOT" "$BOOT"
+		echo control=0
+		echo "started=$(cut -d. -f1 "$UPTIME")"
+	} >"$SESSION"
+	if start-stop-daemon -S -b -q -m -p "$PID" -x "$AGENT" -- "$CONF"; then
+		logger -t uhagent "started at boot (status only)" 2>/dev/null
+	else
+		rm -f "$SESSION"
+		logger -t uhagent "start at boot failed" 2>/dev/null
+	fi
+	# The agent reads its config once at its start: the copy with the key leaves RAM soon after.
+	(sleep 3 && rm -f "$CONF") </dev/null >/dev/null 2>&1 &
+	;;
+stop | restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac
