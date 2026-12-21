@@ -457,6 +457,8 @@ static void *worker(void *arg)
 	uint64_t next_scan = 0, fps_from = now_us(), cpu_us = 0, stream_retry = 0;
 	unsigned fps_count = 0, src_count = 0, since_crop = 0;
 	UhRect crop = {0, 0, 0, 0};
+	unsigned pic_changes = uh_usbctl_changes();
+	int relearn = 0; /* a picture setting changed: the next look (about a second later, settled) is taken as it is */
 	char used_for[10] = "";      /* the station's device choice the open device was found for */
 	uint32_t enc_w = 0, enc_h = 0; /* the own stream's encoder picture as opened */
 	(void)arg;
@@ -551,6 +553,11 @@ static void *worker(void *arg)
 			continue;
 		}
 		set_error("");
+		if (uh_usbctl_changes() != pic_changes) {
+			pic_changes = uh_usbctl_changes();
+			relearn = 1;
+			since_crop = 0;
+		}
 		if (!u.crop_bands) /* not a grabber: its picture as it is (a thermal core's without its data rows) */
 			crop = (UhRect){0, 0, u.w, src_h};
 
@@ -595,7 +602,9 @@ static void *worker(void *arg)
 					: uh_pip_yuyv_active(f, u.w, u.h, u.stride, u.fourcc == V4L2_PIX_FMT_UYVY);
 				UhRect was = crop;
 				since_crop = 0;
-				crop = uh_pip_crop_merge(crop, seen);
+				crop = uh_pip_crop_step(crop, seen, relearn);
+				if (seen.w && seen.h)
+					relearn = 0;
 				if (crop.x != was.x || crop.y != was.y || crop.w != was.w || crop.h != was.h) {
 					fprintf(stderr, "[uh_pip] USB picture %ux%u at %u,%u (black bands cut off)\n", crop.w,
 						crop.h, crop.x, crop.y);

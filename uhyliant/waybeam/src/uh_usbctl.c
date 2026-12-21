@@ -16,6 +16,7 @@
 #define UH_USBCTL_CONF "/etc/uhusbctl.conf"
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_changes; /* atomics: read by uh_pip's worker without g_lock */
 static int g_fd = -1;
 static UhUcLive g_live;
 static UhUcStore g_store;
@@ -139,6 +140,7 @@ static int handle(int fd, const HttpRequest *req, void *ctx)
 				continue;
 			}
 			uh_uc_keep(&g_store, g_live.id, i, want[i]);
+			__atomic_add_fetch(&g_changes, 1, __ATOMIC_RELEASE);
 		}
 		if (uh_uc_save(UH_USBCTL_CONF, &g_store) != 0)
 			fprintf(stderr, "[uh_usbctl] could not save %s\n", UH_USBCTL_CONF);
@@ -190,6 +192,11 @@ void uh_usbctl_reapply(void)
 	if (g_fd >= 0)
 		apply_kept();
 	pthread_mutex_unlock(&g_lock);
+}
+
+unsigned uh_usbctl_changes(void)
+{
+	return __atomic_load_n(&g_changes, __ATOMIC_ACQUIRE);
 }
 
 void uh_usbctl_detach(void)

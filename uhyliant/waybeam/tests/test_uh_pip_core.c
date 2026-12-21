@@ -240,6 +240,20 @@ static void test_black_bands(void)
 		k = uh_pip_crop_merge(k, (UhRect){14, 40, 690, 480});
 		CHECK(k.x == 14 && k.y == 30 && k.w == 690 && k.h == 500);
 	}
+	/* Bench 2.1.44 bug 6 (owner's drone, 2026-12-22): camera 2's brightness at max greys the grabber's bands, the whole
+	 * picture is seen and kept; brightness back to «Авто» darkened them again, but the merge only grows, so black
+	 * edges stayed until a reboot. After a picture setting changed the bands are learnt anew. */
+	{
+		UhRect k = {14, 10, 698, 548};
+		k = uh_pip_crop_step(k, (UhRect){0, 0, 720, 576}, 1); /* brightness max: no bands to cut */
+		CHECK(k.x == 0 && k.w == 720 && k.h == 576);
+		k = uh_pip_crop_step(k, (UhRect){14, 10, 698, 548}, 1); /* «Авто» again: the bands are cut off again */
+		CHECK(k.x == 14 && k.y == 10 && k.w == 698 && k.h == 548);
+		k = uh_pip_crop_step(k, (UhRect){40, 10, 640, 548}, 0); /* a dark scene edge later: no smaller */
+		CHECK(k.x == 14 && k.w == 698);
+		k = uh_pip_crop_step(k, (UhRect){0, 0, 0, 0}, 1); /* a black frame tells nothing, even when learning */
+		CHECK(k.x == 14 && k.w == 698);
+	}
 }
 
 int main(void)

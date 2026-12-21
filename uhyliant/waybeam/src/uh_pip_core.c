@@ -343,3 +343,10 @@ UhRect uh_pip_crop_merge(UhRect kept, UhRect seen)
 	b = kept.y + kept.h > seen.y + seen.h ? kept.y + kept.h : seen.y + seen.h;
 	return (UhRect){l, t, r - l, b - t};
 }
+
+UhRect uh_pip_crop_step(UhRect kept, UhRect seen, int relearn)
+{
+	if (relearn && seen.w && seen.h)
+		return seen;
+	return uh_pip_crop_merge(kept, seen);
+}

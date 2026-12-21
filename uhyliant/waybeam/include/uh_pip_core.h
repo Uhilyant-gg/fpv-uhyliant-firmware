@@ -102,5 +102,9 @@ UhRect uh_pip_nv12_active(const uint8_t *y, uint32_t w, uint32_t h, uint32_t str
 /* Bands are the grabber's own and do not move: the crop kept is the smallest seen (a dark edge of the scene may
  * look like a band for a while). `kept` w = 0 = nothing seen yet. */
 UhRect uh_pip_crop_merge(UhRect kept, UhRect seen);
+/* One look at the bands: merged into what is kept, or — `relearn`, a picture setting of the device changed
+ * (brightness at max greys the bands; back to «Авто» they are black again) — taken as it is. A frame black all over
+ * tells nothing either way. */
+UhRect uh_pip_crop_step(UhRect kept, UhRect seen, int relearn);
 
 #endif /* UH_PIP_CORE_H */
