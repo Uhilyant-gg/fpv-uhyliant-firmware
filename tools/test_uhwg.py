@@ -25,21 +25,36 @@ CAMERA_PUB = "C" * 43 + "="
 HUB_KEY = "H" * 43 + "="
 HUB_ID = hashlib.sha256(HUB_KEY.encode()).hexdigest()[:32]
 CAMERA_ID = hashlib.sha256(CAMERA_PUB.encode()).hexdigest()[:32]
+ST1, ST2, ST3 = ("1" * 43 + "=", "2" * 43 + "=", "3" * 43 + "=")  # three stations of the camera's group
+ST1_ID, ST3_ID = "a1" * 16, "a3" * 16
 
 WG_STUB = r"""#!/bin/sh
+# kernel WireGuard with many peers: wgstate/peers has «<key> <allowed> <endpoint|-> <removed 0|1>»; the hub's (the
+# key in wg.conf) endpoint and keepalives are also in wgstate/endpoint and wgstate/keepalive, as before
 S=$UHWG_ROOT/wgstate
 mkdir -p "$S"
+touch "$S/peers"
+hub=$(sed -n 's/^hub_key=//p' "$UHWG_ROOT/etc/uhyliant/wg.conf" 2>/dev/null)
+field() { awk -v k="$1" -v f="$2" '$1 == k { print $f; exit }' "$S/peers"; }
+keep() { # $1 key $2 allowed $3 endpoint
+	awk -v k="$1" '$1 != k' "$S/peers" >"$S/peers.new"
+	echo "$1 ${2:--} ${3:--}" >>"$S/peers.new"
+	mv "$S/peers.new" "$S/peers"
+}
 case "$1" in
 pubkey) cat >/dev/null; echo "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" ;;
 set)
 	shift 2
+	p=
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		listen-port) echo "$2" >"$S/listen"; shift 2 ;;
-		persistent-keepalive) echo "$2" >>"$S/keepalive"; shift 2 ;;
-		private-key | allowed-ips) shift 2 ;;
-		peer) echo "$2" >"$S/peer"; shift 2 ;;
-		endpoint) echo "$2" >"$S/endpoint"; shift 2 ;;
+		persistent-keepalive) [ "$p" = "$hub" ] && echo "$2" >>"$S/keepalive"; shift 2 ;;
+		private-key) shift 2 ;;
+		allowed-ips) keep "$p" "$2" "$(field "$p" 3)"; shift 2 ;;
+		peer) p=$2; echo "$2" >"$S/peer"; [ -n "$(field "$p" 1)" ] || keep "$p" - -; shift 2 ;;
+		endpoint) keep "$p" "$(field "$p" 2)" "$2"; [ "$p" = "$hub" ] && echo "$2" >"$S/endpoint"; shift 2 ;;
+		remove) awk -v k="$p" '$1 != k' "$S/peers" >"$S/peers.new"; mv "$S/peers.new" "$S/peers"; shift ;;
 		*) shift ;;
 		esac
 	done ;;
@@ -49,9 +64,15 @@ show)
 	latest-handshakes)
 		# like the kernel: the time of the last handshake stays after the hub is gone
 		if [ -n "$ep" ] && [ "$ep" = "$(cat "$UHWG_ROOT/hub_at" 2>/dev/null)" ]; then date +%s >"$S/hs"; fi
-		echo "$(cat "$S/peer") $(cat "$S/hs" 2>/dev/null || echo 0)" ;;
-	endpoints) echo "$(cat "$S/peer") $ep" ;;
-	transfer) echo "$(cat "$S/peer") $(cat "$UHWG_ROOT/rx" 2>/dev/null || echo 10) 20" ;;
+		[ -n "$hub" ] && echo "$hub $(cat "$S/hs" 2>/dev/null || echo 0)"
+		# a station answers when the camera points at its address (file at_<its endpoint>)
+		awk '$1 != "'"$hub"'" { print $1, $3 }' "$S/peers" | while read -r k e; do
+			if [ -e "$UHWG_ROOT/at_$e" ]; then echo "$k $(date +%s)"; else echo "$k 0"; fi
+		done ;;
+	endpoints) [ -n "$hub" ] && echo "$hub $ep"; awk '$1 != "'"$hub"'" { print $1, $3 }' "$S/peers" ;;
+	transfer)
+		[ -n "$hub" ] && echo "$hub $(cat "$UHWG_ROOT/rx" 2>/dev/null || echo 10) 20"
+		awk '$1 != "'"$hub"'" { print $1, 5, 6 }' "$S/peers" ;;
 	esac ;;
 esac
 """
@@ -64,6 +85,8 @@ case "$*" in
 "-4 route get "*) cat "$UHWG_ROOT/routeto_$4" 2>/dev/null ;;
 "-6 -o address show scope global") cat "$UHWG_ROOT/v6addr" 2>/dev/null ;;
 "-o address show scope global") cat "$UHWG_ROOT/addrs" 2>/dev/null ;;
+"route replace "* | "route del "*) echo "$*" >>"$UHWG_ROOT/routes.log" ;;
+"address add "*) echo "$3" >>"$UHWG_ROOT/addresses.log" ;;
 "route show default") cat "$UHWG_ROOT/defroute" 2>/dev/null ;;
 esac
 exit 0
@@ -97,6 +120,7 @@ class Meet:
 
     def __init__(self):
         self.records, self.tokens, self.puts, self.gets = {}, {}, [], []
+        self.passes, self.removed, self.removed_asks = {}, {}, []  # /v1/cam/<id>/removed (the camera's cloud pass)
         self.public = {CAMERA_ID: "198.51.100.20", HUB_ID: "203.0.113.5"}
         meet = self
 
@@ -113,6 +137,13 @@ class Meet:
                 self.wfile.write(data)
 
             def do_GET(self):
+                parts = self.path.split("/")
+                if len(parts) == 5 and parts[1:3] == ["v1", "cam"] and parts[4] == "removed":
+                    token = (self.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+                    meet.removed_asks.append((parts[3], token))
+                    if meet.passes.get(parts[3]) != token:
+                        return self._send(403, {"error": "token"})
+                    return self._send(200, {"removed": meet.removed.get(parts[3], [])})
                 key = self.path.rsplit("/", 1)[-1]
                 meet.gets.append(key)
                 if key not in meet.records:
@@ -655,6 +686,177 @@ class UhwgTest(unittest.TestCase):
         self.assertEqual(self.got([]), [])
         self.assertEqual(self.started(), [])
         self.assertEqual(self.state("keepalive").split(), after_up, "a live link: no packets forced")
+
+    # --- many stations (plan «акаунти і групи», step 4) -------------------------------------------------------------
+    def peers_now(self):
+        """wg's peers other than the hub: {key: (allowed, endpoint)}."""
+        try:
+            lines = (self.root / "wgstate/peers").read_text().split("\n")
+        except OSError:
+            return {}
+        out = {}
+        for line in lines:
+            f = line.split()
+            if len(f) == 3 and f[0] != HUB_KEY:
+                out[f[0]] = (f[1], f[2])
+        return out
+
+    def kept(self):
+        path = self.root / "etc/uhyliant/wg.peers"
+        return path.read_text().split("\n") if path.exists() else []
+
+    def note(self, armed, at):
+        (self.root / "tmp").mkdir(exist_ok=True)
+        (self.root / "tmp/uh_station").write_text(f"at={at}\narmed={armed}\nstation=10.0.0.9\n")
+
+    def test_stations_added_removed_and_set_at_once_and_kept(self):
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        done = self.run_uhwg("peer", "add", ST1, "10.48.0.2/32", ST1_ID, "198.51.100.7:51850", clock=100)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.peers_now(), {ST1: ("10.48.0.2/32", "198.51.100.7:51850")})
+        self.assertIn("route replace 10.48.0.2/32 dev wg0", (self.root / "routes.log").read_text())
+        self.assertEqual(self.kept()[0], f"{ST1} 10.48.0.2/32 {ST1_ID} 198.51.100.7:51850")
+        listed = self.run_uhwg("peer", "list").stdout
+        self.assertIn(f"peer={ST1} allowed=10.48.0.2/32 meet={ST1_ID} endpoint=198.51.100.7:51850 handshake=-1", listed)
+        # the whole list at once: ST1 gone, ST2 and ST3 in
+        whole = f"peer={ST2} 10.48.0.3/32 - -\npeer={ST3} 10.48.0.4/32 {ST3_ID} -\n"
+        self.assertEqual(self.run_uhwg("peer", "set", stdin=whole, clock=100).returncode, 0)
+        self.assertEqual(set(self.peers_now()), {ST2, ST3})
+        self.assertIn("route del 10.48.0.2/32 dev wg0", (self.root / "routes.log").read_text())
+        self.assertEqual(self.run_uhwg("peer", "del", ST2, clock=100).returncode, 0)
+        self.assertEqual(set(self.peers_now()), {ST3})
+        # the hub untouched all along
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+        # kept: after a restart (or a reboot) the link comes up with them
+        self.run_uhwg("down")
+        (self.root / "wgstate/peers").unlink()
+        self.run_uhwg("up", clock=100)
+        self.assertEqual(self.peers_now(), {ST3: ("10.48.0.4/32", "-")})
+        self.assertIn("peers=1", self.run_uhwg("status").stdout)
+        # down: changes only kept, applied at the next up
+        self.run_uhwg("down")
+        self.run_uhwg("peer", "add", ST1, "10.48.0.2/32", clock=100)
+        self.assertEqual(len([x for x in self.kept() if x]), 2)
+
+    def test_bad_stations_refused(self):
+        self.run_uhwg("set", stdin=self.config())
+        for args in (
+            ("x", "10.48.0.2/32"),
+            (ST1, "10.48.0.0/16"),  # a station is one address, never a network
+            (ST1, "10.48.0.2/32", "nothex"),
+            (ST1, "10.48.0.2/32", "-", "a name:1"),
+            (HUB_KEY, "10.48.0.2/32"),  # the hub is wg.conf's
+        ):
+            self.assertEqual(self.run_uhwg("peer", "add", *args).returncode, 2, args)
+        for whole in (
+            f"peer={ST1} 10.48.0.2/32 - - extra\n",
+            f"peer={ST1} 10.48.0.2/32 - -\npeer={ST1} 10.48.0.3/32 - -\n",
+            "".join(f"peer={chr(65 + i // 26)}{chr(65 + i % 26)}{'A' * 41}= 10.48.0.{i}/32 - -\n" for i in range(33)),
+        ):
+            self.assertEqual(self.run_uhwg("peer", "set", stdin=whole).returncode, 2, whole[:60])
+        self.assertEqual(self.kept(), [])
+
+    def test_no_change_while_armed(self):
+        """FLIGHT SAFETY (the plan's main rule): no station, pass or password change acts on an armed drone."""
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.run_uhwg("peer", "add", ST1, "10.48.0.2/32", clock=100)
+        self.note(1, 95)
+        for done in (
+            self.run_uhwg("peer", "add", ST2, "10.48.0.3/32", clock=100),
+            self.run_uhwg("peer", "del", ST1, clock=100),
+            self.run_uhwg("peer", "set", stdin="", clock=100),
+            self.run_uhwg("token", "set", stdin="p" * 40, clock=100),
+        ):
+            self.assertEqual(done.returncode, 3, done.stderr)
+            self.assertIn("armed", done.stderr)
+        self.assertEqual(set(self.peers_now()), {ST1})
+        self.assertEqual(self.run_uhwg("token", "hash").stdout.strip(), "none")
+        # landed (the station notes it at once) / unknown (no flight controller: the station decides) / an old note
+        for armed, at in ((0, 99), ("u", 99), (1, 30)):
+            self.note(armed, at)
+            self.assertEqual(self.run_uhwg("peer", "add", ST2, "10.48.0.3/32", clock=100).returncode, 0, (armed, at))
+
+    def test_stations_only_no_hub(self):
+        """Step 5 (per-station tunnels): a config with no hub at all; the camera still publishes itself."""
+        cfg = f"address=10.49.0.5/16\naddress=10.47.1.0/16\nlisten=51848\nkeepalive=15\nmeet={self.meet.url}\n"
+        self.assertEqual(self.run_uhwg("set", stdin=cfg).returncode, 0)
+        self.run_uhwg("peer", "add", ST1, "10.48.0.2/32", "-", "198.51.100.7:51850")
+        self.assertEqual(self.run_uhwg("up", clock=100).returncode, 0)
+        self.assertEqual((self.root / "addresses.log").read_text().split(), ["10.49.0.5/16", "10.47.1.0/16"])
+        self.assertEqual(self.peers_now(), {ST1: ("10.48.0.2/32", "198.51.100.7:51850")})
+        self.run_uhwg("watch-turn", clock=105)
+        self.assertIn(CAMERA_ID, self.meet.records, "published without a hub")
+        # half a hub, or the hub's id without a hub: refused
+        for extra in (f"hub_key={HUB_KEY}\n", "allowed=10.47.0.0/16\n", f"meet_hub={HUB_ID}\n", "endpoint=192.0.2.1:1\n"):
+            self.assertEqual(self.run_uhwg("set", stdin=cfg + extra).returncode, 2, extra)
+        self.assertEqual(self.run_uhwg("set", stdin="listen=1\n").returncode, 2, "no address")
+
+    def test_a_station_is_looked_up_while_its_tunnel_is_stale(self):
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.run_uhwg("peer", "add", ST1, "10.48.0.2/32", ST1_ID, clock=100)
+        self.meet.public[ST1_ID] = "203.0.113.77"
+        self.meet.records[ST1_ID] = {"v": 1, "port": 51850}
+        self.heartbeat(100, 3)
+        self.assertEqual(self.peers_now()[ST1][1], "203.0.113.77:51850")
+        self.put("at_203.0.113.77:51850", "")  # it answers there: a fresh handshake
+        asked = self.meet.gets.count(ST1_ID)
+        for t in range(103, 300):
+            self.run_uhwg("watch-turn", clock=t)
+            self.put("rx", str(100 + t))
+        self.assertEqual(self.meet.gets.count(ST1_ID), asked, "a live tunnel: never looked up")
+
+    def test_removed_stations_dropped_by_the_camera_on_the_ground_only(self):
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.run_uhwg("peer", "set", stdin=f"peer={ST1} 10.48.0.2/32 - -\npeer={ST2} 10.48.0.3/32 - -\n", clock=100)
+        self.assertEqual(self.run_uhwg("token", "set", stdin="p" * 40 + "\n", clock=100).returncode, 0)
+        self.assertEqual(self.run_uhwg("token", "hash").stdout.strip(), hashlib.sha256(b"p" * 40).hexdigest())
+        self.meet.passes[CAMERA_ID] = "p" * 40
+        self.meet.removed[CAMERA_ID] = [ST1, HUB_KEY, "not a key"]
+        # no note, armed, unknown: nothing asked, nothing dropped
+        for armed in (None, 1, "u"):
+            if armed is not None:
+                self.note(armed, 100)
+            self.run_uhwg("removed-tick", clock=100)
+            self.assertEqual(set(self.peers_now()), {ST1, ST2}, armed)
+        self.assertEqual(self.meet.removed_asks, [])
+        # on the ground: ST1 dropped (wg and kept), ST2 stays, the hub is never the cloud's to take
+        self.note(0, 100)
+        self.run_uhwg("removed-tick", clock=100)
+        self.assertEqual(self.meet.removed_asks, [(CAMERA_ID, "p" * 40)])
+        self.assertEqual(set(self.peers_now()), {ST2})
+        self.assertEqual([x.split()[0] for x in self.kept() if x], [ST2])
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+        # a wrong pass: refused by the cloud, nothing dropped
+        self.meet.removed[CAMERA_ID] = [ST2]
+        self.meet.passes[CAMERA_ID] = "q" * 40
+        self.run_uhwg("removed-tick", clock=100)
+        self.assertEqual(set(self.peers_now()), {ST2})
+        # by itself in watch: every REMOVED_S, not at every turn
+        self.meet.passes[CAMERA_ID] = "p" * 40
+        self.put("hub_at", "192.0.2.1:51847")
+        for t in range(101, 160):
+            self.note(0, t)
+            self.put("rx", str(t))
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(len(self.meet.removed_asks), 2, "not yet: asked at 100")
+        self.note(0, 220)
+        self.put("rx", "220")
+        self.run_uhwg("watch-turn", clock=220)
+        self.assertEqual(self.peers_now(), {})
+
+    def test_lost_forgets_stations_and_pass(self):
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("peer", "add", ST1, "10.48.0.2/32")
+        self.run_uhwg("token", "set", stdin="p" * 40)
+        self.run_uhwg("clear")
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.run_uhwg("token", "hash").stdout.strip(), "none")
+        self.assertEqual(self.run_uhwg("token", "set", stdin="short").returncode, 2)
 
 
 if __name__ == "__main__":
