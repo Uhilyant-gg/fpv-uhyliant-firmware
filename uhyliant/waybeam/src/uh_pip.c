@@ -7,7 +7,12 @@
  * Load on the camera's CPU: each USB picture goes as it is into the hardware encoder (DIVP, or one CPU move); the
  * grabber is asked for its own rate (usb_want_fps), uh_thermal_push takes only the pictures the preset and the link
  * want (uh_usb_stream_params). Nothing is composed into the main video (removed 2026-12-16).
+ *
+ * A device that gives only MJPG (owner 2026-12-22) is decoded here, in this thread, below the main video's priority
+ * (nice) and only as often as the core has room for (uh_mjpeg_gov): a picture nobody wants is not decoded, a broken
+ * one never reaches the encoder.
  */
+#include "uh_mjpeg_core.h"
 #include "uh_pip.h"
 #include "uh_pip_core.h"
 #include "uh_thermal.h"
@@ -26,6 +31,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,6 +50,7 @@ typedef struct {
 	uint32_t image_h;     /* a thermal core's picture rows (its temperature rows under them are not sent) */
 	int kind;             /* UH_USB_GRABBER / THERMAL / CAMERA */
 	int crop_bands;       /* an analogue grabber: its black bands are cut off */
+	int half;             /* MJPG too big for the CPU: decoded at half its size, always */
 	char id[10];          /* "vvvv:pppp" */
 	int streaming;
 	void *mem[UH_PIP_BUFS];
@@ -120,6 +127,134 @@ static const char *fourcc_text(uint32_t f, char out[5])
 	out[3] = (char)((f >> 24) & 0xff);
 	out[4] = '\0';
 	return out;
+}
+
+/* ── MJPG: decoded on the CPU, as often as there is room ───────────────────────────────────────────────────────── */
+#define UH_PIP_NICE 10 /* this thread's priority while it decodes: the main video, the agent and the sound go first */
+#define UH_PIP_TEMP "/sys/class/mstar/msys/TEMP_R" /* «Temperature 71» */
+#define UH_PIP_BAD_RUN 60 /* broken pictures in a row: told to the station («format» says what kind) */
+
+typedef struct {
+	UhMjpeg *dec;
+	UhMjpegGov gov;
+	uint64_t from, cpu_us;         /* the second being counted: since when, this thread's CPU time for pictures */
+	uint32_t tried, bad, bad_run;  /* pictures in it; broken ones since the stream began; …in a row */
+	unsigned long long total, idle; /* /proc/stat at the last look */
+	int niced, told_paused;
+} Mjpg;
+
+/* The whole core's load since the last call, %; -1 = not known (the first call). */
+static int cpu_busy(Mjpg *m)
+{
+	unsigned long long v[8] = {0}, total = 0, idle, was_total = m->total, was_idle = m->idle;
+	FILE *f = fopen("/proc/stat", "r");
+	int n = 0;
+	if (f) {
+		n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+		fclose(f);
+	}
+	if (n < 5)
+		return -1;
+	for (int i = 0; i < 8; i++)
+		total += v[i];
+	idle = v[3] + v[4];
+	m->total = total;
+	m->idle = idle;
+	if (!was_total || total <= was_total || idle < was_idle)
+		return -1;
+	return (int)(100 - (idle - was_idle) * 100 / (total - was_total));
+}
+
+static int chip_temp(void)
+{
+	FILE *f = fopen(UH_PIP_TEMP, "r");
+	int t = 0;
+	if (f) {
+		if (fscanf(f, "%*[^0-9]%d", &t) != 1)
+			t = 0;
+		fclose(f);
+	}
+	return t > 0 && t < 200 ? t : 0;
+}
+
+/* The device is being read: a decoder and a fresh budget. 0 = ready. */
+static int mjpg_start(Mjpg *m)
+{
+	uh_mjpeg_free(m->dec);
+	m->dec = uh_mjpeg_new();
+	uh_mjpeg_gov_start(&m->gov);
+	m->from = 0;
+	m->bad = m->bad_run = 0;
+	m->told_paused = 0;
+	if (!m->niced && setpriority(PRIO_PROCESS, 0, UH_PIP_NICE) == 0) /* 0 = this thread only (Linux) */
+		m->niced = 1;
+	return m->dec ? 0 : -1;
+}
+
+static void mjpg_stop(Mjpg *m)
+{
+	uh_mjpeg_free(m->dec);
+	m->dec = NULL;
+	if (m->niced && setpriority(PRIO_PROCESS, 0, 0) == 0)
+		m->niced = 0;
+}
+
+/* Once a second: what the core has room for. want = pictures a second the preset and the link want. */
+static void mjpg_look(Mjpg *m, uint64_t now, uint32_t want)
+{
+	if (!m->from) {
+		m->from = now;
+		m->tried = 0;
+		m->cpu_us = 0;
+		m->total = 0;
+		(void)cpu_busy(m);
+		return;
+	}
+	if (now - m->from < 1000000u)
+		return;
+	UhMjpegLook l = {
+		.want = want,
+		.ms = (uint32_t)((now - m->from) / 1000u),
+		.tried = m->tried,
+		.cpu_ms = (uint32_t)(m->cpu_us / 1000u),
+		.busy = cpu_busy(m),
+		.temp = chip_temp(),
+	};
+	uh_mjpeg_gov_look(&m->gov, &l);
+	m->from = now;
+	m->tried = 0;
+	m->cpu_us = 0;
+	if ((m->gov.fps == 0) != m->told_paused) {
+		m->told_paused = m->gov.fps == 0;
+		fprintf(stderr, "[uh_pip] MJPG %s: %.1f ms a picture, the rest of the core %.0f %%, chip %d C\n",
+			m->told_paused ? "paused for the main video" : "again", m->gov.ms, m->gov.others, l.temp);
+	}
+	pthread_mutex_lock(&g_lock);
+	g_st.mjpg.fps = m->gov.fps;
+	g_st.mjpg.ms = m->gov.ms;
+	g_st.mjpg.bad = m->bad;
+	g_st.mjpg.why = m->gov.why == UH_MJPEG_CPU ? "cpu" : (m->gov.why == UH_MJPEG_HEAT ? "heat" : "");
+	pthread_mutex_unlock(&g_lock);
+}
+
+/* One picture of the device: decoded at the encoder's size and into it. 0 = sent. */
+static int mjpg_push(Mjpg *m, const uint8_t *jpg, size_t len, uint32_t w, uint32_t h, int half, uint64_t pts)
+{
+	uint64_t cpu = thread_cpu_us();
+	UhMjpegPic pic;
+	int r = uh_mjpeg_decode(m->dec, jpg, len, w, h, half, &pic);
+	if (r == UH_MJPEG_OK) {
+		m->bad_run = 0;
+		r = uh_thermal_push_nv12(pic.y, pic.uv, pic.stride, pic.w, pic.h, pts);
+	} else {
+		m->bad++;
+		m->bad_run++;
+		if (m->bad == 1 || m->bad_run == UH_PIP_BAD_RUN)
+			fprintf(stderr, "[uh_pip] MJPG picture not taken (%d, %u bytes, %u so far)\n", r, (unsigned)len, m->bad);
+	}
+	m->tried++;
+	m->cpu_us += thread_cpu_us() - cpu;
+	return r;
 }
 
 /* ── V4L2 ───────────────────────────────────────────────────────────────────────────────────────────────────── */
@@ -271,6 +406,8 @@ static int usb_scan(const char *want_id, UhUsbChoice *chosen, UhUsbInfo *chosen_
 			d->width = c->w;
 			d->height = c->image_h ? c->image_h : c->h;
 			d->fps = c->fps;
+			if (!c->supported || c->fourcc == UH_FCC_MJPG)
+				uh_usb_formats_text(&info[ndevs], d->offers, sizeof(d->offers));
 			if (want_id[0] && !strcmp(want_id, d->id))
 				pick = ndevs;
 			if (first_ok < 0 && c->supported)
@@ -308,7 +445,12 @@ static void usb_publish(const Usb *u, const char *card, uint32_t any_fourcc, uin
 		g_st.usb.fps = fps;
 		g_st.usb.kind = u->kind;
 		snprintf(g_st.usb.id, sizeof(g_st.usb.id), "%s", u->id);
+		memset(&g_st.mjpg, 0, sizeof(g_st.mjpg));
+		g_st.mjpg.on = u->fourcc == V4L2_PIX_FMT_MJPEG;
+		g_st.mjpg.half = u->half;
+		g_st.mjpg.fps = UH_MJPEG_FPS_START;
 	} else {
+		g_st.mjpg.on = 0;
 		g_st.ndevs = 0;
 	}
 	pthread_mutex_unlock(&g_lock);
@@ -352,6 +494,7 @@ static int usb_find(Usb *u, const char *want_id)
 	u->w = u->h = u->stride = u->image_h = 0;
 	u->kind = c.kind;
 	u->crop_bands = c.crop_bands;
+	u->half = 0;
 	u->id[0] = '\0';
 	if (in.vid)
 		snprintf(u->id, sizeof(u->id), "%04x:%04x", in.vid, in.pid);
@@ -363,12 +506,15 @@ static int usb_find(Usb *u, const char *want_id)
 		fmt.fmt.pix.pixelformat = c.fourcc;
 		fmt.fmt.pix.field = V4L2_FIELD_ANY;
 		if (xioctl(u->fd, VIDIOC_S_FMT, &fmt) == 0 && fmt.fmt.pix.pixelformat == c.fourcc &&
-		    fmt.fmt.pix.width >= 64 && fmt.fmt.pix.height >= 48) {
+		    fmt.fmt.pix.width >= 64 && fmt.fmt.pix.height >= 48 &&
+		    (c.fourcc != V4L2_PIX_FMT_MJPEG ||
+		     (fmt.fmt.pix.width <= UH_MJPEG_MAX_W && fmt.fmt.pix.height <= UH_MJPEG_MAX_H))) {
 			uint32_t bpp = c.fourcc == V4L2_PIX_FMT_NV12 || c.fourcc == V4L2_PIX_FMT_GREY ? 1 : 2;
 			u->fourcc = c.fourcc;
 			u->w = fmt.fmt.pix.width;
 			u->h = fmt.fmt.pix.height;
 			u->image_h = c.image_h && c.image_h <= u->h ? c.image_h : u->h;
+			u->half = c.fourcc == V4L2_PIX_FMT_MJPEG && u->w * u->h > UH_USB_MJPG_FULL_PX;
 			u->stride = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : u->w * bpp;
 			memset(&parm, 0, sizeof(parm));
 			parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -385,6 +531,11 @@ static int usb_find(Usb *u, const char *want_id)
 	fprintf(stderr, "[uh_pip] USB video %s %s \"%s\" (%s): %s %ux%u (picture %u rows) %u fps%s%s\n", u->path, u->id,
 		in.card, uh_usb_kind_name(c.kind), u->fourcc ? "using" : "not supported", u->w, u->h, u->image_h, fps,
 		c.supported ? "" : " - ", c.reason);
+	{
+		char all[512]; /* a device not seen before: what it gives, from the camera's log */
+		uh_usb_formats_text(&in, all, sizeof(all));
+		fprintf(stderr, "[uh_pip] %s gives %s\n", u->id, all);
+	}
 	return 0;
 }
 
@@ -461,7 +612,9 @@ static void *worker(void *arg)
 	int relearn = 0; /* a picture setting changed: the next look (about a second later, settled) is taken as it is */
 	char used_for[10] = "";      /* the station's device choice the open device was found for */
 	uint32_t enc_w = 0, enc_h = 0; /* the own stream's encoder picture as opened */
+	Mjpg mj;
 	(void)arg;
+	memset(&mj, 0, sizeof(mj));
 
 	while (g_run) {
 		UhPipSettings set;
@@ -498,8 +651,23 @@ static void *worker(void *arg)
 		UhUsbStream q;
 		uint32_t src_h = u.image_h ? u.image_h : u.h;
 		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP */
-		uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.w, src_h, u.fps,
-			!raw_only && uh_thermal_can_scale(), &q);
+		int mjpg = u.fourcc == V4L2_PIX_FMT_MJPEG;
+		if (mjpg) { /* the decoder itself gives the whole picture or half of it; too big ones always half */
+			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.half ? u.w / 2 : u.w,
+				u.half ? src_h / 2 : src_h, u.fps, !u.half, &q);
+			if (mj.dec) {
+				mjpg_look(&mj, now, q.fps);
+				if (!mj.gov.fps)
+					q.paused = 1;
+				else if (mj.gov.fps < q.fps)
+					q.fps = uh_mjpeg_even_fps(u.fps, mj.gov.fps);
+			}
+		} else {
+			if (mj.dec || mj.niced)
+				mjpg_stop(&mj); /* another device, with a raw picture: as ever */
+			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.w, src_h, u.fps,
+				!raw_only && uh_thermal_can_scale(), &q);
+		}
 		uh_thermal_set_port_delta(set.pdelta);
 		/* only as its own stream, only while the station asks for it; held (the station is not flying): nothing
 		 * read, encoded or sent, the device stays chosen */
@@ -516,7 +684,7 @@ static void *worker(void *arg)
 		} else if (!uh_thermal_is_open()) {
 			char e[24] = "";
 			uh_thermal_quality(q.kbps, q.fps, q.paused);
-			if (uh_thermal_open(u.w, src_h, q.w, q.h, u.fps ? u.fps : 25, e, sizeof(e)) != 0) {
+			if (uh_thermal_open(mjpg ? 0 : u.w, src_h, q.w, q.h, u.fps ? u.fps : 25, e, sizeof(e)) != 0) {
 				/* not composed instead (removed): the station shows «не надсилає» with this reason */
 				fprintf(stderr, "[uh_pip] own stream not possible (%s): nothing sent, tried again in %u s\n",
 					e, UH_PIP_STREAM_RETRY_US / 1000000u);
@@ -539,11 +707,18 @@ static void *worker(void *arg)
 		if (!stream_on) {
 			/* nothing to send: the USB camera is not read (no CPU, no heat), the device stays open */
 			usb_stop(&u);
+			if (mj.dec || mj.niced)
+				mjpg_stop(&mj);
 			set_error(u.fd < 0 ? "no-usb" : (!u.fourcc ? "format" : (want ? "encoder" : "")));
 			usleep(200000);
 			continue;
 		}
 
+		if (mjpg && !mj.dec && mjpg_start(&mj) != 0) {
+			set_error("memory");
+			usleep(1000000);
+			continue;
+		}
 		if (!u.streaming && usb_start(&u) != 0) {
 			fprintf(stderr, "[uh_pip] USB camera does not stream: %s\n", strerror(errno));
 			set_error("usb-stream");
@@ -552,7 +727,7 @@ static void *worker(void *arg)
 			usb_publish(NULL, NULL, 0, 0);
 			continue;
 		}
-		set_error("");
+		set_error(mjpg && mj.bad_run >= UH_PIP_BAD_RUN ? "mjpeg-bad" : "");
 		if (uh_usbctl_changes() != pic_changes) {
 			pic_changes = uh_usbctl_changes();
 			relearn = 1;
@@ -585,6 +760,18 @@ static void *worker(void *arg)
 			}
 			now = now_us();
 			src_count++;
+			/* decoding may take longer than a picture's time: always the newest one, the older go back unread */
+			while (mjpg) {
+				struct v4l2_buffer newer;
+				memset(&newer, 0, sizeof(newer));
+				newer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+				newer.memory = V4L2_MEMORY_MMAP;
+				if (xioctl(u.fd, VIDIOC_DQBUF, &newer) < 0)
+					break;
+				(void)xioctl(u.fd, VIDIOC_QBUF, &b);
+				b = newer;
+				src_count++;
+			}
 			/* The picture's own moment for its stream: when the USB device began sending it (uvcvideo's
 			 * monotonic time of its first packet), not when it was taken here (the whole frame's USB transfer
 			 * later, ≈ one frame). The station shows camera 2 in step with the main video by these times. */
@@ -611,7 +798,17 @@ static void *worker(void *arg)
 					set_crop(crop);
 				}
 			}
-			if (b.index < (uint32_t)u.nbufs) { /* crop w = 0 (not known yet): the whole picture */
+			if (mjpg) {
+				/* one the USB driver itself says is damaged: refused like any broken one, not decoded */
+				if (b.index < (uint32_t)u.nbufs && uh_thermal_take(pts)) {
+					uint64_t cpu = thread_cpu_us();
+					size_t len = (b.flags & V4L2_BUF_FLAG_ERROR) || b.bytesused > u.len[b.index] ? 0 : b.bytesused;
+					if (mjpg_push(&mj, (const uint8_t *)u.mem[b.index], len, u.w, u.h,
+						u.half || q.w < (u.w & ~15u), pts) == 0)
+						fps_count++;
+					cpu_us += thread_cpu_us() - cpu;
+				}
+			} else if (b.index < (uint32_t)u.nbufs) { /* crop w = 0 (not known yet): the whole picture */
 				/* the pictures the preset and the link want into the encoder (DIVP, or one CPU move) */
 				uint64_t cpu = thread_cpu_us();
 				if (uh_thermal_push((const uint8_t *)u.mem[b.index], u.stride, u.fourcc, pts, crop.x,
@@ -630,6 +827,7 @@ static void *worker(void *arg)
 	}
 	uh_thermal_close();
 	usb_close(&u);
+	mjpg_stop(&mj);
 	set_stream_on(0);
 	return NULL;
 }

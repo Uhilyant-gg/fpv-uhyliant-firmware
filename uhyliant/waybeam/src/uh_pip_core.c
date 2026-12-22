@@ -217,6 +217,16 @@ static void json_safe(char *out, size_t n, const char *in)
 	out[j] = '\0';
 }
 
+/* One more part of the answer (add = its length as snprintf told it) when it fits with the closing «}}» after it.
+ * Returns the answer's length then. */
+static int append(char *buf, size_t n, int len, const char *part, int add, size_t partsize)
+{
+	if (add <= 0 || (size_t)add >= partsize || len + add + 2 >= UH_PIP_JSON_MAX || (size_t)(len + add) + 3 > n)
+		return len;
+	memcpy(buf + len, part, (size_t)add);
+	return len + add;
+}
+
 int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 {
 	char name[sizeof(st->usb.name)], fmt[sizeof(st->usb.format)], error[sizeof(st->error)];
@@ -265,6 +275,30 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 	if ((size_t)len + 3 >= n)
 		return -1;
 	buf[len++] = ']';
+	buf[len] = '\0';
+	if (st->mjpg.on) {
+		char m[96];
+		int add = snprintf(m, sizeof(m), ",\"mjpg\":{\"half\":%s,\"fps\":%u,\"ms\":%.1f,\"bad\":%u,\"why\":\"%.4s\"}",
+			st->mjpg.half ? "true" : "false", st->mjpg.fps, st->mjpg.ms, st->mjpg.bad,
+			st->mjpg.why ? st->mjpg.why : "");
+		len = append(buf, n, len, m, add, sizeof(m));
+	}
+	/* what the devices offer that give no raw picture: as many as there is room for */
+	{
+		int any = 0;
+		for (int i = 0; i < st->ndevs && i < UH_PIP_DEVS; i++) {
+			char o[sizeof(st->devs[i].offers)], item[sizeof(o) + 32];
+			int add, was = len;
+			if (!st->devs[i].offers[0])
+				continue;
+			json_safe(o, sizeof(o), st->devs[i].offers);
+			add = snprintf(item, sizeof(item), "%s\"%s\":\"%s\"", any ? "," : ",\"offers\":{", st->devs[i].id, o);
+			len = append(buf, n, len, item, add, sizeof(item));
+			any |= len > was;
+		}
+		if (any)
+			buf[len++] = '}';
+	}
 	buf[len++] = '}';
 	buf[len] = '\0';
 	return len;

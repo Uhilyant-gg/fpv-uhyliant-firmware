@@ -10,8 +10,9 @@
  *    Y16 or YUYV at 160x120 … 640x512, sometimes the picture and its temperature rows stacked in one frame), or any
  *    other UVC camera; by USB VID:PID first, then by what it offers;
  *  - which of its formats is taken: raw pictures into the camera's hardware H.265 encoder (YUYV / NV12 / UYVY, then
- *    Y16 / GREY made 8-bit with auto contrast). MJPEG / H.264 only: «не підтримується» with the reason (decoding them
- *    on the camera's CPU would overload it, and sent as they are they need 5–10× the link of the H.265 stream);
+ *    Y16 / GREY made 8-bit with auto contrast). A device with no raw format we take: its MJPG, decoded on the
+ *    camera's CPU (owner 2026-12-22; uh_mjpeg_core.h: as many pictures as the CPU can spare). H.264 only: «не
+ *    підтримується» with the reason;
  *  - the second stream's quality (uh_usb_stream_params): the station's preset «Авто / Мінімум / Баланс / Максимум»
  *    scaled to the device's own resolution, and the agent's link level (owner decision A: on a weak link the second
  *    stream gives way FIRST: bitrate, then frames, then a pause; back by itself when the link recovers);
@@ -56,15 +57,21 @@ enum { UH_USB_GRABBER = 1, UH_USB_THERMAL = 2, UH_USB_CAMERA = 3 };
 typedef struct {
 	int kind;            /* UH_USB_GRABBER / THERMAL / CAMERA */
 	int supported;       /* a format we take */
-	char reason[16];     /* why not: "mjpeg", "h264", "format", "" */
+	char reason[16];     /* why not: "h264", "format", "mjpeg" (MJPG, but no size we take), "" */
 	uint32_t fourcc;     /* the chosen format */
 	uint32_t w, h, fps;  /* the chosen size (as the device sends it) and the frames asked for */
 	uint32_t image_h;    /* rows of the picture itself (stacked picture + temperature rows: less than h) */
 	int crop_bands;      /* analogue grabbers: their black bands are cut off */
+	int half;            /* MJPG too big for the CPU at its full size: always decoded at half the width and height */
 } UhUsbChoice;
 
 /* What the device is and which of its formats/sizes is taken. */
 void uh_usb_classify(const UhUsbInfo *in, UhUsbChoice *out);
+/* The biggest MJPG picture decoded at its full size: 720x576 (a digital thermal core's 640x512 is under it). */
+#define UH_USB_MJPG_FULL_PX (720u * 576u)
+/* Everything the device offers in a few words, "MJPG 640x512@50 384x288@25; H264 …" (n bytes at most, whole words):
+ * what a device not seen before gives is read in the camera's log and at the station (32c9:2004: nobody knew). */
+void uh_usb_formats_text(const UhUsbInfo *in, char *buf, size_t n);
 /* "grabber", "thermal", "camera" (the station names it in plain words). */
 const char *uh_usb_kind_name(int kind);
 

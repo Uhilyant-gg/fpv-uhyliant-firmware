@@ -59,6 +59,42 @@ jobs:
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -o /tmp/test_uh_track_core_arm uhyliant/waybeam/tests/test_uh_track_core.c uhyliant/waybeam/src/uh_track_core.c -lm
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Os -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -S -o - uhyliant/waybeam/src/uh_track_core.c | grep -q 'vmlal' || { echo 'NEON match not built'; exit 1; }
           qemu-arm-static -cpu cortex-a7 /tmp/test_uh_track_core_arm
+      - name: USB camera MJPG core (host tests, cut and broken pictures under the sanitizers)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/include -o /tmp/test_uh_mjpeg_core uhyliant/waybeam/tests/test_uh_mjpeg_core.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm
+          for seed in 1 2 3; do /tmp/test_uh_mjpeg_core 8000 $seed > /tmp/mjpeg_$seed.txt 2>&1 & pids="$pids $!"; done
+          ok=1; for p in $pids; do wait $p || ok=0; done; cat /tmp/mjpeg_?.txt; [ $ok = 1 ]
+      - name: USB camera MJPG core against libjpeg (its pictures, its decoder)
+        run: |
+          sudo apt-get install -y -qq libjpeg-turbo-progs
+          python3 - <<'PY'
+          import math
+          w, h = 640, 512
+          px = bytearray()
+          for y in range(h):
+              for x in range(w):
+                  r = 128 + 90 * math.sin(x / 37) + 30 * math.sin(y / 9)
+                  g = 60 + 140 * x / w + 20 * math.cos((x + y) / 5)
+                  b = 200 - 150 * y / h
+                  if w // 4 < x < w // 2 and h // 4 < y < h // 2:
+                      r, g, b = 230, 40, 30
+                  px += bytes(int(max(0, min(255, v))) for v in (r, g, b))
+          open("/tmp/scene.ppm", "wb").write(b"P6\n%d %d\n255\n" % (w, h) + px)
+          PY
+          for how in "2x2 80" "2x1 75" "1x1 90" "2x1 95" "2x2 40"; do
+            set -- $how
+            cjpeg -sample $1 -quality $2 -restart 1 /tmp/scene.ppm > /tmp/s.jpg
+            djpeg -nosmooth -pnm /tmp/s.jpg > /tmp/s.ppm
+            for half in 0 1; do /tmp/test_uh_mjpeg_core /tmp/s.jpg /tmp/s.ppm 640 512 $half 38; done
+          done
+      - name: USB camera MJPG core on ARM with NEON (the same bytes as the plain C, under qemu)
+        run: |
+          A="-std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include"
+          P="-Duh_mjpeg_new=plain_new -Duh_mjpeg_free=plain_free -Duh_mjpeg_decode=plain_decode -Duh_mjpeg_gov_start=plain_gov_start -Duh_mjpeg_gov_look=plain_gov_look -Duh_mjpeg_even_fps=plain_even_fps"
+          arm-linux-gnueabihf-gcc $A -DUH_MJPEG_PLAIN_C $P -c -o /tmp/mjpeg_plain.o uhyliant/waybeam/src/uh_mjpeg_core.c
+          arm-linux-gnueabihf-gcc $A -DUH_MJPEG_TWIN -o /tmp/test_uh_mjpeg_core_arm uhyliant/waybeam/tests/test_uh_mjpeg_core.c uhyliant/waybeam/src/uh_mjpeg_core.c /tmp/mjpeg_plain.o -lm
+          arm-linux-gnueabihf-gcc $A -S -o - uhyliant/waybeam/src/uh_mjpeg_core.c | grep -q 'vqdmulh' || { echo 'NEON transform not built'; exit 1; }
+          qemu-arm-static -cpu cortex-a7 /tmp/test_uh_mjpeg_core_arm 300
       - name: Anti-flicker core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_flicker_core uhyliant/waybeam/tests/test_uh_flicker_core.c uhyliant/waybeam/src/uh_flicker_core.c

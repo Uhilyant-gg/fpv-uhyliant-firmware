@@ -42,7 +42,18 @@ typedef struct {
 	char reason[8];  /* why not: "mjpeg", "h264", "format" */
 	char format[5];
 	uint32_t width, height, fps;
+	char offers[72]; /* what it gives (uh_usb_formats_text): only for a device we take no raw picture from */
 } UhPipDev;
+
+/* A device that gives only MJPG, decoded on the camera's CPU (uh_mjpeg_core.h). */
+typedef struct {
+	int on;          /* the used device is such a one */
+	int half;        /* its pictures are too big: decoded at half the size */
+	uint32_t fps;    /* pictures a second the CPU has room for now; 0 = paused for it */
+	double ms;       /* one picture's CPU time */
+	uint32_t bad;    /* broken or cut pictures, not sent */
+	const char *why; /* what holds the frames under the wanted: "cpu", "heat", "" */
+} UhPipMjpg;
 
 typedef struct {
 	int present;     /* a V4L2 capture device is there */
@@ -70,6 +81,7 @@ typedef struct {
 	int stream_paused;        /* the link is very bad: no pictures now (the main video keeps all of it) */
 	int ndevs;
 	UhPipDev devs[UH_PIP_DEVS];
+	UhPipMjpg mjpg;
 } UhPipStatus;
 
 void uh_pip_defaults(UhPipSettings *s);
@@ -88,6 +100,7 @@ int uh_pip_settings_load(const char *path, UhPipSettings *s);
 int uh_pip_settings_save(const char *path, const UhPipSettings *s);
 
 /* The status answer (compact JSON, under the agent's 1400-byte bridge limit). Returns the length or -1. */
+#define UH_PIP_JSON_MAX 1390 /* the devices' «offers» are left out rather than go over it */
 int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st);
 
 /* Analogue grabbers (a thermal camera over PAL/NTSC) put black bands around the picture; the own stream sends the
