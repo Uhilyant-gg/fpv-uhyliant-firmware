@@ -7,5 +7,5 @@ TOOLCHAIN_SHA256=0588f40ee8fb193a096b0875b34834c19e72340d9b94bc1a49c1417ef7d7383
 # The camera agent: the station's own build (its tools/build_agent.py) at this commit, byte for byte, and its md5
 # (tools/sync_agent.py writes both; CI builds it again and compares).
 STATION_REPO=Uhilyant-gg/fpv-uhyliant-updates
-AGENT_COMMIT=d03a0ff0f066fdc9b1b973b25d5e874bc672df96
+AGENT_COMMIT=f421e17b3989b66dd9132d160a1de83e587aff9d
 AGENT_MD5=e7278add38da7df2f90b5fb58cb65817
