@@ -48,6 +48,8 @@
 #define UH_PIP_BUFS 3
 #define UH_PIP_SILENT_US 5000000u /* a started device without a picture for this long is started again… */
 #define UH_PIP_SILENT_MAX_US 40000000u /* …each time after twice as long, up to this (a card without a signal) */
+#define UH_PIP_REFUSED_TIMES 8 /* a format not taken is asked for again every UH_PIP_SCAN_MS this many times… */
+#define UH_PIP_REFUSED_US 10000000u /* …and then only this often: it is not starting, it does not answer */
 #define UH_PIP_STREAM_RETRY_US 30000000u /* the own stream's encoder could not start: tried again after this */
 
 /* ── USB camera (V4L2) ──────────────────────────────────────────────────────────────────────────────────────── */
@@ -504,8 +506,8 @@ static uint32_t usb_want_fps(uint32_t chosen)
 	return v >= 1 && v <= 60 ? v : (chosen ? chosen : 30);
 }
 
-/* Look for the USB video devices; open the one used and set its format and size (not streaming yet). again: the same
- * device gave nothing the last time, the log has it already. */
+/* Look for the USB video devices; open the one used and set its format and size (not streaming yet). again: the device
+ * used last gave nothing: if it is still that one, the log and its picture settings have it already. */
 static int usb_find(Usb *u, const char *want_id, int again)
 {
 	UhUsbChoice c;
@@ -513,6 +515,7 @@ static int usb_find(Usb *u, const char *want_id, int again)
 	struct v4l2_format fmt;
 	struct v4l2_streamparm parm;
 	uint32_t fps = 0;
+	char was[sizeof(u->id)];
 	int n = usb_scan(want_id, &c, &in);
 
 	if (n < 0) {
@@ -531,9 +534,11 @@ static int usb_find(Usb *u, const char *want_id, int again)
 	u->crop_bands = c.crop_bands;
 	u->half = 0;
 	u->refused = c.supported; /* until its format is set */
+	memcpy(was, u->id, sizeof(was));
 	u->id[0] = '\0';
 	if (in.vid)
 		snprintf(u->id, sizeof(u->id), "%04x:%04x", in.vid, in.pid);
+	again = again && !strcmp(was, u->id);
 	if (c.supported) {
 		memset(&fmt, 0, sizeof(fmt));
 		fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -563,7 +568,8 @@ static int usb_find(Usb *u, const char *want_id, int again)
 		}
 	}
 	u->fps = fps;
-	uh_usbctl_attach(u->fd, u->id); /* its picture settings read, the kept ones put on it, mains 50 Hz */
+	if (u->fourcc || !again) /* (each reading of a device that does not answer holds the station's question about it) */
+		uh_usbctl_attach(u->fd, u->id); /* its picture settings read, the kept ones put on it, mains 50 Hz */
 	usb_publish(u, in.card, in.nformats ? in.formats[0].fourcc : 0, fps);
 	if (!again) {
 		char all[512]; /* a device not seen before: what it gives, from the camera's log */
@@ -653,6 +659,7 @@ static void *worker(void *arg)
 	int silent = 0;              /* the device is there and gives no picture: «usb-stream», tried again */
 	uint64_t last_pic = 0;       /* its last picture, or when it was started */
 	uint64_t patience = UH_PIP_SILENT_US;
+	uint64_t refused_at = 0;     /* a format not taken is asked for again then */
 	(void)arg;
 	memset(&mj, 0, sizeof(mj));
 
@@ -680,9 +687,10 @@ static void *worker(void *arg)
 				fprintf(stderr, "[uh_pip] %s is plugged in: the one chosen at the station\n", set.dev);
 				let_go = 1;
 				silent = 0;
-			} else if (u.refused) {
+			} else if (u.refused && now >= refused_at) {
 				let_go = 1; /* it did not take its format: asked again */
-				silent = 1;
+				if (++silent > UH_PIP_REFUSED_TIMES)
+					refused_at = now + UH_PIP_REFUSED_US;
 			}
 			chosen_there = there;
 		}
@@ -698,8 +706,12 @@ static void *worker(void *arg)
 		if (u.fd < 0 && now >= next_scan) {
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
 			snprintf(used_for, sizeof(used_for), "%s", set.dev);
-			if (usb_find(&u, set.dev, silent) != 0)
-				silent = 0;
+			char was[sizeof(u.id)];
+			memcpy(was, u.id, sizeof(was));
+			if (usb_find(&u, set.dev, silent) != 0 || strcmp(was, u.id)) {
+				silent = 0; /* another device: nothing of the last one is told of it */
+				refused_at = 0;
+			}
 			chosen_there = set.dev[0] && usb_there(set.dev);
 		}
 

@@ -127,6 +127,7 @@ typedef struct {
 	int quiet_first;     /* the first start gives nothing for good: only a new start helps */
 	int gone_at_buffers; /* pulled out while its buffers are asked for */
 	int broken;          /* its pictures are no pictures */
+	unsigned asked;      /* how many times its format was asked for */
 	/* now */
 	int node;            /* /dev/videoN, -1 = not plugged in */
 	unsigned gen, starts;
@@ -314,6 +315,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 	}
 	case VIDIOC_S_FMT: {
 		struct v4l2_format *f = arg;
+		d->asked++;
 		if (T - d->since < d->fmt_after)
 			return fail(EIO); /* it is still starting: its answers do not come */
 		if (d->streaming)
@@ -497,7 +499,8 @@ int uh_thermal_can_scale(void) { return 1; }
 void uh_thermal_set_port_delta(int delta) { (void)delta; }
 void uh_thermal_stats(UhThermalStats *out) { memset(out, 0, sizeof(*out)); }
 void uh_usbctl_start(void) {}
-void uh_usbctl_attach(int fd, const char *id) { (void)fd, (void)id; }
+static unsigned g_attached;
+void uh_usbctl_attach(int fd, const char *id) { (void)fd, (void)id, g_attached++; }
 void uh_usbctl_reapply(void) {}
 void uh_usbctl_detach(void) {}
 unsigned uh_usbctl_changes(void) { return 0; }
@@ -598,6 +601,7 @@ static void run(const char *name, const Event *ev, int n)
 	memset(&E, 0, sizeof(E));
 	memset(g_node, 0, sizeof(g_node));
 	memset(&g_st, 0, sizeof(g_st));
+	g_attached = 0;
 	uh_pip_defaults(&g_st.set);
 	g_run = 1;
 	(void)worker(NULL);
@@ -637,6 +641,17 @@ static void asked_calmly(void)
 	not_answering();
 	CHECK(E.opens <= 1 && core.starts <= 6, "the encoder opened %d times, the device started %u times", E.opens,
 		core.starts);
+}
+static void refused_calmly(void)
+{
+	not_answering();
+	CHECK(core.asked >= 8 && core.asked <= 20 && g_attached <= 2, "asked %u times, its settings read %u times", core.asked,
+		g_attached);
+}
+/* Held: nobody asks for its picture, so nothing but the new device's own state may be told. */
+static void card_at_rest(void)
+{
+	CHECK(!E.pictures && says("\"id\":\"534d:0021\"}") && says("\"error\":\"\",\"stream\""), "%s", g_json);
 }
 static void card_again(void) { shows(&card, 100); }
 static void core_again(void) { shows(&core, 100); }
@@ -685,8 +700,12 @@ int main(void)
 	RUN("a silent device, swapped", {AT(0), core_in}, {AT(0), stream_on}, {AT(100), asked_calmly}, {AT(101), core_out},
 		{AT(102), card_in}, {AT(106), card_shows}, {AT(107), end});
 	core.fmt_after = 1000 * (uint64_t)SEC;
-	RUN("a device that refuses for good, swapped", {AT(0), core_in}, {AT(0), stream_on}, {AT(60), not_answering},
+	RUN("a device that refuses for good, swapped", {AT(0), core_in}, {AT(0), stream_on}, {AT(60), refused_calmly},
 		{AT(61), core_out}, {AT(61.5), card_in}, {AT(65), card_shows}, {AT(66), end});
+	core.start_after = 1000 * (uint64_t)SEC;
+	RUN("a device that never starts, swapped while held", {AT(0), core_in}, {AT(0), stream_on}, {AT(7), not_answering},
+		{AT(8.1), core_out}, {AT(8.2), card_in}, {AT(8.3), hold}, {AT(14), card_at_rest}, {AT(15), let_go},
+		{AT(16), card_again}, {AT(17), end});
 	core.gone_at_buffers = 1;
 	RUN("pulled out as it starts", {AT(0), card_in}, {AT(0), stream_on}, {AT(3), card_out}, {AT(3.5), core_in},
 		{AT(8), none_there}, {AT(9), card_in}, {AT(13), card_shows}, {AT(14), end});
