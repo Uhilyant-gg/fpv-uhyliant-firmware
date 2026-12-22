@@ -31,7 +31,7 @@
 void uh_thermal_set_output(const void *video_output, uint16_t max_payload);
 
 /* The encoder for w x h pictures (from the device's src_w x src_h: DIVP scales) at fps: 0 = ready, else an error
- * code text in err. */
+ * code text in err. src_w 0: nothing for the scaler (pictures come by uh_thermal_push_nv12). */
 int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen);
 /* The hardware scaler is there (the encoder may take a smaller picture than the device's). */
 int uh_thermal_can_scale(void);
@@ -45,6 +45,11 @@ void uh_thermal_set_port_delta(int delta);
  * 1 = not wanted now (fewer pictures, a pause), -1 = failed. */
 int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64_t pts_us, uint32_t cx, uint32_t cy,
 	uint32_t cw, uint32_t ch);
+/* The same for a picture made here (a USB camera's MJPG, decoded on the CPU), in two steps: is one wanted now — asked
+ * before it is decoded, 1 = yes, and counted as the last one taken — and then the NV12 picture itself (w x h at least
+ * the encoder's; its top left part goes in). 0 = taken, -1 = failed. */
+int uh_thermal_take(uint64_t pts_us);
+int uh_thermal_push_nv12(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, uint64_t pts_us);
 void uh_thermal_close(void);
 int uh_thermal_is_open(void);
 

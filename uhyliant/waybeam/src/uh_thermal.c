@@ -436,7 +436,7 @@ static void divp_close(void)
 static void divp_open(uint32_t w, uint32_t h)
 {
 	g_divp = 0;
-	if (!g_stretch || !g_mma_alloc || !g_mmap || !g_flush || access(UH_THERMAL_NO_DIVP_FLAG, F_OK) == 0)
+	if (!w || !h || !g_stretch || !g_mma_alloc || !g_mmap || !g_flush || access(UH_THERMAL_NO_DIVP_FLAG, F_OK) == 0)
 		return;
 	g_src_stride = (w * 2 + 15u) & ~15u;
 	g_src_size = (g_src_stride * h + 4095u) & ~4095u;
@@ -614,19 +614,13 @@ static int divp_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint3
 	}
 }
 
-int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64_t pts_us, uint32_t cx, uint32_t cy,
-	uint32_t cw, uint32_t ch)
+int uh_thermal_take(uint64_t pts_us)
 {
-	ThBufConf conf;
-	ThBufInfo buf;
-	MI_S32 handle = 0;
-	uint64_t cpu = thread_cpu_us(), now;
-	MI_S32 ret;
 	int paused;
 	uint32_t want_fps;
 
 	if (!g_open)
-		return -1;
+		return 0;
 	pthread_mutex_lock(&g_lock);
 	paused = g_paused;
 	want_fps = g_want_fps ? g_want_fps : g_fps;
@@ -634,12 +628,21 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 	/* a very bad link (owner decision A): no pictures at all; the main video keeps the link */
 	if (paused) {
 		g_was_paused = 1;
-		return 1;
+		return 0;
 	}
 	/* fewer pictures than the device gives (the preset, the link): every 1/want_fps (2 ms slack for jitter) */
 	if (want_fps && g_last_push_us && pts_us - g_last_push_us + 2000u < 1000000u / want_fps)
-		return 1;
+		return 0;
 	g_last_push_us = pts_us;
+	return 1;
+}
+
+/* An empty picture of the encoder's own. 0 = got it. */
+static MI_S32 enc_get(ThBufInfo *buf, MI_S32 *handle, uint64_t pts_us)
+{
+	ThBufConf conf;
+	MI_S32 ret;
+
 	if (g_was_paused) {
 		g_was_paused = 0;
 		(void)MI_VENC_RequestIdr(g_chn, 1); /* back after a pause: a whole picture at once */
@@ -651,14 +654,81 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 	conf.stFrameCfg.eFrameScanMode = 0;
 	conf.stFrameCfg.u16Width = (MI_U16)g_w;
 	conf.stFrameCfg.u16Height = (MI_U16)g_h;
-	memset(&buf, 0, sizeof(buf));
-	ret = g_in_get(&g_port, &conf, &buf, &handle, 20);
+	memset(buf, 0, sizeof(*buf));
+	*handle = 0;
+	ret = g_in_get(&g_port, &conf, buf, handle, 20);
 	if (ret != 0) {
 		pthread_mutex_lock(&g_lock);
 		g_stats.errors++;
 		pthread_mutex_unlock(&g_lock);
-		return -1;
 	}
+	return ret;
+}
+
+/* The filled picture into the encoder, and the stream's figures. cpu: this thread's CPU time when it began. */
+static int enc_put(ThBufInfo *buf, MI_S32 handle, uint64_t pts_us, uint64_t cpu)
+{
+	uint64_t now;
+	MI_S32 ret;
+
+	buf->u64Pts = pts_us;
+	ret = g_in_put(handle, buf, 0);
+	now = now_us();
+	pthread_mutex_lock(&g_lock);
+	if (ret != 0)
+		g_stats.errors++;
+	else
+		g_cnt_pushed++;
+	g_cnt_cpu_us += thread_cpu_us() - cpu;
+	if (now - g_cnt_from >= 2000000u) {
+		double s = (now - g_cnt_from) / 1e6;
+		g_stats.fps = g_cnt_frames / s;
+		g_stats.kbps_real = g_cnt_bytes * 8.0 / 1000.0 / s;
+		g_stats.ms = g_cnt_pushed ? g_cnt_cpu_us / 1000.0 / g_cnt_pushed : 0;
+		g_cnt_from = now;
+		g_cnt_frames = g_cnt_pushed = 0;
+		g_cnt_bytes = g_cnt_cpu_us = 0;
+	}
+	pthread_mutex_unlock(&g_lock);
+	return ret == 0 ? 0 : -1;
+}
+
+/* An NV12 picture (its top left part) into the encoder's own. */
+static void copy_nv12(ThFrameData *d, const uint8_t *y, const uint8_t *uv, uint32_t stride)
+{
+	for (uint32_t row = 0; row < g_h; row++)
+		memcpy((uint8_t *)d->pVirAddr[0] + (size_t)row * d->u32Stride[0], y + (size_t)row * stride, g_w);
+	for (uint32_t row = 0; row < g_h / 2; row++)
+		memcpy((uint8_t *)d->pVirAddr[1] + (size_t)row * d->u32Stride[1], uv + (size_t)row * stride, g_w);
+}
+
+int uh_thermal_push_nv12(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, uint64_t pts_us)
+{
+	ThBufInfo buf;
+	MI_S32 handle;
+	uint64_t cpu = thread_cpu_us();
+
+	if (!g_open || w < g_w || h < g_h || enc_get(&buf, &handle, pts_us) != 0)
+		return -1;
+	copy_nv12(&buf.stFrameData, y, uv, stride);
+	if (g_flush && buf.stFrameData.u32BufSize && buf.stFrameData.pVirAddr[0])
+		(void)g_flush(buf.stFrameData.pVirAddr[0], buf.stFrameData.u32BufSize);
+	return enc_put(&buf, handle, pts_us, cpu);
+}
+
+int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64_t pts_us, uint32_t cx, uint32_t cy,
+	uint32_t cw, uint32_t ch)
+{
+	ThBufInfo buf;
+	MI_S32 handle;
+	uint64_t cpu = thread_cpu_us();
+
+	if (!g_open)
+		return -1;
+	if (!uh_thermal_take(pts_us))
+		return 1;
+	if (enc_get(&buf, &handle, pts_us) != 0)
+		return -1;
 	{
 		ThFrameData *d = &buf.stFrameData;
 		if (g_divp && (fourcc == V4L2_PIX_FMT_YUYV || fourcc == V4L2_PIX_FMT_UYVY)) {
@@ -681,11 +751,7 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 			for (uint32_t row = 0; row < g_h / 2; row++)
 				memset((uint8_t *)d->pVirAddr[1] + (size_t)row * d->u32Stride[1], 0x80, g_w);
 		} else if (fourcc == V4L2_PIX_FMT_NV12) {
-			for (uint32_t row = 0; row < g_h; row++)
-				memcpy((uint8_t *)d->pVirAddr[0] + (size_t)row * d->u32Stride[0], src + (size_t)row * stride, g_w);
-			for (uint32_t row = 0; row < g_h / 2; row++)
-				memcpy((uint8_t *)d->pVirAddr[1] + (size_t)row * d->u32Stride[1],
-					src + (size_t)stride * g_h + (size_t)row * stride, g_w);
+			copy_nv12(d, src, src + (size_t)stride * g_h, stride);
 		} else {
 			yuyv_to_nv12(src, stride, fourcc == V4L2_PIX_FMT_UYVY, d->pVirAddr[0], d->u32Stride[0], d->pVirAddr[1],
 				d->u32Stride[1], g_w, g_h);
@@ -694,26 +760,7 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 			(void)g_flush(d->pVirAddr[0], d->u32BufSize);
 	}
 filled:
-	buf.u64Pts = pts_us;
-	ret = g_in_put(handle, &buf, 0);
-	now = now_us();
-	pthread_mutex_lock(&g_lock);
-	if (ret != 0)
-		g_stats.errors++;
-	else
-		g_cnt_pushed++;
-	g_cnt_cpu_us += thread_cpu_us() - cpu;
-	if (now - g_cnt_from >= 2000000u) {
-		double s = (now - g_cnt_from) / 1e6;
-		g_stats.fps = g_cnt_frames / s;
-		g_stats.kbps_real = g_cnt_bytes * 8.0 / 1000.0 / s;
-		g_stats.ms = g_cnt_pushed ? g_cnt_cpu_us / 1000.0 / g_cnt_pushed : 0;
-		g_cnt_from = now;
-		g_cnt_frames = g_cnt_pushed = 0;
-		g_cnt_bytes = g_cnt_cpu_us = 0;
-	}
-	pthread_mutex_unlock(&g_lock);
-	return ret == 0 ? 0 : -1;
+	return enc_put(&buf, handle, pts_us, cpu);
 }
 
 void uh_thermal_stats(UhThermalStats *out)

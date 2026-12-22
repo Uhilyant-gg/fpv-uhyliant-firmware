@@ -43,6 +43,92 @@ static void test_grabber(void)
 	assert(!strcmp(uh_usb_kind_name(c.kind), "grabber"));
 }
 
+/* The same device with this format alone. */
+static void only(UhUsbInfo *in, uint32_t fourcc, const uint32_t (*sizes)[3], int n)
+{
+	memset(in->formats, 0, sizeof(in->formats));
+	in->nformats = 0;
+	add(in, fourcc, sizes, n);
+}
+
+/* Owner 2026-12-22: «камера має працювати і з uvc і з картою захоплення, оприділяти автоматично». His card is 534d:0021
+ * and calls itself only «USB Video»; what sizes it gives nobody wrote down, so it is known whatever they are. */
+static void test_capture_cards(void)
+{
+	static const uint32_t big[][3] = {{1280, 720, 10}, {720, 576, 25}, {720, 480, 30}, {640, 480, 30}};
+	static const uint32_t d1[][3] = {{720, 576, 25}, {720, 480, 30}, {640, 480, 30}, {384, 288, 25}, {320, 240, 30},
+		{160, 120, 30}};
+	static const uint32_t cif4[][3] = {{704, 480, 30}, {704, 576, 25}, {352, 288, 25}};
+	static const uint32_t vga[][3] = {{1280, 720, 30}, {640, 480, 30}, {320, 240, 30}, {160, 120, 30}};
+	static const uint32_t small[][3] = {{160, 120, 9}};
+	static const uint32_t core[][3] = {{256, 192, 25}, {640, 480, 25}};
+	UhUsbInfo in;
+	UhUsbChoice c;
+	static const uint16_t ids[][2] = {{0x534d, 0x0021}, {0x534d, 0x2109}, {0x345f, 0x2131}};
+	for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) { /* any of this maker's chips: they only capture */
+		memset(&in, 0, sizeof(in));
+		in.vid = ids[i][0];
+		in.pid = ids[i][1];
+		snprintf(in.card, sizeof(in.card), "USB Video");
+		add(&in, UH_FCC_YUYV, big, 4);
+		uh_usb_classify(&in, &c);
+		assert(c.kind == UH_USB_GRABBER && c.supported && c.fourcc == UH_FCC_YUYV && c.crop_bands);
+		assert(c.w == 720 && c.h == 576 && c.fps == 25);
+	}
+	/* a card nobody knows, no name of use: the analogue size is its biggest. Its small sizes (160x120, 384x288) are also
+	 * a thermal core's: they made it «тепловізор», and its bands stayed */
+	memset(&in, 0, sizeof(in));
+	in.vid = 0x1234;
+	snprintf(in.card, sizeof(in.card), "USB Video");
+	add(&in, UH_FCC_YUYV, d1, 6);
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_GRABBER && c.w == 720 && c.h == 576 && c.crop_bands && c.image_h == 576);
+	only(&in, UH_FCC_UYVY, cif4, 3);
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_GRABBER && c.w == 704 && c.h == 576 && c.crop_bands);
+	/* …and one with MJPG only: a card too, decoded whole */
+	only(&in, UH_FCC_MJPG, d1, 6);
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_GRABBER && c.supported && c.w == 720 && c.h == 576 && !c.half && !c.crop_bands);
+	/* a webcam that also has 160x120 is a webcam; 160x120 alone is a thermal core; so is a size only cores have */
+	only(&in, UH_FCC_YUYV, vga, 4);
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_CAMERA && c.w == 1280 && !c.crop_bands);
+	only(&in, UH_FCC_YUYV, small, 1);
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_THERMAL);
+	only(&in, UH_FCC_YUYV, core, 2);
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_THERMAL);
+}
+
+/* Which of the plugged in devices is used. */
+static void test_pick(void)
+{
+	UhUsbSeen d[4];
+	memset(d, 0, sizeof(d));
+	assert(uh_usb_pick(d, 0, "") == -1 && uh_usb_pick(d, 0, "534d:0021") == -1);
+	snprintf(d[0].id, sizeof(d[0].id), "32c9:2004");
+	d[0].supported = 1;
+	assert(uh_usb_pick(d, 1, "") == 0);
+	assert(uh_usb_pick(d, 1, "534d:0021") == 0); /* the one chosen earlier is not there: what is there is shown */
+	snprintf(d[1].id, sizeof(d[1].id), "534d:0021");
+	d[1].supported = 1;
+	assert(uh_usb_pick(d, 2, "") == 0 && uh_usb_pick(d, 2, "534d:0021") == 1);
+	d[0].supported = 0;
+	assert(uh_usb_pick(d, 2, "") == 1);          /* nothing chosen: one that gives a picture */
+	assert(uh_usb_pick(d, 2, "32c9:2004") == 0); /* the pilot's own choice is told why not */
+	assert(uh_usb_pick(d, 1, "") == 0);          /* the only one: told why not */
+	/* one device with two video nodes, only the first gives a picture: that one, not the last of its id */
+	d[0].supported = 1;
+	d[2] = d[0];
+	d[2].supported = 0;
+	assert(uh_usb_pick(d, 3, "32c9:2004") == 0);
+	d[0].supported = 0;
+	d[2].supported = 1;
+	assert(uh_usb_pick(d, 3, "32c9:2004") == 2);
+}
+
 static void test_infiray_stacked(void)
 {
 	/* InfiRay P2 Pro: YUYV 256x384 = picture 256x192 + temperature rows; also 256x192 Y16 */
@@ -102,16 +188,111 @@ static void test_webcam_and_unsupported(void)
 	uh_usb_classify(&in, &c);
 	assert(c.fourcc == UH_FCC_YUYV && c.w == 640); /* YUYV first, then the size */
 	memset(&in, 0, sizeof(in));
-	add(&in, UH_FCC_MJPG, mjpg, 1);
-	uh_usb_classify(&in, &c);
-	assert(!c.supported && !strcmp(c.reason, "mjpeg"));
-	memset(&in, 0, sizeof(in));
 	add(&in, UH_FCC_H264, mjpg, 1);
 	uh_usb_classify(&in, &c);
 	assert(!c.supported && !strcmp(c.reason, "h264"));
 	memset(&in, 0, sizeof(in));
 	uh_usb_classify(&in, &c);
 	assert(!c.supported && !strcmp(c.reason, "format"));
+}
+
+/* No raw format at all (owner 2026-12-22): the MJPG size the camera's CPU carries. */
+static void test_mjpg_only(void)
+{
+	static const uint32_t core[][3] = {{640, 512, 50}};
+	static const uint32_t webcam[][3] = {{1920, 1080, 30}, {1280, 720, 30}, {800, 600, 30}, {640, 480, 30}, {320, 240, 30}};
+	static const uint32_t slow[][3] = {{640, 480, 5}, {320, 240, 30}};
+	static const uint32_t slowest[][3] = {{640, 480, 5}, {320, 240, 7}};
+	static const uint32_t huge[][3] = {{3840, 2160, 30}, {2560, 1440, 30}};
+	static const uint32_t bad[][3] = {{0, 0, 30}, {32, 32, 30}, {640, 480, 0}};
+	static const uint32_t y16[][3] = {{640, 512, 25}};
+	static const uint32_t raw_huge[][3] = {{3840, 2160, 30}};
+	UhUsbInfo in;
+	UhUsbChoice c;
+	char text[72];
+	/* the owner's thermal core, as Windows read it: a thermal camera, its whole picture */
+	memset(&in, 0, sizeof(in));
+	in.vid = 0x32c9;
+	in.pid = 0x2004;
+	snprintf(in.card, sizeof(in.card), "ircam-composite");
+	add(&in, UH_FCC_MJPG, core, 1);
+	uh_usb_classify(&in, &c);
+	assert(c.supported && c.kind == UH_USB_THERMAL && c.fourcc == UH_FCC_MJPG && !c.reason[0]);
+	assert(c.w == 640 && c.h == 512 && c.image_h == 512 && !c.half && !c.crop_bands);
+	uh_usb_formats_text(&in, text, sizeof(text));
+	assert(!strcmp(text, "MJPG 640x512@50"));
+	in.vid = 0x1234; /* another core of its kind: told by its name, or by its size alone */
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_THERMAL);
+	snprintf(in.card, sizeof(in.card), "UVC Camera");
+	uh_usb_classify(&in, &c);
+	assert(c.kind == UH_USB_THERMAL && c.supported);
+	/* a raw format always comes first, whatever its size and however fine the MJPG */
+	add(&in, UH_FCC_Y16, y16, 1);
+	uh_usb_classify(&in, &c);
+	assert(c.fourcc == UH_FCC_Y16 && !c.half);
+	/* a webcam with MJPG only: the biggest size decoded whole */
+	memset(&in, 0, sizeof(in));
+	snprintf(in.card, sizeof(in.card), "HD Webcam");
+	add(&in, UH_FCC_MJPG, webcam, 5);
+	uh_usb_classify(&in, &c);
+	assert(c.supported && c.kind == UH_USB_CAMERA && c.w == 640 && c.h == 480 && !c.half && c.fps == 30);
+	/* …only big ones: the smallest of them at half its size */
+	memset(&in, 0, sizeof(in));
+	add(&in, UH_FCC_MJPG, webcam, 2);
+	uh_usb_classify(&in, &c);
+	assert(c.supported && c.w == 1280 && c.h == 720 && c.half);
+	memset(&in, 0, sizeof(in));
+	add(&in, UH_FCC_MJPG, webcam, 1);
+	uh_usb_classify(&in, &c);
+	assert(c.supported && c.w == 1920 && c.h == 1080 && c.half);
+	/* a slow size only when there is nothing faster */
+	memset(&in, 0, sizeof(in));
+	add(&in, UH_FCC_MJPG, slow, 2);
+	uh_usb_classify(&in, &c);
+	assert(c.w == 320 && c.fps == 30);
+	memset(&in, 0, sizeof(in));
+	add(&in, UH_FCC_MJPG, slowest, 2);
+	uh_usb_classify(&in, &c);
+	assert(c.w == 640 && c.fps == 5);
+	/* a grabber with no raw picture: whole, its bands are not cut */
+	macrosilicon(&in, 0x534d);
+	in.nformats = 1;
+	uh_usb_classify(&in, &c);
+	assert(c.supported && c.kind == UH_USB_GRABBER && c.w == 720 && c.h == 576 && !c.half && !c.crop_bands);
+	/* raw in sizes we do not take, MJPG in one we do */
+	memset(&in, 0, sizeof(in));
+	add(&in, UH_FCC_YUYV, raw_huge, 1);
+	add(&in, UH_FCC_MJPG, webcam, 5);
+	uh_usb_classify(&in, &c);
+	assert(c.supported && c.fourcc == UH_FCC_MJPG && c.w == 640);
+	/* no size we can decode: said so */
+	memset(&in, 0, sizeof(in));
+	add(&in, UH_FCC_MJPG, huge, 2);
+	uh_usb_classify(&in, &c);
+	assert(!c.supported && !strcmp(c.reason, "mjpeg"));
+	/* nonsense in the descriptor is passed over; a size with no rate is taken */
+	memset(&in, 0, sizeof(in));
+	add(&in, UH_FCC_MJPG, bad, 3);
+	uh_usb_classify(&in, &c);
+	assert(c.supported && c.w == 640 && c.fps == 30);
+}
+
+static void test_formats_text(void)
+{
+	UhUsbInfo in;
+	char text[72], small[20];
+	macrosilicon(&in, 0x534d);
+	uh_usb_formats_text(&in, text, sizeof(text));
+	assert(!strcmp(text, "MJPG 1920x1080@30 1280x720@60 720x576@50 640x480@60; YUYV 720x576@25")); /* whole words */
+	uh_usb_formats_text(&in, small, sizeof(small));
+	assert(!strcmp(small, "MJPG 1920x1080@30"));
+	in.formats[0].sizes[0] = (UhUsbSize){0xffffffffu, 0xffffffffu, 0xffffffffu};
+	uh_usb_formats_text(&in, small, sizeof(small));
+	assert(strlen(small) < sizeof(small));
+	memset(&in, 0, sizeof(in));
+	uh_usb_formats_text(&in, text, sizeof(text));
+	assert(!text[0]);
 }
 
 static void test_presets(void)
@@ -269,9 +450,13 @@ static void test_y16(void)
 int main(void)
 {
 	test_grabber();
+	test_capture_cards();
+	test_pick();
 	test_infiray_stacked();
 	test_y16_only_thermal();
 	test_webcam_and_unsupported();
+	test_mjpg_only();
+	test_formats_text();
 	test_presets();
 	test_auto_yields_first();
 	test_steps();
