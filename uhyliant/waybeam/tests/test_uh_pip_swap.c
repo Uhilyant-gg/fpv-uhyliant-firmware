@@ -1,0 +1,712 @@
+/* Host test of uh_pip.c's worker itself: camera 2's USB devices plugged in, pulled out and swapped (owner 2026-12-22:
+ * «камера має працювати і з uvc і з картою захоплення, оприділяти автоматично»). The V4L2 devices, the clock and the
+ * second stream's encoder are played here; the time is a number, so minutes of swapping take a moment. */
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "uh_jpeg_enc.h"
+
+static int fake_open(const char *path, int flags);
+static int fake_close(int fd);
+static int fake_ioctl(int fd, unsigned long req, void *arg);
+static void *fake_mmap(size_t len, int fd, long off);
+static int fake_munmap(void *p, size_t len);
+static int fake_select(int nfds, fd_set *rf, struct timeval *tv);
+static int fake_clock(clockid_t id, struct timespec *ts);
+static int fake_usleep(unsigned us);
+static FILE *fake_fopen(const char *path, const char *mode);
+static int fake_access(const char *path, int mode);
+
+#define open(p, f) fake_open(p, f)
+#define close(fd) fake_close(fd)
+#define ioctl(fd, req, arg) fake_ioctl(fd, req, arg)
+#define mmap(a, len, prot, flags, fd, off) fake_mmap(len, fd, (long)(off))
+#define munmap(p, len) fake_munmap(p, len)
+#define select(n, r, w, e, tv) fake_select(n, r, tv)
+#define clock_gettime(id, ts) fake_clock(id, ts)
+#define usleep(us) fake_usleep(us)
+#define fopen(p, m) fake_fopen(p, m)
+#define access(p, m) fake_access(p, m)
+#define setpriority(a, b, c) 0
+#define UH_PIP_CONF "/tmp/uhpip-swap-test.conf"
+#include "../src/uh_pip.c"
+#undef open
+#undef close
+#undef ioctl
+#undef mmap
+#undef munmap
+#undef select
+#undef clock_gettime
+#undef usleep
+#undef fopen
+#undef access
+
+#define MS 1000u
+#define SEC 1000000u
+
+static int g_failed;
+static const char *g_name = "";
+#define CHECK(c, ...) \
+	do { \
+		if (!(c)) { \
+			g_failed++; \
+			printf("FAILED %s, line %d, at %.1f s: ", g_name, __LINE__, T / 1e6); \
+			printf(__VA_ARGS__); \
+			puts(""); \
+		} \
+	} while (0)
+
+/* ── The clock, and what happens when ───────────────────────────────────────────────────────────────────────── */
+static uint64_t T, g_cpu;
+static unsigned g_calls; /* calls since the clock moved: a loop that never waits would starve the main video */
+typedef struct {
+	uint64_t at;
+	void (*fn)(void);
+} Event;
+static const Event *g_events;
+static int g_nevents, g_next;
+
+static void move_clock(uint64_t to)
+{
+	while (g_next < g_nevents && g_events[g_next].at <= to) {
+		if (g_events[g_next].at > T)
+			T = g_events[g_next].at;
+		g_events[g_next++].fn();
+	}
+	if (to > T) {
+		T = to;
+		g_calls = 0;
+	}
+}
+
+static void called(void)
+{
+	if (++g_calls > 3000) {
+		printf("FAILED %s at %.1f s: the worker spins\n", g_name, T / 1e6);
+		exit(1);
+	}
+}
+
+static int fake_clock(clockid_t id, struct timespec *ts)
+{
+	uint64_t v = T;
+	called();
+	if (id == CLOCK_THREAD_CPUTIME_ID)
+		v = g_cpu += 4500; /* two looks around each picture: 4.5 ms and more */
+	ts->tv_sec = (time_t)(v / SEC);
+	ts->tv_nsec = (long)(v % SEC) * 1000;
+	return 0;
+}
+
+static int fake_usleep(unsigned us)
+{
+	move_clock(T + us);
+	return 0;
+}
+
+/* ── The USB devices ────────────────────────────────────────────────────────────────────────────────────────── */
+typedef struct {
+	uint16_t vid, pid;
+	const char *card;
+	uint32_t fourcc;
+	uint32_t size[4][3]; /* w, h, fps */
+	/* its troubles, counted from the moment it is plugged in */
+	uint64_t fmt_after, start_after, pictures_after; /* format refused / no start / silent until then */
+	int quiet_first;     /* the first start gives nothing for good: only a new start helps */
+	int gone_at_buffers; /* pulled out while its buffers are asked for */
+	int broken;          /* its pictures are no pictures */
+	/* now */
+	int node;            /* /dev/videoN, -1 = not plugged in */
+	unsigned gen, starts;
+	uint64_t since, next;
+	uint32_t w, h, fps;
+	int streaming;
+	unsigned queued;     /* a bit for each buffer */
+} Dev;
+
+static Dev *g_node[8];
+static struct {
+	Dev *dev;
+	unsigned gen;
+	int used;
+} g_fd[64];
+static struct {
+	void *p;
+	size_t len;
+} g_map[32];
+static uint8_t *g_jpg;
+static size_t g_jpg_len;
+
+static void plug(Dev *d, int node)
+{
+	d->node = node;
+	d->gen++;
+	d->since = T;
+	d->streaming = 0;
+	d->queued = 0;
+	d->starts = 0;
+	g_node[node] = d;
+}
+
+static void pull(Dev *d)
+{
+	if (d->node >= 0)
+		g_node[d->node] = NULL;
+	d->node = -1;
+}
+
+static int node_of(const char *path)
+{
+	int n = -1;
+	return sscanf(path, "/dev/video%d", &n) == 1 && n >= 0 && n < 8 ? n : -1;
+}
+
+static int fake_open(const char *path, int flags)
+{
+	int n = node_of(path);
+	(void)flags;
+	called();
+	if (n < 0 || !g_node[n]) {
+		errno = ENOENT;
+		return -1;
+	}
+	for (int i = 3; i < 64; i++)
+		if (!g_fd[i].used) {
+			g_fd[i].used = 1;
+			g_fd[i].dev = g_node[n];
+			g_fd[i].gen = g_node[n]->gen;
+			return i;
+		}
+	CHECK(0, "files left open");
+	exit(1);
+}
+
+static int fake_access(const char *path, int mode)
+{
+	int n = node_of(path);
+	(void)mode;
+	return n >= 0 && g_node[n] ? 0 : -1;
+}
+
+static Dev *dev_of(int fd)
+{
+	if (fd < 3 || fd >= 64 || !g_fd[fd].used) {
+		CHECK(0, "a call on a closed file %d", fd);
+		exit(1);
+	}
+	return g_fd[fd].dev->node >= 0 && g_fd[fd].dev->gen == g_fd[fd].gen ? g_fd[fd].dev : NULL;
+}
+
+static int fake_close(int fd)
+{
+	Dev *d = dev_of(fd);
+	if (d && d->streaming)
+		CHECK(0, "closed while it streams");
+	g_fd[fd].used = 0;
+	return 0;
+}
+
+static FILE *text(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#include <stdarg.h>
+static FILE *text(const char *fmt, ...)
+{
+	static char buf[4][256];
+	static int at;
+	va_list a;
+	char *b = buf[at++ & 3];
+	va_start(a, fmt);
+	vsnprintf(b, 256, fmt, a);
+	va_end(a);
+	return fmemopen(b, strlen(b), "r");
+}
+
+static FILE *fake_fopen(const char *path, const char *mode)
+{
+	int n;
+	char what[16] = "";
+	(void)mode;
+	if (sscanf(path, "/sys/class/video4linux/video%d/device/../%15s", &n, what) == 2)
+		return n >= 0 && n < 8 && g_node[n] ? text("%04x\n", !strcmp(what, "idVendor") ? g_node[n]->vid : g_node[n]->pid)
+			: NULL;
+	if (!strcmp(path, "/proc/stat")) /* the rest of the camera takes 40 % */
+		return text("cpu  %llu 0 0 %llu 0 0 0 0\n", (unsigned long long)(T / MS * 4 / 10), (unsigned long long)(T / MS * 6 / 10));
+	return strstr(path, "TEMP_R") ? text("Temperature 60\n") : NULL;
+}
+
+static size_t buf_size(const Dev *d)
+{
+	return (size_t)d->w * d->h * 2;
+}
+
+static void fill(const Dev *d, uint8_t *p)
+{
+	if (d->fourcc == V4L2_PIX_FMT_MJPEG) {
+		memset(p, 0x55, buf_size(d));
+		if (!d->broken)
+			memcpy(p, g_jpg, g_jpg_len);
+		return;
+	}
+	for (uint32_t y = 0; y < d->h; y++) /* an analogue picture with 8 black rows over and under it */
+		for (uint32_t x = 0; x < d->w * 2; x += 2) {
+			p[(size_t)y * d->w * 2 + x] = y < 8 || y >= d->h - 8 ? 16 : 120;
+			p[(size_t)y * d->w * 2 + x + 1] = 128;
+		}
+}
+
+static int fail(int e)
+{
+	errno = e;
+	return -1;
+}
+
+static int fake_ioctl(int fd, unsigned long req, void *arg)
+{
+	Dev *d = dev_of(fd);
+	called();
+	if (!d)
+		return fail(ENODEV);
+	switch (req) {
+	case VIDIOC_QUERYCAP: {
+		struct v4l2_capability *c = arg;
+		c->capabilities = V4L2_CAP_DEVICE_CAPS;
+		c->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+		snprintf((char *)c->card, sizeof(c->card), "%s", d->card);
+		return 0;
+	}
+	case VIDIOC_ENUM_FMT: {
+		struct v4l2_fmtdesc *f = arg;
+		if (f->index)
+			return fail(EINVAL);
+		f->pixelformat = d->fourcc;
+		return 0;
+	}
+	case VIDIOC_ENUM_FRAMESIZES: {
+		struct v4l2_frmsizeenum *f = arg;
+		if (f->index >= 4 || !d->size[f->index][0])
+			return fail(EINVAL);
+		f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+		f->discrete.width = d->size[f->index][0];
+		f->discrete.height = d->size[f->index][1];
+		return 0;
+	}
+	case VIDIOC_ENUM_FRAMEINTERVALS: {
+		struct v4l2_frmivalenum *f = arg;
+		for (int i = 0; i < 4 && !f->index; i++)
+			if (d->size[i][0] == f->width && d->size[i][1] == f->height) {
+				f->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+				f->discrete.numerator = 1;
+				f->discrete.denominator = d->size[i][2];
+				return 0;
+			}
+		return fail(EINVAL);
+	}
+	case VIDIOC_S_FMT: {
+		struct v4l2_format *f = arg;
+		if (T - d->since < d->fmt_after)
+			return fail(EIO); /* it is still starting: its answers do not come */
+		if (d->streaming)
+			return fail(EBUSY);
+		d->w = f->fmt.pix.width;
+		d->h = f->fmt.pix.height;
+		f->fmt.pix.bytesperline = d->fourcc == V4L2_PIX_FMT_MJPEG ? 0 : d->w * 2;
+		return 0;
+	}
+	case VIDIOC_S_PARM:
+	case VIDIOC_G_PARM: {
+		struct v4l2_streamparm *p = arg;
+		if (req == VIDIOC_S_PARM)
+			d->fps = p->parm.capture.timeperframe.denominator;
+		p->parm.capture.timeperframe.numerator = 1;
+		p->parm.capture.timeperframe.denominator = d->fps;
+		return 0;
+	}
+	case VIDIOC_REQBUFS:
+		d->queued = 0;
+		return 0;
+	case VIDIOC_QUERYBUF: {
+		struct v4l2_buffer *b = arg;
+		if (d->gone_at_buffers) {
+			d->gone_at_buffers = 0;
+			pull(d);
+			return fail(ENODEV);
+		}
+		b->length = (uint32_t)buf_size(d);
+		b->m.offset = b->index * 0x100000u;
+		return 0;
+	}
+	case VIDIOC_QBUF:
+		d->queued |= 1u << ((struct v4l2_buffer *)arg)->index;
+		return 0;
+	case VIDIOC_STREAMON:
+		if (T - d->since < d->start_after)
+			return fail(EIO);
+		d->streaming = 1;
+		d->starts++;
+		d->next = T + SEC / d->fps;
+		if (d->next < d->since + d->pictures_after)
+			d->next = d->since + d->pictures_after;
+		if (d->quiet_first && d->starts == 1)
+			d->next = UINT64_MAX;
+		return 0;
+	case VIDIOC_STREAMOFF:
+		d->streaming = 0;
+		return 0;
+	case VIDIOC_DQBUF: {
+		struct v4l2_buffer *b = arg;
+		if (!d->streaming || T < d->next || !d->queued)
+			return fail(EAGAIN);
+		b->index = (uint32_t)__builtin_ctz(d->queued);
+		d->queued &= ~(1u << b->index);
+		b->bytesused = d->fourcc == V4L2_PIX_FMT_MJPEG && !d->broken ? (uint32_t)g_jpg_len : (uint32_t)buf_size(d);
+		b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+		b->timestamp.tv_sec = (time_t)(T / SEC);
+		b->timestamp.tv_usec = (suseconds_t)(T % SEC);
+		d->next += SEC / d->fps;
+		return 0;
+	}
+	}
+	CHECK(0, "an ioctl the test does not know: %lx", req);
+	exit(1);
+}
+
+static void *fake_mmap(size_t len, int fd, long off)
+{
+	Dev *d = dev_of(fd);
+	(void)off;
+	for (int i = 0; d && i < 32; i++)
+		if (!g_map[i].p) {
+			g_map[i].p = malloc(len);
+			g_map[i].len = len;
+			fill(d, g_map[i].p);
+			return g_map[i].p;
+		}
+	return MAP_FAILED;
+}
+
+static int fake_munmap(void *p, size_t len)
+{
+	for (int i = 0; i < 32; i++)
+		if (g_map[i].p == p) {
+			CHECK(g_map[i].len == len, "unmapped with another length");
+			free(p);
+			g_map[i].p = NULL;
+			return 0;
+		}
+	/* on the camera this address may belong to the main video's encoder by now */
+	CHECK(0, "memory unmapped that is not the worker's any more");
+	return -1;
+}
+
+static int fake_select(int nfds, fd_set *rf, struct timeval *tv)
+{
+	Dev *d = dev_of(nfds - 1);
+	uint64_t end = T + (uint64_t)tv->tv_sec * SEC + (uint64_t)tv->tv_usec;
+	(void)rf;
+	called();
+	if (!d)
+		return 1; /* pulled out: the file says so at once (POLLERR) */
+	if (d->streaming && d->queued && d->next <= end) {
+		move_clock(d->next);
+		return 1;
+	}
+	move_clock(end);
+	return dev_of(nfds - 1) ? 0 : 1;
+}
+
+/* ── The second stream's encoder, the picture settings, HTTP ────────────────────────────────────────────────── */
+static struct {
+	int open, paused, opens;
+	uint32_t src_w, src_h, w, h;
+	uint32_t refuse_w; /* cannot start for this width */
+	/* the last picture taken */
+	uint32_t fourcc, pw, ph;
+	uint64_t at, first; /* first: since the last look() */
+	unsigned pictures;
+} E;
+
+int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen)
+{
+	(void)fps;
+	CHECK(!E.open, "the encoder opened twice");
+	if (w == E.refuse_w) {
+		snprintf(err, (size_t)errlen, "venc");
+		return -1;
+	}
+	E.open = 1;
+	E.opens++;
+	E.src_w = src_w;
+	E.src_h = src_h;
+	E.w = w;
+	E.h = h;
+	return 0;
+}
+
+static int taken(uint32_t fourcc, uint32_t w, uint32_t h)
+{
+	CHECK(E.open, "a picture for a closed encoder");
+	E.fourcc = fourcc;
+	E.pw = w;
+	E.ph = h;
+	E.at = T;
+	if (!E.pictures++)
+		E.first = T;
+	return 0;
+}
+
+int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64_t pts, uint32_t cx, uint32_t cy,
+	uint32_t cw, uint32_t ch)
+{
+	(void)src, (void)pts, (void)cx, (void)cy, (void)ch;
+	CHECK(E.src_w * 2 == stride, "the encoder is set for another device's picture");
+	return E.paused ? 1 : taken(fourcc, cw, ch);
+}
+
+int uh_thermal_push_nv12(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, uint64_t pts)
+{
+	(void)y, (void)uv, (void)stride, (void)pts;
+	return taken(V4L2_PIX_FMT_MJPEG, w, h);
+}
+
+int uh_thermal_take(uint64_t pts)
+{
+	(void)pts;
+	return E.open && !E.paused;
+}
+
+void uh_thermal_quality(uint32_t kbps, uint32_t fps, int paused)
+{
+	(void)kbps, (void)fps;
+	E.paused = paused;
+}
+
+void uh_thermal_close(void) { E.open = 0; }
+int uh_thermal_is_open(void) { return E.open; }
+int uh_thermal_can_scale(void) { return 1; }
+void uh_thermal_set_port_delta(int delta) { (void)delta; }
+void uh_thermal_stats(UhThermalStats *out) { memset(out, 0, sizeof(*out)); }
+void uh_usbctl_start(void) {}
+void uh_usbctl_attach(int fd, const char *id) { (void)fd, (void)id; }
+void uh_usbctl_reapply(void) {}
+void uh_usbctl_detach(void) {}
+unsigned uh_usbctl_changes(void) { return 0; }
+
+static char g_json[2048];
+int venc_httpd_route(const char *m, const char *p, httpd_handler_fn h, void *ctx)
+{
+	(void)m, (void)p, (void)h, (void)ctx;
+	return 0;
+}
+
+int httpd_send_json(int fd, int code, const char *json)
+{
+	(void)fd;
+	snprintf(g_json, sizeof(g_json), "%s", json);
+	return code;
+}
+
+static void ask(const char *query)
+{
+	HttpRequest r;
+	memset(&r, 0, sizeof(r));
+	snprintf(r.query, sizeof(r.query), "%s", query);
+	CHECK(handle_pip(0, &r, NULL) == 200, "%s refused: %s", query, g_json);
+}
+
+static int says(const char *part)
+{
+	ask("");
+	return strstr(g_json, part) != NULL;
+}
+
+/* ── The devices of the owner's drone, and others ───────────────────────────────────────────────────────────── */
+static const Dev CARD = {.vid = 0x534d, .pid = 0x0021, .card = "USB Video", .fourcc = V4L2_PIX_FMT_YUYV,
+	.size = {{720, 576, 25}, {720, 480, 30}, {640, 480, 30}}, .node = -1};
+static const Dev CORE = {.vid = 0x32c9, .pid = 0x2004, .card = "ircam-composite", .fourcc = V4L2_PIX_FMT_MJPEG,
+	.size = {{640, 512, 50}}, .node = -1};
+static const Dev WEBCAM = {.vid = 0x046d, .pid = 0x0825, .card = "HD Webcam", .fourcc = V4L2_PIX_FMT_MJPEG,
+	.size = {{640, 512, 30}, {320, 240, 30}}, .node = -1};
+static Dev card, core, other;
+
+static void look(void) { E.pictures = 0; }
+
+static void card_in(void) { plug(&card, 0); look(); }
+static void card_out(void) { pull(&card); }
+static void core_in(void) { plug(&core, 0); look(); }
+static void core_out(void) { pull(&core); }
+static void other_in(void) { plug(&other, 1); look(); }
+static void other_in_0(void) { plug(&other, 0); look(); }
+static void stream_on(void) { ask("stream=1"); look(); }
+static void hold(void) { ask("hold=1"); }
+static void let_go(void) { ask("hold=0"); look(); }
+static void end(void) { g_run = 0; }
+
+/* The device's picture came by itself within s seconds of the last look(), still comes, and the station reads it. */
+static void shows(const Dev *d, double s)
+{
+	double took = E.pictures ? (E.first - d->since) / 1e6 : -1;
+	char id[24];
+	snprintf(id, sizeof(id), "\"id\":\"%04x:%04x\"}", d->vid, d->pid);
+	CHECK(E.pictures && E.fourcc == d->fourcc && T - E.at < SEC / 2, "no picture of %s now (%u, format %08x)", d->card,
+		E.pictures, E.fourcc);
+	CHECK(took <= s, "%s: the first picture after %.1f s", d->card, took);
+	CHECK(says(id) && says("\"supported\":true") && says("\"error\":\"\",\"stream\""), "%s: the station reads %s", d->card,
+		g_json);
+	printf("  %-40s %-16s %4.1f s\n", g_name, d->card, took);
+}
+
+static void card_shows(void)
+{
+	shows(&card, 3);
+	CHECK(E.src_w == 720 && E.src_h == 576 && E.ph == 560, "bands: %ux%u", E.pw, E.ph);
+	CHECK(says("\"kind\":\"grabber\"") && !strstr(g_json, "\"mjpg\"") && (other.node >= 0 || !strstr(g_json, "MJPG")),
+		"still the other: %s", g_json);
+}
+
+static void core_shows(void)
+{
+	shows(&core, 3);
+	CHECK(E.pw == 640 && E.ph == 512, "%ux%u", E.pw, E.ph);
+	CHECK(says("\"kind\":\"thermal\"") && strstr(g_json, "\"mjpg\":{") && strstr(g_json, "MJPG 640x512@50"), "%s", g_json);
+}
+
+static void none_there(void)
+{
+	CHECK(!E.open && says("\"present\":false") && says("\"error\":\"no-usb\"") && says("\"devices\":[]"), "%s", g_json);
+	CHECK(!strstr(g_json, "mjpg"), "%s", g_json);
+}
+
+static void run(const char *name, const Event *ev, int n)
+{
+	g_name = name;
+	g_events = ev;
+	g_nevents = n;
+	g_next = 0;
+	T = 100 * (uint64_t)SEC;
+	g_calls = 0;
+	memset(&E, 0, sizeof(E));
+	memset(g_node, 0, sizeof(g_node));
+	memset(&g_st, 0, sizeof(g_st));
+	uh_pip_defaults(&g_st.set);
+	g_run = 1;
+	(void)worker(NULL);
+	for (int i = 0; i < 32; i++)
+		CHECK(!g_map[i].p, "memory left mapped");
+	for (int i = 0; i < 64; i++)
+		CHECK(!g_fd[i].used, "a file left open");
+	memset(g_map, 0, sizeof(g_map));
+	memset(g_fd, 0, sizeof(g_fd));
+	card = CARD;
+	core = CORE;
+	other = WEBCAM;
+}
+
+#define AT(s) (100 * (uint64_t)SEC + (uint64_t)((s) * SEC))
+#define RUN(name, ...) \
+	do { \
+		const Event ev[] = {__VA_ARGS__}; \
+		run(name, ev, (int)(sizeof(ev) / sizeof(ev[0]))); \
+	} while (0)
+
+static void choose_card(void) { ask("dev=534d:0021"); }
+static void no_card_picture(void) { CHECK(!E.pictures, "sent while the station holds it"); }
+static void encoder_refuses_card(void) { E.refuse_w = 720; }
+static void encoder_said_no(void) { CHECK(!E.open && says("\"error\":\"venc\""), "%s", g_json); }
+static void broken_told(void) { CHECK(says("\"error\":\"mjpeg-bad\"") && !E.pictures, "%s", g_json); }
+static void other_shows(void) { shows(&other, 3); }
+static void not_answering(void)
+{
+	/* it is there, it is one we take, and it is told that it gives nothing yet: not «not supported», not «no USB» */
+	CHECK(says("\"present\":true,\"supported\":true") && says("\"error\":\"usb-stream\""), "%s", g_json);
+}
+/* …and asking it again is not paid for by the main video: neither its encoder opened over and over, nor the device
+ * started more often than now and then. */
+static void asked_calmly(void)
+{
+	not_answering();
+	CHECK(E.opens <= 1 && core.starts <= 6, "the encoder opened %d times, the device started %u times", E.opens,
+		core.starts);
+}
+static void card_again(void) { shows(&card, 100); }
+static void core_again(void) { shows(&core, 100); }
+
+int main(void)
+{
+	JpegOpt o = {.w = 640, .h = 512, .quality = 60, .hs = 2, .vs = 1, .chs = 1, .cvs = 1};
+	uint8_t *ycc[3];
+	for (int i = 0; i < 3; i++)
+		ycc[i] = malloc(640 * 512);
+	scene(ycc, 640, 512, 0, 1);
+	g_jpg = jpeg_write((const uint8_t *const *)ycc, &o, &g_jpg_len);
+	if (!getenv("UH_LOG") && !freopen("/dev/null", "w", stderr))
+		return 1;
+	card = CARD;
+	core = CORE;
+	other = WEBCAM;
+
+	RUN("on with the card, swapped, back", {AT(0), card_in}, {AT(0), stream_on}, {AT(4), card_shows}, {AT(5), card_out},
+		{AT(8), none_there}, {AT(9), core_in}, {AT(13), core_shows}, {AT(15), core_out}, {AT(15.1), card_in},
+		{AT(19), card_shows}, {AT(20), end});
+	RUN("on with the USB camera, swapped, back", {AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows},
+		{AT(5), core_out}, {AT(6), card_in}, {AT(10), card_shows}, {AT(11), card_out}, {AT(11.5), core_in},
+		{AT(16), core_shows}, {AT(17), end});
+	RUN("nothing in at the start", {AT(0), stream_on}, {AT(30), none_there}, {AT(31), card_in}, {AT(35), card_shows},
+		{AT(36), end});
+	RUN("swapped before the station asks", {AT(0), card_in}, {AT(5), card_out}, {AT(5.3), core_in},
+		{AT(9.5), no_card_picture}, {AT(9.6), stream_on}, {AT(12), core_again}, {AT(13), end});
+	RUN("swapped while the station holds it", {AT(0), card_in}, {AT(0), stream_on}, {AT(4), hold}, {AT(5), card_out},
+		{AT(5.2), core_in}, {AT(11), no_card_picture}, {AT(11), let_go}, {AT(12), core_again}, {AT(13), core_out},
+		{AT(13), hold}, {AT(13.5), card_in}, {AT(20), let_go}, {AT(21), card_again}, {AT(22), end});
+	RUN("the one chosen earlier is not there", {AT(0), choose_card}, {AT(0), core_in}, {AT(0), stream_on},
+		{AT(4), core_shows}, {AT(5), core_out}, {AT(6), card_in}, {AT(10), card_shows}, {AT(11), end});
+	RUN("the chosen one comes beside the other", {AT(0), choose_card}, {AT(0), other_in}, {AT(0), stream_on},
+		{AT(4), other_shows}, {AT(5), card_in}, {AT(9), card_shows}, {AT(40), card_again}, {AT(41), end});
+	core.fmt_after = 7 * SEC;
+	RUN("a device that answers late", {AT(0), card_in}, {AT(0), stream_on}, {AT(4), card_out}, {AT(5), core_in},
+		{AT(10), not_answering}, {AT(16), core_again}, {AT(17), end});
+	core.start_after = 7 * SEC;
+	RUN("a device that starts late", {AT(0), core_in}, {AT(0), stream_on}, {AT(5), asked_calmly}, {AT(11), core_again},
+		{AT(12), core_out}, {AT(12.5), card_in}, {AT(16), card_shows}, {AT(17), end});
+	core.quiet_first = 1;
+	RUN("a device that started without a picture", {AT(0), core_in}, {AT(0), stream_on}, {AT(9), core_again},
+		{AT(10), end});
+	core.pictures_after = 1000 * (uint64_t)SEC;
+	RUN("a silent device, swapped", {AT(0), core_in}, {AT(0), stream_on}, {AT(100), asked_calmly}, {AT(101), core_out},
+		{AT(102), card_in}, {AT(106), card_shows}, {AT(107), end});
+	core.fmt_after = 1000 * (uint64_t)SEC;
+	RUN("a device that refuses for good, swapped", {AT(0), core_in}, {AT(0), stream_on}, {AT(60), not_answering},
+		{AT(61), core_out}, {AT(61.5), card_in}, {AT(65), card_shows}, {AT(66), end});
+	core.gone_at_buffers = 1;
+	RUN("pulled out as it starts", {AT(0), card_in}, {AT(0), stream_on}, {AT(3), card_out}, {AT(3.5), core_in},
+		{AT(8), none_there}, {AT(9), card_in}, {AT(13), card_shows}, {AT(14), end});
+	card.pictures_after = 60 * (uint64_t)SEC;
+	RUN("a card without a signal at first", {AT(0), card_in}, {AT(0), stream_on}, {AT(59), not_answering},
+		{AT(61), card_again}, {AT(62), end});
+	RUN("the encoder refused the other device", {AT(0), encoder_refuses_card}, {AT(0), card_in}, {AT(0), stream_on},
+		{AT(4), encoder_said_no}, {AT(5), card_out}, {AT(6), core_in}, {AT(10), core_shows}, {AT(11), end});
+	core.broken = 1;
+	RUN("broken pictures, another MJPG camera", {AT(0), core_in}, {AT(0), stream_on}, {AT(12), broken_told},
+		{AT(13), core_out}, {AT(13), other_in_0}, {AT(17), other_shows}, {AT(18), end});
+
+	for (int i = 0; i < 3; i++)
+		free(ycc[i]);
+	free(g_jpg);
+	(void)remove(UH_PIP_CONF);
+	if (g_failed) {
+		printf("uh_pip swap: %d failed\n", g_failed);
+		return 1;
+	}
+	puts("uh_pip swap: all passed");
+	return 0;
+}

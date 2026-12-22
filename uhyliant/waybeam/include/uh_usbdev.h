@@ -67,6 +67,13 @@ typedef struct {
 
 /* What the device is and which of its formats/sizes is taken. */
 void uh_usb_classify(const UhUsbInfo *in, UhUsbChoice *out);
+/* Which of the n plugged in devices is used: the pilot's choice (want, "vvvv:pppp") while it is there, else the first
+ * one that gives a picture we take, else the first one (the station says why not). -1 = none. */
+typedef struct {
+	char id[10];
+	int supported;
+} UhUsbSeen;
+int uh_usb_pick(const UhUsbSeen *d, int n, const char *want);
 /* The biggest MJPG picture decoded at its full size: 720x576 (a digital thermal core's 640x512 is under it). */
 #define UH_USB_MJPG_FULL_PX (720u * 576u)
 /* Everything the device offers in a few words, "MJPG 640x512@50 384x288@25; H264 …" (n bytes at most, whole words):
