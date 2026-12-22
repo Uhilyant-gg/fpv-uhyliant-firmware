@@ -171,8 +171,8 @@ static inline uint32_t peek(const uint8_t *d, uint32_t pos)
 	return x << (pos & 7);
 }
 
-/* One 8x8 block: coefficients times q (the average: dc_add more) into b (natural order, b all zero before). Returns the last zigzag place filled
- * (0 = only the average), -1 = not a code. */
+/* One 8x8 block: coefficients times q (the average: dc_add more) into b (natural order, b all zero before). Returns the
+ * last zigzag place filled (0 = only the average), -1 = not a code. */
 static inline int read_block(const uint8_t *d, uint32_t *ppos, const Huff *dc, const Huff *ac, const int32_t *q, int dc_add,
 	int *pred, int16_t *b)
 {

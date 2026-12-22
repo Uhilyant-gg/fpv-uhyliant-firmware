@@ -455,7 +455,7 @@ int main(int c, char **v)
 	if (c == 7)
 		return against(v);
 	if (c == 3)
-		rng = (uint32_t)atoi(v[2]) | 1u;
+		rng = (uint32_t)atoi(v[2]) * 2u + 1u; /* never 0 */
 	m = uh_mjpeg_new();
 #ifdef UH_MJPEG_TWIN
 	twin = plain_new();

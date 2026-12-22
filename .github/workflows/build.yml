@@ -62,8 +62,8 @@ jobs:
       - name: USB camera MJPG core (host tests, cut and broken pictures under the sanitizers)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/include -o /tmp/test_uh_mjpeg_core uhyliant/waybeam/tests/test_uh_mjpeg_core.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm
-          for seed in 1 2 3; do /tmp/test_uh_mjpeg_core 8000 $seed > /tmp/mjpeg_$seed.txt 2>&1 & pids="$pids $!"; done
-          ok=1; for p in $pids; do wait $p || ok=0; done; cat /tmp/mjpeg_?.txt; [ $ok = 1 ]
+          for seed in 11 222 3333; do /tmp/test_uh_mjpeg_core 8000 $seed > /tmp/mjpeg_$seed.txt 2>&1 & pids="$pids $!"; done
+          ok=1; for p in $pids; do wait $p || ok=0; done; cat /tmp/mjpeg_*.txt; [ $ok = 1 ]
       - name: USB camera MJPG core against libjpeg (its pictures, its decoder)
         run: |
           sudo apt-get install -y -qq libjpeg-turbo-progs
