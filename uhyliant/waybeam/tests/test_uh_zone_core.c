@@ -529,6 +529,76 @@ static void test_window_not_black(void)
 	CHECK(black < DW * DH / 100);
 }
 
+/* The driver's port as its video thread sees it, after every single store of ours (mi_sys of the SSC30KQ image: the
+ * depth call stores the user's depth, then the number of buffers, with no lock). */
+typedef struct {
+	int enabled;
+	uint32_t user, bufs;
+} DrvPort;
+typedef struct {
+	DrvPort now, seen[64];
+	int n, refuse;
+} Drv;
+
+static void drv_note(Drv *d)
+{
+	CHECK(d->n < 64);
+	d->seen[d->n++] = d->now;
+}
+
+static int drv_depth(void *ctx, uint32_t user, uint32_t bufs)
+{
+	Drv *d = ctx;
+	d->now.user = user;
+	drv_note(d);
+	d->now.bufs = bufs;
+	drv_note(d);
+	return 0;
+}
+
+static int drv_enable(void *ctx, int on)
+{
+	Drv *d = ctx;
+	if (on && d->refuse)
+		return -1;
+	d->now.enabled = on;
+	drv_note(d);
+	return 0;
+}
+
+/* The video thread looks at «enabled» and the user's depth at one moment and at the buffers at the same or any later
+ * one (it may be put aside between them). How many such pairs are the kernel's BUG. */
+static int drv_bugs(const Drv *d)
+{
+	int bugs = 0;
+	for (int i = 0; i < d->n; i++)
+		for (int j = i; j < d->n; j++)
+			bugs += d->seen[i].enabled && d->seen[i].user && !d->seen[j].bufs;
+	return bugs;
+}
+
+static void test_port_never_without_buffers(void)
+{
+	Drv d = { .now = {0, 0, 4} }; /* as the driver makes a port */
+	UhZonePortOps o = { drv_depth, drv_enable, &d };
+
+	drv_note(&d);
+	for (int round = 0; round < 5; round++) {
+		CHECK(uh_zone_port_on(&o) == 0);
+		CHECK(d.now.enabled && d.now.user == UH_ZONE_PORT_USER && d.now.bufs == UH_ZONE_PORT_BUFS);
+		uh_zone_port_off(&o);
+		CHECK(!d.now.enabled && !d.now.user); /* nothing more is made for us */
+	}
+	CHECK(drv_bugs(&d) == 0);
+
+	/* refused by the driver: nothing is left asking for pictures */
+	d = (Drv){ .now = {0, 0, 4}, .refuse = 1 };
+	drv_note(&d);
+	CHECK(uh_zone_port_on(&o) == -1);
+	CHECK(!d.now.enabled && !d.now.user);
+	CHECK(drv_bugs(&d) == 0);
+}
+
 int main(void)
 {
 	test_query();
@@ -544,6 +614,7 @@ int main(void)
 	test_pixels_exact();
 	test_planes();
 	test_window_not_black();
+	test_port_never_without_buffers();
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);
 		return 1;

@@ -898,3 +898,19 @@ int uh_zone_planes(const void *va_y, const void *va_uv, uint64_t pa_y, uint64_t 
 	out->uv_off = (uint32_t)(pa_uv - base);
 	return 1;
 }
+
+/* ── Port1 on and off ────────────────────────────────────────────────────────────────────────────────────── */
+int uh_zone_port_on(const UhZonePortOps *o)
+{
+	if (o->enable(o->ctx, 1) != 0)
+		return -1;
+	(void)o->depth(o->ctx, UH_ZONE_PORT_USER, UH_ZONE_PORT_BUFS);
+	return 0;
+}
+
+/* The user's depth first (the driver stops making pictures nobody takes), then the port. */
+void uh_zone_port_off(const UhZonePortOps *o)
+{
+	(void)o->depth(o->ctx, 0, UH_ZONE_PORT_BUFS); /* never 0 buffers: the kernel's BUG */
+	(void)o->enable(o->ctx, 0);
+}
