@@ -203,4 +203,21 @@ typedef struct {
 int uh_zone_planes(const void *va_y, const void *va_uv, uint64_t pa_y, uint64_t pa_uv, uint32_t buf_size,
 	uint32_t ystride, uint32_t uvstride, uint32_t h, UhZonePlanes *out);
 
+/* ── Port1 on and off ────────────────────────────────────────────────────────────────────────────────────── */
+/* The camera hung in flight (the drone 2026-12-22, Uhiles 2.1.47): kernel BUG «u32OutputPortBufCntQuota == 0» in the
+ * vendor's mi_sys, thread vpe0_P0_MAIN. For every enabled port that thread first looks at the user's depth (0 = the
+ * port is passed over), does other work, and only then reads the number of buffers, where 0 is a BUG.
+ * MI_SYS_SetChnOutputPortDepth(port, 0, 0) puts both to 0 without a lock: between the two looks it kills the kernel.
+ * So the number of buffers is never 0: «off» is (0, UH_ZONE_PORT_BUFS), what the driver itself makes a port with. */
+#define UH_ZONE_PORT_USER 2u
+#define UH_ZONE_PORT_BUFS 4u
+typedef struct {
+	int (*depth)(void *ctx, uint32_t user, uint32_t bufs); /* MI_SYS_SetChnOutputPortDepth */
+	int (*enable)(void *ctx, int on);                      /* MI_VPE_EnablePort / MI_VPE_DisablePort */
+	void *ctx;
+} UhZonePortOps;
+/* 0 = done, -1 = the port was not enabled (nothing to undo). */
+int uh_zone_port_on(const UhZonePortOps *o);
+void uh_zone_port_off(const UhZonePortOps *o);
+
 #endif /* UH_ZONE_CORE_H */

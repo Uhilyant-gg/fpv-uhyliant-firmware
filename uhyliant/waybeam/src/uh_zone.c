@@ -189,6 +189,18 @@ static i6_common_rect full_input(void)
 	return r;
 }
 
+/* The port's two calls for uh_zone_port_on/off (their order and depths matter: uh_zone_core.h). */
+static int port_depth(void *ctx, uint32_t user, uint32_t bufs)
+{
+	return (int)MI_SYS_SetChnOutputPortDepth(&((Port *)ctx)->port, user, bufs);
+}
+
+static int port_enable(void *ctx, int on)
+{
+	(void)ctx;
+	return (int)(on ? MI_VPE_EnablePort(0, UH_ZONE_PORT) : MI_VPE_DisablePort(0, UH_ZONE_PORT));
+}
+
 static void port_drain(Port *p)
 {
 	for (int empty = 0, n = 0; empty < 2 && n < 64;) {
@@ -222,8 +234,7 @@ static void port_close(Port *p)
 			i6_common_rect all = full_input();
 			(void)MI_VPE_SetPortCrop(0, UH_ZONE_PORT, &all);
 		}
-		(void)MI_SYS_SetChnOutputPortDepth(&p->port, 0, 0);
-		(void)MI_VPE_DisablePort(0, UH_ZONE_PORT);
+		uh_zone_port_off(&(UhZonePortOps){ port_depth, port_enable, p });
 		p->enabled = 0;
 	}
 	if (p->fd >= 0 && p->close_fd)
@@ -262,13 +273,13 @@ static const char *port_open(Port *p, uint32_t w, uint32_t h)
 	attr.output.height = (unsigned short)h;
 	attr.pixFmt = I6_PIXFMT_YUV420SP;
 	attr.compress = I6_COMPR_NONE;
-	if (MI_VPE_SetPortMode(0, UH_ZONE_PORT, &attr) != 0 || MI_VPE_EnablePort(0, UH_ZONE_PORT) != 0) {
+	if (MI_VPE_SetPortMode(0, UH_ZONE_PORT, &attr) != 0 ||
+	    uh_zone_port_on(&(UhZonePortOps){ port_depth, port_enable, p }) != 0) {
 		port_close(p);
 		return "port1";
 	}
 	p->enabled = 1;
 	p->open_us = now_us();
-	(void)MI_SYS_SetChnOutputPortDepth(&p->port, 2, 4);
 	if (!p->get_fd || p->get_fd(&p->port, &p->fd) != 0)
 		p->fd = -1;
 	/* prove it produces (the SCL accepts geometries it will not drive: Waybeam's luma tap measured it) */
