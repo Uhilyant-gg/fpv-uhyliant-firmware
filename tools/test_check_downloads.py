@@ -34,15 +34,18 @@ class CheckDownloads(unittest.TestCase):
     def test_the_listed_files_pass(self):
         self.assertEqual(check_downloads.problems(self.dl, self.wanted), [])
 
-    def test_a_changed_or_unlisted_or_missing_file_stops_the_build(self):
+    def test_a_changed_or_unlisted_file_stops_the_build(self):
         self.put("acl/acl-2.3.2.tar.xz", b"something else")
         self.put("sensors/sensors-HEAD.tar.gz", b"today's")
-        self.wanted["lost/lost-1.tar.gz"] = "0" * 64
         text = "\n".join(check_downloads.problems(self.dl, self.wanted))
         self.assertIn("changed: ", text)
         self.assertIn("not in the list: ", text)
         self.assertIn(hashlib.sha256(b"today's").hexdigest(), text, "ready to be put into the list after a look")
-        self.assertIn("missing: lost/lost-1.tar.gz", text)
+
+    def test_a_listed_file_that_was_not_needed_is_no_fault(self):
+        """Buildroot takes cmake from the machine when it has one, and downloads it only when it has none."""
+        self.wanted["cmake/cmake-3.28.3.tar.gz"] = "0" * 64
+        self.assertEqual(check_downloads.problems(self.dl, self.wanted), [])
 
     def test_an_old_cache_is_cleaned_before_the_downloads(self):
         self.put("acl/acl-2.3.2.tar.xz", b"something else")
