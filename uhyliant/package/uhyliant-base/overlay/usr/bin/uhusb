@@ -8,14 +8,26 @@
 # Only when the kernel gave up on a device, nothing else is on the bus, and the station says «not armed» now: this
 # restarts a driver of the running system. In flight: only noted (state=waiting), done after disarming.
 #
+# A second kind (bench 2.1.49): the device stays on the bus and what it answers is no answer (-71) — the owner's thermal
+# camera after its stream was stopped once. Waybeam says so in /tmp/uhpip.dead (its uh_pip.c; it never stops a started
+# device any more, uh_usbkeep.h, so this is for what still goes wrong). After DEAD_LOOKS looks of it, and only «not
+# armed»: the port's power is really cut where the hub has a switch for it (uhuvchold power: asked of the hub itself,
+# never assumed; this board's own port has none), else the controller is started again as above. A power cut that did
+# not help is not tried again.
+#
 #   uhusb          watch (S60uhuvc)
 #   uhusb tick     one look (tests)
-#   uhusb off      the bus let go before a restart (S60uhuvc stop): the camera is told to stop, then the bus is quiet
+#   uhusb off      before a restart (S60uhuvc stop): the bus just goes quiet. Nothing is said to the device (2.1.49 told
+#                  it to stop first, and that is what the thermal camera never woke from); uhuvchold still holds its
+#                  stream at that moment, so the driver has nothing to say to it either
 SYS=${UHU_SYS:-/sys}
 HCD=${UHU_HCD:-soc:Sstar-ehci-1}
 NOTE=${UHU_NOTE:-/tmp/uh_station}
 UPTIME=${UHU_UPTIME:-/proc/uptime}
 STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|ok tries=N: Waybeam's /api/v1/pip tells the station
+DEAD=${UHU_DEAD:-/tmp/uhpip.dead} # Waybeam: «id=vvvv:pppp» is on the bus and answers nothing
+HOLD=${UHU_HOLD:-uhuvchold}
+DEAD_LOOKS=6 # × LOOK_S: a device that is only slow to start is left alone
 DRIVER=$SYS/bus/platform/drivers/Sstar-ehci-1
 SLEEP=${UHU_SLEEP:-sleep} # tests: busybox has its own sleep built in
 LOOK_S=5
@@ -42,9 +54,64 @@ port_on() {
 	echo "$HCD" >"$DRIVER/bind"
 }
 
+# The power of the port a device hangs on, off and on. 0 = the hub says it was off.
+repower() {
+	for d in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*/idVendor; do
+		[ -f "$d" ] || continue
+		d=${d%/idVendor}
+		name=${d##*/}
+		case "$name" in
+		*:*) continue ;;
+		*.*) parent=${name%.*} port=${name##*.} ;;
+		*) parent=usb${name%%-*} port=${name#*-} ;;
+		esac
+		bus= hub=
+		read -r bus <"$d/busnum" 2>/dev/null
+		read -r hub <"$SYS/bus/usb/devices/$parent/devnum" 2>/dev/null
+		is_num "$bus" && is_num "$hub" && is_num "$port" || return 1
+		"$HOLD" power "$bus" "$hub" "$port" 3 >/dev/null 2>&1
+		return
+	done
+	return 1
+}
+
+# On the bus and deaf (Waybeam's note).
+dead_tick() {
+	dlooks=$((dlooks + 1))
+	[ "$wait" -gt 0 ] && wait=$((wait - 1))
+	if [ "$dlooks" -ge $DEAD_LOOKS ]; then
+		state=stuck
+		if ! not_armed; then
+			state=waiting
+		elif [ "$wait" = 0 ]; then
+			tries=$((tries + 1))
+			wait=12 # a device whose power was cut needs its time to start
+			[ "$tries" -ge 4 ] && wait=60
+			[ "$power" = tried ] && power=no # it was cut and the device is as deaf as before
+			printf 'state=stuck\ntries=%s\nwait=%s\ndlooks=%s\npower=%s\n' "$tries" "$wait" "$dlooks" "$power" >"$STATE"
+			if [ "$power" != no ] && repower; then
+				power=tried
+				logger -t uhusb "USB camera answers nothing: its port's power was cut for 3 s ($tries)"
+			else
+				power=no
+				case "$tries" in 1) quiet=3 ;; 2) quiet=10 ;; 3) quiet=30 ;; *) quiet=60 ;; esac
+				logger -t uhusb "USB camera answers nothing, no power switch on its port: USB port started again after $quiet s ($tries)"
+				port_off
+				$SLEEP "$quiet"
+				port_on
+			fi
+		fi
+	fi
+	printf 'state=%s\ntries=%s\nwait=%s\ndlooks=%s\npower=%s\n' "$state" "$tries" "$wait" "$dlooks" "$power" >"$STATE"
+}
+
 tick() {
-	state= tries=0 looks=0 last= wait=0
+	state= tries=0 looks=0 last= wait=0 dlooks=0 power=
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
+	if on_bus && [ -f "$DEAD" ]; then
+		dead_tick
+		return 0
+	fi
 	if on_bus; then
 		[ "$tries" -gt 0 ] && [ "$state" != ok ] && logger -t uhusb "USB camera back after $tries"
 		[ -n "$state" ] && [ "$state" != ok ] && printf 'state=ok\ntries=%s\n' "$tries" >"$STATE"
@@ -87,9 +154,6 @@ tick() {
 case "$1" in
 tick) tick ;;
 off)
-	for a in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*/authorized; do
-		[ -f "$a" ] && echo 0 >"$a"
-	done
 	port_off
 	exit 0
 	;;

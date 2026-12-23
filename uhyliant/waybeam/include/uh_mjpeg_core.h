@@ -60,6 +60,14 @@ int uh_mjpeg_decode(UhMjpeg *m, const uint8_t *jpg, size_t len, uint32_t w, uint
 #define UH_MJPEG_OVER_S 5     /* …but only after so many seconds without room even for these; the decoding thread is
                                * niced, so the main video has the core first anyway */
 #define UH_MJPEG_BACK_S 4     /* seconds with room again before a pause ends */
+/* Steady (bench 2.1.49: the rate moved every 3,5 s and the picture jerked): only a real step, and one that held. */
+#define UH_MJPEG_BAND_MIN 3    /* pictures a second: less room missing than this (or an eighth) is no step down */
+#define UH_MJPEG_DOWN_S 5      /* looks in a row a lower level must hold (a full core, the heat, a pause: at once) */
+#define UH_MJPEG_UP_FIRST_S 2  /* looks with room before a step up, from the start… */
+#define UH_MJPEG_UP_S 5        /* …and after the first time it was too much */
+#define UH_MJPEG_PEAK_MAX 95   /* %: a step up only while the busiest second of late would leave the core this full */
+#define UH_MJPEG_PEAK_FADE 0.2 /* % a look: how fast that second is forgotten */
+#define UH_MJPEG_TOP_S 20      /* looks: a rate that filled the core is tried a step higher again this often */
 /* The chip's temperature, °C: camera 2 gives way before the main video is eased (the agent: from 87 °C). */
 #define UH_MJPEG_WARM_C 86
 #define UH_MJPEG_WARM_FPS 15
@@ -74,9 +82,13 @@ typedef struct {
 	uint32_t fps;  /* pictures a second allowed now; 0 = a pause */
 	int why;       /* UH_MJPEG_CPU / UH_MJPEG_HEAT hold it under the wanted; UH_MJPEG_FREE = nothing does */
 	double ms;     /* one picture's CPU time (decoded and moved into the encoder), 0 = not known yet */
-	double others; /* % of the core taken by everything else */
+	double others; /* % of the core taken by everything else, over the last seconds */
+	double peak;   /* …in its busiest second of late */
 	int heat;      /* 0…3 */
-	int good;      /* seconds in a row with room for more */
+	int good;      /* seconds in a row with room for a step more */
+	int low;       /* seconds in a row without room for what runs now */
+	uint32_t top;  /* the rate under the one that filled the core last (0 = none): no step up past it… */
+	int top_age;   /* …looks since it was set or raised */
 	int wait;      /* …how many are needed before the next step up */
 	int over;      /* seconds in a row without room even for UH_MJPEG_FPS_MIN */
 	int full;      /* the core was full at the last look too */

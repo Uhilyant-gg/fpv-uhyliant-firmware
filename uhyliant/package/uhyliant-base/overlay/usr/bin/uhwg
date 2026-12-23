@@ -131,8 +131,37 @@ UP_AGAIN_S=30   # a link that did not come up is tried again this often
 UP_FAILED=$RUN/uhwg.upfailed # <when it was tried last>
 DOWN=$RUN/uhwg.down          # taken down on purpose (`uhwg down`)
 
-value() { sed -n "s/^$1=//p" "$CONF" | head -n 1; }
-uptime_s() { if [ -n "$UHWG_CLOCK" ]; then cat "$UHWG_CLOCK"; else cut -d. -f1 /proc/uptime; fi; } # tests: a clock file
+# Few processes (2026-12-23, bench 2.1.49: `watch` started ~19 a second, 38 % of all the camera's): what a turn reads
+# every second is read by the shell itself and given back in a variable, not printed for a $(…).
+conf() {
+	# → V: the config's first value of key $1 (nothing and 1 = none)
+	local line
+	V=
+	[ -r "$CONF" ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in "$1="*)
+			V=${line#"$1="}
+			return 0
+			;;
+		esac
+	done <"$CONF"
+	return 1
+}
+clock() {
+	# → T: the uptime, s (tests: a clock file)
+	local rest
+	T=
+	read -r T rest 2>/dev/null <"${UHWG_CLOCK:-/proc/uptime}"
+	T=${T%%.*}
+}
+first() {
+	# → L: the first line of file $1 (nothing = no file); our state files are one line
+	L=
+	[ -f "$1" ] && IFS= read -r L 2>/dev/null <"$1"
+	return 0
+}
+value() { conf "$1" && echo "$V"; }
+uptime_s() { clock && echo "$T"; }
 
 check() {
 	# $1 = file; every line must be one of the known keys with a safe value. $2 = 1: a name as the hub's address (kept
@@ -178,7 +207,8 @@ not_armed() {
 
 on_ground() {
 	# a station that reads the flight controller says «not armed» now, and none says «armed»
-	armed_now "$NOTE" "$(uptime_s)"
+	clock
+	armed_now "$NOTE" "$T"
 	[ $GROUND = 1 ]
 }
 
@@ -391,7 +421,7 @@ handshake_age() {
 }
 
 # --- the rendezvous ----------------------------------------------------------------------------------------------
-meet_on() { [ -n "$(value meet)" ] && command -v curl >/dev/null; }
+meet_on() { conf meet && [ -n "$V" ] && command -v curl >/dev/null; }
 
 own_id() { wg pubkey <"$KEY" 2>/dev/null | tr -d '\n' | sha256sum | cut -c1-32; }
 
@@ -487,8 +517,10 @@ meet_tick() {
 	# often (default PUT_S, PUT_STALE_S when down); PUT_SINCE: send it now when it was last sent before this time.
 	meet_on || return 0
 	stale=$1
-	now=$(uptime_s)
-	set -- $(cat "$MEET_STATE" 2>/dev/null)
+	clock
+	now=$T
+	first "$MEET_STATE"
+	set -- $L
 	put=${1:--100000} got=${2:--100000} sent=${3:-}
 	rec=$(own_record)
 	every=$PUT_S
@@ -516,24 +548,41 @@ meet_tick() {
 	echo "$put $got $sent" >"$MEET_STATE"
 }
 
-rx_bytes() { wg show "$DEV" transfer 2>/dev/null | awk -v k="$(hub_key)" '$1 == k { print $2; exit }'; }
+rx_bytes() {
+	# → RXB: the bytes received from the hub (nothing = no such peer). One process: wg («<key> <rx> <tx>» lines)
+	local k
+	RXB=
+	conf hub_key || return 0
+	k=$V
+	set -- $(wg show "$DEV" transfer 2>/dev/null)
+	while [ $# -ge 3 ]; do
+		[ "$1" = "$k" ] && { RXB=$2; return 0; }
+		shift 3
+	done
+	return 0
+}
 
 lost_now() {
 	# 0 (true) when the hub is lost; keeps $RX. LOST_AT = since when (uptime s). Lost stays lost until bytes come.
-	now=$(uptime_s)
-	rx=$(rx_bytes)
-	set -- $(cat "$RX" 2>/dev/null)
+	clock
+	now=$T
+	rx_bytes
+	rx=$RXB
+	first "$RX"
+	set -- $L
 	last=${1:-${rx:-0}} grew=${2:-$now} before=${3:--100} lost=${4:-0} # first look: nothing grew yet
 	if [ "${rx:-0}" != "$last" ]; then
 		before=$grew grew=$now lost=0
 	elif [ "$lost" = 0 ] && [ $((grew - before)) -le 2 ] && [ $((now - grew)) -ge $LOST_S ]; then
 		lost=$now # the heartbeat was there (two growths within 2 s) and is gone now
 	fi
-	age=$(handshake_age)
 	# Bytes still coming = not lost, whatever the handshake's age says: the clock can jump (the station or the internet
 	# set it; audit 2.1.48, W9: +1 h moved a live link to another address every 20 s).
 	growing=0
 	[ "$before" != -100 ] && [ $((now - grew)) -le $GROW_S ] && growing=1
+	# the handshake's age (wg, awk, date) is asked only where it decides something: not while the bytes come
+	age=0
+	{ [ "$lost" != 0 ] || [ $growing = 0 ]; } && age=$(handshake_age)
 	if [ "$lost" = 0 ] && [ $growing = 0 ] && { [ "$age" -lt 0 ] || [ "$age" -ge $STALE_S ]; }; then
 		LOST_AT=$((now - FAST_S)) # judged by the handshake (no heartbeat seen): the old slow pace
 		echo "${rx:-0} $grew $before 0" >"$RX"
@@ -563,8 +612,10 @@ peers_turn() {
 	# while the hub is fine (or there is none): a station whose tunnel has no fresh handshake is looked up in the
 	# rendezvous (all of them at most every PEER_GET_S; each time the next of its addresses), then the removed ones
 	meet_on && [ -s "$PEERS" ] || return 0
-	now=$(uptime_s)
-	set -- $(cat "$PEER_STATE" 2>/dev/null)
+	clock
+	now=$T
+	first "$PEER_STATE"
+	set -- $L
 	last=${1:--100000} n=${2:-0}
 	if [ $((now - last)) -ge $PEER_GET_S ]; then
 		n=$((n + 1))
@@ -595,8 +646,10 @@ removed_tick() {
 	# the camera's pass, dropped here. FLIGHT SAFETY: only while a fresh note of the station says «not armed».
 	meet_on && [ -s "$PASS" ] && [ -s "$PEERS" ] || return 0
 	on_ground || return 0
-	now=$(uptime_s)
-	last=$(cat "$REMOVED_STATE" 2>/dev/null)
+	clock
+	now=$T
+	first "$REMOVED_STATE"
+	last=$L
 	[ -n "$1" ] || [ -z "$last" ] || [ $((now - last)) -ge $REMOVED_S ] || return 0
 	echo "$now" >"$REMOVED_STATE"
 	id=$(own_id)
@@ -627,21 +680,23 @@ turn() {
 		[ $(($(uptime_s) - ${failed:--100000})) -ge $UP_AGAIN_S ] && { up || uptime_s >"$UP_FAILED"; }
 	fi
 	[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || return 0
-	if [ -z "$(hub_key)" ]; then
+	conf hub_key
+	if [ -z "$V" ]; then
 		# stations only (no hub): the camera's own record as below, then each station
 		[ -n "$KICKED" ] && PUT_WAIT=4
-		{ [ -n "$KICKED" ] || [ $(($(uptime_s) % 5)) = 0 ]; } && meet_tick 0
+		{ [ -n "$KICKED" ] || { clock && [ $((T % 5)) = 0 ]; }; } && meet_tick 0
 		peers_turn
 		return 0
 	fi
-	set -- $(cat "$INDEX" 2>/dev/null)
+	first "$INDEX"
+	set -- $L
 	i=${1:-0}
 	since=${2:-0}
 	if ! lost_now; then
 		hub_silent 0
 		# the camera's own record: looked at every 5 s, and at once (short waits) after the network changed
 		[ -n "$KICKED" ] && PUT_WAIT=4
-		{ [ -n "$KICKED" ] || [ $(($(uptime_s) % 5)) = 0 ]; } && meet_tick 0
+		{ [ -n "$KICKED" ] || { clock && [ $((T % 5)) = 0 ]; }; } && meet_tick 0
 		peers_turn # only while the hub is fine: finding it again comes first
 		return 0
 	fi
@@ -710,8 +765,10 @@ gateway_answers() {
 link_turn() {
 	# every second: the cable back (carrier 0 → 1) = maybe another network
 	[ -e "$NET/$ETH" ] || return 0
-	c=$(cat "$NET/$ETH/carrier" 2>/dev/null) # nothing while eth0 is down by hand
-	set -- $(cat "$LINK" 2>/dev/null)
+	c=
+	read -r c 2>/dev/null <"$NET/$ETH/carrier" # nothing while eth0 is down by hand
+	first "$LINK"
+	set -- $L
 	was=${1:--} silent=${2:-0} next=${3:-0}
 	if [ "$was" = 0 ] && [ "$c" = 1 ]; then
 		logger -t uhwg "cable back"
@@ -719,13 +776,15 @@ link_turn() {
 		next=$(($(uptime_s) + SILENT_S))
 		kick
 	fi
-	echo "${c:-$was} $silent $next" >"$LINK"
+	[ "${c:-$was} $silent $next" = "$L" ] || echo "${c:-$was} $silent $next" >"$LINK" # written when it changed
 }
 
 hub_silent() {
 	# $1 = 1 while the hub is lost. The cable in and the hub silent SILENT_S with no gateway → DHCP again.
-	set -- "$1" $(cat "$LINK" 2>/dev/null)
-	now=$(uptime_s)
+	first "$LINK"
+	set -- "$1" $L
+	clock
+	now=$T
 	c=${2:--} silent=${3:-0} next=${4:-0}
 	if [ "$1" = 0 ]; then
 		[ "$silent" = 0 ] && [ "$next" = 0 ] && return 0
@@ -761,13 +820,36 @@ net_turn() {
 	# every second: the camera's own addresses (IPv4 and IPv6, not the tunnel's) and default routes. A change (a new
 	# lease, a new IPv6 prefix from the router, another gateway) = another network under the camera: kick at once,
 	# not when the hub's heartbeat is missed. Lifetimes and flags are left out (they change every second).
-	sig=$({
-		ip -o address show scope global 2>/dev/null | awk '$2 != "'"$DEV"'" { print $2, $4 }'
-		ip route show default 2>/dev/null
-		ip -6 route show default 2>/dev/null
-	} | awk '{ for (i = 1; i <= NF; i++) if ($i == "via" || $i == "dev") { printf "%s %s ", $i, $(i + 1); n = 1 }
-		if (!n) printf "%s", $0; print ""; n = 0 }' | cksum)
-	old=$(cat "$NETSIG" 2>/dev/null)
+	# Three processes (ip): its lines are taken apart by the shell itself. Of an address its interface and the address,
+	# of a route its «via» and «dev» (the whole line when it has neither); all of it in one line.
+	local IFS nl lines line got
+	nl='
+'
+	sig=
+	set -f
+	lines=$(ip -o address show scope global 2>/dev/null)
+	IFS=$nl
+	for line in $lines; do
+		IFS=" 	$nl"
+		set -- $line
+		[ "$2" = "$DEV" ] || sig="$sig$2 $4;"
+	done
+	lines="$(ip route show default 2>/dev/null)$nl$(ip -6 route show default 2>/dev/null)"
+	IFS=$nl
+	for line in $lines; do
+		IFS=" 	$nl"
+		set -- $line
+		got=
+		while [ $# -gt 0 ]; do
+			case "$1" in via | dev) got="$got$1 $2 " ;; esac
+			shift
+		done
+		sig="$sig${got:-$line};"
+	done
+	set +f
+	IFS=" 	$nl" # as it was: kick below reads words
+	first "$NETSIG"
+	old=$L
 	[ "$sig" = "$old" ] && return 0
 	echo "$sig" >"$NETSIG"
 	[ -n "$old" ] && { logger -t uhwg "own address or route changed"; kick; }
@@ -783,8 +865,15 @@ dhcp_event() {
 }
 
 watch() {
+	turns=0
 	while true; do
-		sleep 1
+		# UHWG_LOOKS (tests): this many turns without the wait, then the end
+		if [ -n "$UHWG_LOOKS" ]; then
+			[ $turns -lt "$UHWG_LOOKS" ] || break
+			turns=$((turns + 1))
+		else
+			sleep 1
+		fi
 		turn
 	done
 }

@@ -33,6 +33,8 @@ class Usb(unittest.TestCase):
             "killall": 'echo "killall $*" >>"$UHT/calls"\n',
             "start-stop-daemon": 'echo "start $*" >>"$UHT/calls"\n',
             "dmesg": 'cat "$UHT/dmesg"\n',
+            # the port's power: «no switch» (3) unless the test's hub has one
+            "uhuvchold": 'echo "uhuvchold $*" >>"$UHT/calls"\n[ -e "$UHT/switch" ] || exit 3\n',
         }.items():
             path = self.root / "bin" / name
             path.write_text("#!/bin/sh\n" + text, newline="\n")
@@ -64,6 +66,8 @@ class Usb(unittest.TestCase):
             path.mkdir()
             (path / "idVendor").write_text("32c9\n")
             (path / "authorized").write_text("1\n")
+            (path / "busnum").write_text("1\n")
+            (self.devices / "usb1/devnum").write_text("1\n")
         else:
             shutil.rmtree(path)
 
@@ -78,6 +82,7 @@ class Usb(unittest.TestCase):
             UHU_UPTIME=(self.root / "uptime").as_posix(),
             UHU_STATE=(self.root / "uhusb").as_posix(),
             UHU_SLEEP="uhu-sleep",
+            UHU_DEAD=(self.root / "uhpip.dead").as_posix(),
             UH_LIB=(OVERLAY / "usr/share/uhyliant/uh.sh").as_posix(),
         )
         done = subprocess.run(["sh", script.as_posix(), *args], env=env, capture_output=True, text=True, timeout=30)
@@ -174,17 +179,89 @@ class Usb(unittest.TestCase):
         self.assertFalse((self.driver / "unbind").exists())
         self.assertGreaterEqual(self.resets(), 2)
 
-    def test_before_a_restart_the_camera_is_let_go(self):
+    def test_before_a_restart_the_bus_goes_quiet_and_nothing_is_said_to_the_camera(self):
+        # bench 2.1.49: told to stop (2.1.49: «authorized 0») the thermal camera never woke; now only the bus goes quiet,
+        # while uhuvchold still holds the stream, and the keeper goes last
         self.camera(True)
         self.run_sh(S60, "stop")
-        self.assertEqual((self.devices / "1-1/authorized").read_text().strip(), "0")
+        self.assertEqual((self.devices / "1-1/authorized").read_text().strip(), "1")
         self.assertEqual((self.driver / "unbind").read_text().strip(), DEV.replace(":", "_"))
-        self.assertIn("killall uhusb", self.calls())
+        calls = self.calls()
+        self.assertIn("killall uhusb", calls)
+        self.assertLess(calls.index("killall uhusb"), calls.index("killall uhuvchold"))
 
-    def test_start_loads_the_driver_and_the_watcher(self):
+    def test_start_loads_the_driver_the_keeper_and_the_watcher(self):
         self.run_sh(S60, "start")
-        self.assertIn("modprobe uvcvideo", self.calls())
-        self.assertIn("/usr/bin/uhusb", self.calls())
+        calls = self.calls()
+        self.assertIn("modprobe uvcvideo", calls)
+        self.assertIn("/usr/bin/uhusb", calls)
+        self.assertLess(calls.index("/usr/bin/uhuvchold"), calls.index("/usr/bin/uhusb"))
+
+    # --- on the bus and deaf (bench 2.1.49: «Failed to set UVC probe control : -71», the device still listed) ---------
+    def deaf(self):
+        self.camera(True)
+        (self.root / "uhpip.dead").write_text("id=32c9:2004\n")
+
+    def test_a_deaf_camera_on_a_port_without_a_switch_gets_the_port_started_again(self):
+        self.deaf()
+        self.tick(5)
+        self.assertEqual(self.calls(), "")  # 25 s: it may only be slow to start
+        self.assertNotIn("state=stuck", self.state())
+        self.tick(1)
+        calls = self.calls()
+        self.assertIn("uhuvchold power 1 1 1 3", calls)  # the hub is asked, never assumed
+        self.assertIn("no power switch on its port: USB port started again after 3 s (1)", calls)
+        self.assertTrue((self.driver / "unbind").exists())
+        self.assertTrue(self.state().startswith("state=stuck"))
+        self.assertIn("power=no", self.state())
+        self.tick(11)
+        self.assertEqual(self.calls().count("uhuvchold power"), 1)  # asked once
+        self.assertEqual(self.resets(), 1)  # and not in a storm: the next one a minute later
+        self.tick(2)
+        self.assertEqual(self.resets(), 2)
+
+    def test_a_deaf_camera_on_a_port_with_a_switch_gets_its_power_cut(self):
+        self.deaf()
+        (self.root / "switch").write_text("")
+        self.tick(6)
+        self.assertIn("its port's power was cut for 3 s (1)", self.calls())
+        self.assertFalse((self.driver / "unbind").exists())  # the controller is left alone
+        (self.root / "uhpip.dead").unlink()  # its picture came
+        self.tick(1)
+        self.assertIn("USB camera back after 1", self.calls())
+        self.assertTrue(self.state().startswith("state=ok"))
+
+    def test_a_power_cut_that_did_not_help_is_not_tried_again(self):
+        self.deaf()
+        (self.root / "switch").write_text("")
+        self.tick(6 + 12)
+        self.assertEqual(self.calls().count("uhuvchold power"), 1)
+        self.assertEqual(self.calls().count("power was cut"), 1)
+        self.assertEqual(self.resets(), 1)
+        self.assertIn("power=no", self.state())
+
+    def test_a_deaf_camera_is_never_touched_while_armed_or_not_known(self):
+        self.deaf()
+        for word in ("1", "u"):
+            self.station(armed=word)
+            self.tick(8)
+            self.assertNotIn("uhuvchold", self.calls())
+            self.assertFalse((self.driver / "unbind").exists())
+            self.assertTrue(self.state().startswith("state=waiting"), self.state())
+        (self.root / "uh_station").unlink()  # no station at all: not known either
+        self.tick(3)
+        self.assertNotIn("uhuvchold", self.calls())
+        self.station(armed=0)
+        self.tick(1)
+        self.assertIn("uhuvchold power", self.calls())
+
+    def test_a_camera_that_is_only_slow_is_left_alone(self):
+        self.deaf()
+        self.tick(4)
+        (self.root / "uhpip.dead").unlink()
+        self.tick(4)
+        self.assertEqual(self.calls(), "")
+        self.assertFalse((self.driver / "unbind").exists())
 
 
 if __name__ == "__main__":

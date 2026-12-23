@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y -qq busybox
           mkdir -p /tmp/bb
           for a in $(busybox --list); do [ "$a" = curl ] || ln -sf "$(command -v busybox)" "/tmp/bb/$a"; done
-          PATH=/tmp/bb:$PATH UHWG_SH="busybox sh" python3 -m unittest tools/test_uhwg.py tools/test_uhircut.py tools/test_uhnetwatch.py tools/test_uhguard.py tools/test_uhusb.py tools/test_uhwbwatch.py tools/test_uhfc.py tools/test_uhssh.py tools/test_uhagent_boot.py tools/test_uhsettings.py tools/test_uhkeep.py -v
+          PATH=/tmp/bb:$PATH UHWG_SH="busybox sh" python3 -m unittest tools/test_uhwg.py tools/test_uhircut.py tools/test_uhnetwatch.py tools/test_uhguard.py tools/test_uhusb.py tools/test_uhwbwatch.py tools/test_uhfc.py tools/test_uhssh.py tools/test_uhagent_boot.py tools/test_uhsettings.py tools/test_uhkeep.py tools/test_watch_forks.py -v
       - name: USB video (own stream) core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_core             uhyliant/waybeam/tests/test_uh_pip_core.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c
@@ -44,6 +44,11 @@ jobs:
         run: |
           gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wno-format-truncation -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_swap uhyliant/waybeam/tests/test_uh_pip_swap.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm
           /tmp/test_uh_pip_swap
+      - name: A started USB device kept started (uhuvchold and the video service's side, two real processes)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all '-DUH_USBKEEP_SOCK="/tmp/uhuvchold-test.sock"' -Iuhyliant/waybeam/include -o /tmp/test_uh_usbkeep uhyliant/waybeam/tests/test_uh_usbkeep.c
+          /tmp/test_uh_usbkeep
+          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -Iuhyliant/waybeam/include -o /tmp/uhuvchold uhyliant/waybeam/src/uh_uvchold.c
       - name: Zone window core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_zone_core uhyliant/waybeam/tests/test_uh_zone_core.c uhyliant/waybeam/src/uh_zone_core.c
@@ -55,6 +60,10 @@ jobs:
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -o /tmp/test_uh_zone_core_arm uhyliant/waybeam/tests/test_uh_zone_core.c uhyliant/waybeam/src/uh_zone_core.c
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Os -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -S -o - uhyliant/waybeam/src/uh_zone_core.c | grep -q 'vqshrun' || { echo 'NEON rows not built'; exit 1; }
           qemu-arm-static -cpu cortex-a7 /tmp/test_uh_zone_core_arm
+      - name: uhuvchold on ARM (the camera's Cortex-A7, under qemu)
+        run: |
+          arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 '-DUH_USBKEEP_SOCK="/tmp/uhuvchold-test.sock"' -Iuhyliant/waybeam/include -o /tmp/test_uh_usbkeep_arm uhyliant/waybeam/tests/test_uh_usbkeep.c
+          qemu-arm-static -cpu cortex-a7 /tmp/test_uh_usbkeep_arm
       - name: Camera target tracker core (host tests, the owner's cases)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_track_core uhyliant/waybeam/tests/test_uh_track_core.c uhyliant/waybeam/src/uh_track_core.c -lm

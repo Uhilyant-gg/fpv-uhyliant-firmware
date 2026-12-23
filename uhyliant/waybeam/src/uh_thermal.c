@@ -402,9 +402,11 @@ static void apply_rate(void)
 	uint64_t now = now_us();
 	if (k == g_kbps)
 		return;
-	/* only the number of pictures changed, and for more bits each: at most every UH_THERMAL_RATE_GAP_S. Bench 2.1.48: the
-	 * CPU's room swings by the second, and every new bitrate makes the encoder begin with a whole picture */
-	if (k > g_kbps && g_rate_want == g_want_kbps && now - g_rate_at < UH_THERMAL_RATE_GAP_S * 1000000ull)
+	/* only the number of pictures changed: a real step only, and up at most every UH_THERMAL_RATE_GAP_S (uh_usbdev.h:
+	 * every new bitrate makes the encoder begin with a whole picture; bench 2.1.49 saw one every 3,5 s). A bitrate the
+	 * station or the link asks for is set at once, as ever */
+	if (g_rate_want == g_want_kbps &&
+	    !uh_usb_rate_step(g_kbps, k, now - g_rate_at, UH_THERMAL_RATE_GAP_S * 1000000ull))
 		return;
 	if (MI_VENC_GetChnAttr(g_chn, &attr) != 0 || attr.rate.mode != I6_VENC_RATEMODE_H265CBR)
 		return;
