@@ -1,8 +1,10 @@
 """Checks a built image and writes its manifest (out/<board>/manifest.json): sizes, SHA-256, what is inside.
 
 Fails (exit 1) when the image breaks a rule the station or the camera relies on:
-  - firmware.bin fits its slot (our board: one A/B copy = 7 MiB; any board: the 16 MB chip), the kernel fits what
-    U-Boot reads (2 MiB);
+  - our board: the kernel and the root file system each fit their part of a copy (two copies of the firmware on the
+    chip, uhupgrade: 2048 KiB and 5120 KiB); any board: the 16 MB chip;
+  - our board: the packages hold uhupgrade (a camera with one copy takes it from there) and our version; no script of
+    ours writes over a file of the image (it would stay in the settings and hide the next image's file from both copies);
   - our board: os-release VERSION is ours; the Waybeam settings an update must apply (waybeam-image.conf);
     Waybeam, our agent, guard, forget, first boot, key-only SSH; no Majestic, ZeroTier, NTP, claim page,
     no password for root, no private key anywhere.
@@ -16,12 +18,15 @@ import json
 import re
 import struct
 import sys
+import tarfile
 from pathlib import Path
 
 KIB = 1024
-SLOT_KIB = 7 * 1024  # one A/B copy (docs/OWN_FIRMWARE_PLAN_UA.md, section 3)
+# One copy of the firmware on the chip (uhupgrade: KERNEL_SIZE, ROOTFS_SIZE).
+KERNEL_KIB = 2048
+ROOTFS_KIB = 5120
 CHIP_FIRMWARE_KIB = 16 * 1024 - 320 - 256  # OpenIPC's split limit on 16 MB
-KERNEL_READ_KIB = 2048
+BLOCK = 64 * KIB
 
 REQUIRED = [
     "usr/bin/waybeam",
@@ -53,7 +58,16 @@ REQUIRED = [
     "usr/bin/uhssh",
     "etc/init.d/S51uhssh",
     "etc/init.d/S97uhagent",
+    "usr/bin/uhupgrade",
+    "etc/init.d/S98uhupgrade",
 ]
+PACKAGE_MEMBERS = ["uhupgrade", "uhversion"]
+# OpenIPC's own scripts that must ask uhupgrade first.
+HOOKS = {"init": "uhupgrade guard", "usr/sbin/sysupgrade": "uhupgrade sysupgrade"}
+# Files of the image our scripts may write over, each with its own care for an older or newer image.
+SHADOW_ALLOWED = {
+    "etc/waybeam.json",  # S01uhforget sets the image's own keys again after every change of the image
+}
 # Waybeam keys every image must set again after an update (S01uhforget, waybeam-image.conf), and the ones it must
 # leave to the station (set live).
 IMAGE_KEYS = [
@@ -95,6 +109,63 @@ def uimage_size(firmware: bytes) -> int:
     if magic != 0x27051956:
         raise ValueError("firmware.bin does not start with a uImage")
     return 64 + size
+
+
+def rootfs_size(firmware: bytes, kernel: int) -> int:
+    """Bytes of the squashfs behind the kernel (its own bytes_used): it starts at the kernel's next 64 KiB."""
+    at = (kernel + BLOCK - 1) // BLOCK * BLOCK
+    head = firmware[at : at + 48]
+    if len(head) < 48 or head[:4] != b"hsqs":
+        raise ValueError("no squashfs at the kernel's next 64 KiB")
+    return struct.unpack_from("<Q", head, 40)[0]
+
+
+def check_packages(out: Path) -> list[str]:
+    """Every package holds uhupgrade and our version beside the image and its md5."""
+    errors = []
+    for path in sorted(out.glob("*.tgz")):
+        try:
+            with tarfile.open(path) as tar:
+                names = {name.removeprefix("./") for name in tar.getnames()}
+        except tarfile.TarError:
+            errors.append(f"{path.name} is not a package")
+            continue
+        errors += [f"{path.name} has no {name}" for name in PACKAGE_MEMBERS if name not in names]
+    return errors
+
+
+ASSIGNED = re.compile(r"""^\s*([A-Za-z_]\w*)=["']?(?:\$\{\w+:-)?(/[\w./-]+)\}?["']?\s*(?:#.*)?$""", re.M)
+WRITES = [
+    re.compile(r">{1,2}\s*(/[\w./-]+)"),
+    re.compile(r"\b(?:mv|cp|ln)\b[^|;&\n]*\s(/[\w./-]+)(?=\s*(?:$|[|;&)2]))", re.M),
+    re.compile(r"\b(?:sed|json_cli)\b[^|;&\n]*\s-i\b[^|;&\n]*\s(/[\w./-]+)(?=\s*(?:$|[|;&)2]))", re.M),
+    re.compile(r"\btee\s+(?:-a\s+)?(/[\w./-]+)"),
+]
+
+
+def shadowed(target: Path) -> list[str]:
+    """Files of the image that a script of ours writes over. Such a copy stays in the settings part, which both copies
+    of the firmware share: it would hide the next image's own file, and the older image's after a way back."""
+    errors = []
+    scripts = [
+        *target.glob("usr/bin/uh*"),
+        *target.glob("etc/init.d/S*uh*"),
+        *target.glob("usr/share/udhcpc/default.script.d/uh*"),
+    ]
+    for path in sorted(scripts):
+        raw = path.read_bytes()
+        if not raw.startswith(b"#!"):
+            continue
+        text = re.sub(r"(?m)^\s*#.*$", "", raw.decode("utf-8", "replace"))
+        for name, value in ASSIGNED.findall(text):
+            text = re.sub(rf"\$(?:{name}\b|\{{{name}\}})", lambda _m, v=value: v, text)
+        text = text.replace('"', "").replace("'", "")
+        for pattern in WRITES:
+            for written in pattern.findall(text):
+                rel = written.strip("/")
+                if rel not in SHADOW_ALLOWED and (target / rel).is_file():
+                    errors.append(f"{path.relative_to(target).as_posix()} writes over the image's own /{rel}")
+    return sorted(set(errors))
 
 
 def check_image_conf(target: Path, waybeam: dict) -> list[str]:
@@ -159,14 +230,23 @@ def check(
         "board": board,
         "firmware_bin": {"size": len(firmware), "sha256": hashlib.sha256(firmware).hexdigest()},
         "kernel_size": kernel,
-        "rootfs_size": len(firmware) - kernel,
         "packages": {p.name: {"size": p.stat().st_size, "sha256": sha256(p)} for p in sorted(out.glob("*.tgz"))},
     }
-    limit = SLOT_KIB if "uhyliant" in board else CHIP_FIRMWARE_KIB
-    if len(firmware) > limit * KIB:
-        errors.append(f"firmware.bin {len(firmware) // KIB} KiB > {limit} KiB")
-    if kernel > KERNEL_READ_KIB * KIB:
-        errors.append(f"kernel {kernel // KIB} KiB > {KERNEL_READ_KIB} KiB")
+    if len(firmware) > CHIP_FIRMWARE_KIB * KIB:
+        errors.append(f"firmware.bin {len(firmware) / KIB:.1f} KiB > {CHIP_FIRMWARE_KIB} KiB")
+    if kernel > KERNEL_KIB * KIB:
+        errors.append(f"kernel {kernel / KIB:.1f} KiB > {KERNEL_KIB} KiB")
+    info["kernel_left_kib"] = round(KERNEL_KIB - kernel / KIB, 1)
+    try:
+        rootfs = rootfs_size(firmware, kernel)
+    except ValueError as error:
+        errors.append(str(error))
+    else:
+        info["rootfs_size"] = rootfs
+        if "uhyliant" in board:
+            info["rootfs_left_kib"] = round(ROOTFS_KIB - rootfs / KIB, 1)
+            if rootfs > ROOTFS_KIB * KIB:
+                errors.append(f"root file system {rootfs / KIB:.1f} KiB > {ROOTFS_KIB} KiB: no room in a copy")
     release = {}
     if (out / "os-release").exists():
         for line in (out / "os-release").read_text().splitlines():
@@ -178,6 +258,11 @@ def check(
         for rel in REQUIRED:
             if not (target / rel).exists():
                 errors.append(f"missing {rel}")
+        errors += check_packages(out)
+        errors += shadowed(target)
+        for rel, words in HOOKS.items():
+            if not (target / rel).exists() or words not in (target / rel).read_text():
+                errors.append(f"/{rel} does not call «{words}» (post-build.sh)")
         for rel in FORBIDDEN:
             if (target / rel).exists():
                 errors.append(f"must not be in the image: {rel}")
@@ -274,7 +359,8 @@ def main(argv=None) -> int:
     md5 = lock_values(args.lock).get("AGENT_MD5")
     info, errors = check(args.board, args.out, args.target, agent_md5=md5, version=args.version)
     (args.out / "manifest.json").write_text(json.dumps(info, indent=2) + "\n")
-    print(json.dumps({k: info[k] for k in ("board", "firmware_bin", "kernel_size", "rootfs_size")}, indent=2))
+    sizes = ("board", "firmware_bin", "kernel_size", "kernel_left_kib", "rootfs_size", "rootfs_left_kib")
+    print(json.dumps({k: info[k] for k in sizes if k in info}, indent=2))
     for error in errors:
         print(f"ERROR: {error}", file=sys.stderr)
     return 1 if errors else 0

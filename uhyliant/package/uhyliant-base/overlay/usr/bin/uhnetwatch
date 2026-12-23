@@ -50,8 +50,11 @@ gateway() {
 	ip -4 route show default dev "$IF" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }'
 }
 
+# A firmware update runs (sysupgrade, or uhupgrade with its lock): it restarts the camera itself.
 updating() {
-	pidof sysupgrade >/dev/null 2>&1
+	pidof sysupgrade >/dev/null 2>&1 && return 0
+	upg=$(cat "${UHU_LOCK:-/tmp/uhupgrade.lock}/pid" 2>/dev/null)
+	[ -n "$upg" ] && kill -0 "$upg" 2>/dev/null
 }
 
 armed() {

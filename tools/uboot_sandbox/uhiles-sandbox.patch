@@ -1,0 +1,305 @@
+diff --git a/arch/sandbox/cpu/cpu.c b/arch/sandbox/cpu/cpu.c
+index 1aa397c..9a68ba0 100644
+--- a/arch/sandbox/cpu/cpu.c
++++ b/arch/sandbox/cpu/cpu.c
+@@ -12,6 +12,7 @@ DECLARE_GLOBAL_DATA_PTR;
+ 
+ void reset_cpu(ulong ignored)
+ {
++	printf("UH-RESET\n");
+ 	if (state_uninit())
+ 		os_exit(2);
+ 
+@@ -46,6 +47,7 @@ int do_bootm_linux(int flag, int argc, char *argv[], bootm_headers_t *images)
+ 		bootstage_mark(BOOTSTAGE_ID_RUN_OS);
+ 		printf("## Transferring control to Linux (at address %08lx)...\n",
+ 		       images->ep);
++		printf("UH-LINUX %08x %s\n", image_get_dcrc(&images->legacy_hdr_os_copy), getenv("bootargs"));
+ 		reset_cpu(0);
+ 	}
+ 
+diff --git a/arch/sandbox/dts/sandbox.dts b/arch/sandbox/dts/sandbox.dts
+index 11748ae..f36aa5e 100644
+--- a/arch/sandbox/dts/sandbox.dts
++++ b/arch/sandbox/dts/sandbox.dts
+@@ -157,12 +157,6 @@
+ 		reg = <0>;
+ 		compatible = "sandbox,spi";
+ 		cs-gpios = <0>, <&gpio_a 0>;
+-		flash@0 {
+-			reg = <0>;
+-			compatible = "spansion,m25p16", "sandbox,spi-flash";
+-			spi-max-frequency = <40000000>;
+-			sandbox,filename = "spi.bin";
+-		};
+ 	};
+ 
+ 	cros-ec@0 {
+diff --git a/arch/sandbox/include/asm/u-boot.h b/arch/sandbox/include/asm/u-boot.h
+index 8279894..8912852 100644
+--- a/arch/sandbox/include/asm/u-boot.h
++++ b/arch/sandbox/include/asm/u-boot.h
+@@ -24,6 +24,6 @@
+ #include <asm-generic/u-boot.h>
+ 
+ /* For image.h:image_check_target_arch() */
+-#define IH_ARCH_DEFAULT IH_ARCH_SANDBOX
++#define IH_ARCH_DEFAULT IH_ARCH_ARM	/* the camera's real uImage boots here */
+ 
+ #endif	/* _U_BOOT_H_ */
+diff --git a/board/sandbox/sandbox.c b/board/sandbox/sandbox.c
+index e4d4e02..0df5907 100644
+--- a/board/sandbox/sandbox.c
++++ b/board/sandbox/sandbox.c
+@@ -78,6 +78,10 @@ int board_late_init(void)
+ 		panic("Cannot init cros-ec device");
+ 		return -1;
+ 	}
++	/* as the camera's loader does at every start (infinity6e/chip.c) */
++	setenv("totalmem", "256M");
++	setenv("memlx", "0xFFE0000");
++	setenv("memsz", "0x9E9C000");
+ 	return 0;
+ }
+ #endif
+diff --git a/common/bootm.c b/common/bootm.c
+index 6b3ea8c..d59e3cf 100644
+--- a/common/bootm.c
++++ b/common/bootm.c
+@@ -102,7 +102,7 @@ static int bootm_find_os(cmd_tbl_t *cmdtp, int flag, int argc,
+ 		images.os.comp = image_get_comp(os_hdr);
+ 		images.os.os = image_get_os(os_hdr);
+ 
+-		images.os.end = image_get_image_end(os_hdr);
++		images.os.end = map_to_sysmem((void *)image_get_image_end(os_hdr));
+ 		images.os.load = image_get_load(os_hdr);
+ 		images.os.arch = image_get_arch(os_hdr);
+ 		break;
+@@ -200,7 +200,7 @@ static int bootm_find_os(cmd_tbl_t *cmdtp, int flag, int argc,
+ 		images.ep += images.os.load;
+ 	}
+ 
+-	images.os.start = (ulong)os_hdr;
++	images.os.start = map_to_sysmem(os_hdr);
+ 
+ 	return 0;
+ }
+@@ -686,7 +686,7 @@ err:
+  */
+ static image_header_t *image_get_kernel(ulong img_addr, int verify)
+ {
+-	image_header_t *hdr = (image_header_t *)img_addr;
++	image_header_t *hdr = map_sysmem(img_addr, 0);
+ 
+ 	if (!image_check_magic(hdr)) {
+ 		puts("Bad Magic Number\n");
+@@ -777,14 +777,14 @@ static const void *boot_get_kernel(cmd_tbl_t *cmdtp, int flag, int argc,
+ 		switch (image_get_type(hdr)) {
+ 		case IH_TYPE_KERNEL:
+ 		case IH_TYPE_KERNEL_NOLOAD:
+-			*os_data = image_get_data(hdr);
++			*os_data = map_to_sysmem((void *)image_get_data(hdr));
+ 			*os_len = image_get_data_size(hdr);
+ 			break;
+ 		case IH_TYPE_MULTI:
+ 			image_multi_getimg(hdr, 0, os_data, os_len);
+ 			break;
+ 		case IH_TYPE_STANDALONE:
+-			*os_data = image_get_data(hdr);
++			*os_data = map_to_sysmem((void *)image_get_data(hdr));
+ 			*os_len = image_get_data_size(hdr);
+ 			break;
+ 		default:
+diff --git a/common/main.c b/common/main.c
+index 2979fbe..9435923 100644
+--- a/common/main.c
++++ b/common/main.c
+@@ -84,5 +84,7 @@ void main_loop(void)
+ 
+ 	autoboot_command(s);
+ 
++	printf("UH-PROMPT\n");	/* a camera stays here: nothing it could start */
++	reset_cpu(0);
+ 	cli_loop();
+ }
+diff --git a/drivers/mtd/spi/sandbox.c b/drivers/mtd/spi/sandbox.c
+index 3024b98..69cd82c 100644
+--- a/drivers/mtd/spi/sandbox.c
++++ b/drivers/mtd/spi/sandbox.c
+@@ -325,6 +325,38 @@ int sandbox_erase_part(struct sandbox_spi_flash *sbsf, int size)
+ 	return 0;
+ }
+ 
++/* FPV Uhyliant: a NOR chip only clears bits when it is programmed; the test replays every write with a power cut. */
++static void uh_nor_journal(char op, uint off, const u8 *data, uint len)
++{
++	uint i;
++
++	printf("UH-NOR %c %x %x ", op, off, len);
++	for (i = 0; data && i < len; i++)
++		printf("%02x", data[i]);
++	printf("\n");
++}
++
++static int uh_nor_program(int fd, uint off, const u8 *data, uint len)
++{
++	u8 page[256];
++	uint i, n, done = 0;
++
++	uh_nor_journal('P', off, data, len);
++	while (done < len) {
++		n = min(len - done, (uint)sizeof(page));
++		os_lseek(fd, off + done, OS_SEEK_SET);
++		if (os_read(fd, page, n) != n)
++			return -EIO;
++		for (i = 0; i < n; i++)
++			page[i] &= data[done + i];
++		os_lseek(fd, off + done, OS_SEEK_SET);
++		if (os_write(fd, page, n) != n)
++			return -EIO;
++		done += n;
++	}
++	return done;
++}
++
+ static int sandbox_sf_xfer(struct udevice *dev, unsigned int bitlen,
+ 			   const void *rxp, void *txp, unsigned long flags)
+ {
+@@ -413,6 +445,7 @@ static int sandbox_sf_xfer(struct udevice *dev, unsigned int bitlen,
+ 			 */
+ 
+ 			cnt = bytes - pos;
++			printf("UH-NOR R %x %x\n", sbsf->off, cnt);
+ 			debug(" tx: read(%u)\n", cnt);
+ 			assert(tx);
+ 			ret = os_read(sbsf->fd, tx + pos, cnt);
+@@ -454,7 +487,8 @@ static int sandbox_sf_xfer(struct udevice *dev, unsigned int bitlen,
+ 			debug(" rx: write(%u)\n", cnt);
+ 			if (tx)
+ 				sandbox_spi_tristate(&tx[pos], cnt);
+-			ret = os_write(sbsf->fd, rx + pos, cnt);
++			ret = uh_nor_program(sbsf->fd, sbsf->off, rx + pos, cnt);
++			sbsf->off += cnt;
+ 			if (ret < 0) {
+ 				puts("sandbox_spi: os_write() failed\n");
+ 				return -EIO;
+@@ -490,6 +524,7 @@ static int sandbox_sf_xfer(struct udevice *dev, unsigned int bitlen,
+ 			 * TODO(vapier@gentoo.org): latch WIP in status, and
+ 			 * delay before clearing it ?
+ 			 */
++			uh_nor_journal('E', sbsf->off, NULL, sbsf->erase_size);
+ 			ret = sandbox_erase_part(sbsf, sbsf->erase_size);
+ 			sbsf->status &= ~STAT_WEL;
+ 			if (ret) {
+diff --git a/drivers/mtd/spi/sf_params.c b/drivers/mtd/spi/sf_params.c
+index c12e8c6..4a14c0c 100644
+--- a/drivers/mtd/spi/sf_params.c
++++ b/drivers/mtd/spi/sf_params.c
+@@ -70,6 +70,7 @@ const struct spi_flash_params spi_flash_params_table[] = {
+ 	{"M25P20",	   0x202012, 0x0,       64 * 1024,     4, RD_NORM,			  0},
+ 	{"M25P40",	   0x202013, 0x0,       64 * 1024,     8, RD_NORM,			  0},
+ 	{"M25P80",	   0x202014, 0x0,       64 * 1024,    16, RD_NORM,			  0},
++	{"UHNOR128",	   0xef4099, 0x0,	64 * 1024,   256, RD_NORM,			  0},
+ 	{"M25P16",	   0x202015, 0x0,       64 * 1024,    32, RD_NORM,			  0},
+ 	{"M25PE16",	   0x208015, 0x1000,    64 * 1024,    32, RD_NORM,			  0},
+ 	{"M25PX16",	   0x207115, 0x1000,    64 * 1024,    32, RD_EXTN,			  0},
+diff --git a/drivers/spi/spi-uclass.c b/drivers/spi/spi-uclass.c
+index 7a57bce..f7686c1 100644
+--- a/drivers/spi/spi-uclass.c
++++ b/drivers/spi/spi-uclass.c
+@@ -124,6 +124,8 @@ int spi_find_chip_select(struct udevice *bus, int cs, struct udevice **devp)
+ 		struct spi_slave store;
+ 		struct spi_slave *slave = dev_get_parentdata(dev);
+ 
++		if (dev->driver->id == UCLASS_SPI_EMUL)
++			continue;
+ 		if (!slave)  {
+ 			slave = &store;
+ 			spi_ofdata_to_platdata(gd->fdt_blob, dev->of_offset,
+diff --git a/include/configs/sandbox.h b/include/configs/sandbox.h
+index 657f751..a75db99 100644
+--- a/include/configs/sandbox.h
++++ b/include/configs/sandbox.h
+@@ -42,10 +42,7 @@
+ #define CONFIG_OF_LIBFDT
+ #define CONFIG_LMB
+ #define CONFIG_FIT
+-#define CONFIG_FIT_SIGNATURE
+-#define CONFIG_RSA
+ #define CONFIG_CMD_FDT
+-#define CONFIG_ANDROID_BOOT_IMAGE
+ 
+ #define CONFIG_FS_FAT
+ #define CONFIG_FAT_WRITE
+@@ -83,16 +80,20 @@
+ 
+ /* Print Buffer Size */
+ #define CONFIG_SYS_PBSIZE (CONFIG_SYS_CBSIZE + sizeof(CONFIG_SYS_PROMPT) + 16)
+-#define CONFIG_SYS_MAXARGS	16
++#define CONFIG_SYS_MAXARGS	64
+ 
+ /* turn on command-line edit/c/auto */
+ #define CONFIG_CMDLINE_EDITING
+ #define CONFIG_COMMAND_HISTORY
+ #define CONFIG_AUTO_COMPLETE
+-#define CONFIG_BOOTDELAY	3
++/* FPV Uhyliant: the camera loader's own numbers (SigmaStar infinity6e.h, sstar-common.h) */
++#define CONFIG_BOOTDELAY	0
++#define CONFIG_ZERO_BOOTDELAY_CHECK
+ 
+-#define CONFIG_ENV_SIZE		8192
+-#define CONFIG_ENV_IS_NOWHERE
++#define CONFIG_ENV_IS_IN_SPI_FLASH
++#define CONFIG_ENV_SIZE		0x10000
++#define CONFIG_ENV_SECT_SIZE	0x10000
++#define CONFIG_ENV_OFFSET	0x40000
+ 
+ /* SPI - enable all SPI flash types for testing purposes */
+ #define CONFIG_SANDBOX_SPI
+@@ -128,7 +129,7 @@
+ 
+ /* Size of our emulated memory */
+ #define CONFIG_SYS_SDRAM_BASE		0
+-#define CONFIG_SYS_SDRAM_SIZE		(128 << 20)
++#define CONFIG_SYS_SDRAM_SIZE		(0x30000000)	/* the camera's addresses (0x20008000, 0x21000000) are inside */
+ #define CONFIG_SYS_TEXT_BASE		0
+ #define CONFIG_SYS_MONITOR_BASE	0
+ #define CONFIG_NR_DRAM_BANKS		1
+@@ -156,7 +157,8 @@
+ 
+ #define CONFIG_CMD_SANDBOX
+ 
+-#define CONFIG_BOOTARGS ""
++#define CONFIG_BOOTARGS "console=ttyS0,115200 panic=20 root=/dev/mtdblock3 init=/init mtdparts=NOR_FLASH:256k(boot),64k(env),2048k(kernel),\\${rootmtd}(rootfs),-(rootfs_data) LX_MEM=\\${memlx} mma_heap=mma_heap_name0,miu=0,sz=\\${memsz} cma=2M"
++#define CONFIG_BOOTCOMMAND "setenv bootcmd ${cmdnor}; sf probe 0; saveenv; run bootcmd"
+ 
+ #define CONFIG_CROS_EC
+ #define CONFIG_CMD_CROS_EC
+@@ -191,9 +193,11 @@
+ 					"stderr=serial,lcd\0"
+ #else
+ 
+-#define CONFIG_EXTRA_ENV_SETTINGS	"stdin=serial\0" \
+-					"stdout=serial,lcd\0" \
+-					"stderr=serial,lcd\0"
++#define CONFIG_EXTRA_ENV_SETTINGS \
++	"baseaddr=0x21000000\0" "kernaddr=0x50000\0" "kernsize=0x200000\0" \
++	"rootaddr=0x250000\0" "rootsize=0x500000\0" "rootmtd=5120k\0" \
++	"cmdnor=sf probe 0; setenv setargs setenv bootargs ${bootargs}; run setargs; sf read ${baseaddr} ${kernaddr} ${kernsize}; bootm ${baseaddr}\0" \
++	"soc=ssc30kq\0"
+ #endif
+ 
+ #define CONFIG_GZIP_COMPRESSED
+diff --git a/include/linux/compiler-gcc.h b/include/linux/compiler-gcc.h
+index e057bd2..0ff7ff0 100644
+--- a/include/linux/compiler-gcc.h
++++ b/include/linux/compiler-gcc.h
+@@ -111,7 +111,7 @@
+ #define __gcc_header(x) #x
+ #define _gcc_header(x) __gcc_header(linux/compiler-gcc##x.h)
+ #define gcc_header(x) _gcc_header(x)
+-#include gcc_header(__GNUC__)
++#include <linux/compiler-gcc4.h>
+ 
+ #if !defined(__noclone)
+ #define __noclone	/* not needed */

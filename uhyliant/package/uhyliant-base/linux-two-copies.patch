@@ -1,0 +1,27 @@
+FPV Uhyliant: two copies of the firmware (uhupgrade). OpenIPC's kernel divides the flash by the image at 0x50000 and
+ignores mtdparts= and root=. With two copies the loader says which one runs, and where the settings lie: its
+command line names a partition «kernel_alt», and is taken as given. Any other command line: as before.
+--- a/drivers/mtd/split_layout.c
++++ b/drivers/mtd/split_layout.c
+@@ -21,6 +21,8 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/string.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+ #include <linux/version.h>
+@@ -129,6 +131,12 @@ int mtd_split_layout_register(struct mtd_info *master)
+ 	u64 rootfs, data;
+ 	int n = 0, i = 0, err;
+ 
++	if (saved_command_line && strstr(saved_command_line, "(kernel_alt)")) {
++		printk(KERN_NOTICE "%s: two copies of the firmware, taking the command line's partitions\n",
++		       master->name);
++		return 1;
++	}
++
+ 	err = split_find(master, &rootfs, &data);
+ 	if (err == -ENOENT)
+ 		return 1;

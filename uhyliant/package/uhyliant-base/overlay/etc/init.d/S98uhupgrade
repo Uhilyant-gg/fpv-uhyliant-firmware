@@ -1,0 +1,6 @@
+#!/bin/sh
+# Two copies of the firmware: is the copy that just started good? (uhupgrade watch; it ends by itself)
+case "$1" in
+  start) start-stop-daemon -S -b -q -x /usr/bin/uhupgrade -- watch ;;
+  stop) ;; # never stopped by name: an update may be the one that restarts the camera
+esac

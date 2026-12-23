@@ -1,7 +1,9 @@
 import hashlib
+import io
 import json
 import struct
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,21 +21,40 @@ def uimage(body: bytes) -> bytes:
     return struct.pack(">IIII", 0x27051956, 0, 0, len(body)) + b"\0" * 48 + body
 
 
+def firmware(kernel: int = 1000, rootfs: int = 5000) -> bytes:
+    """A uImage of kernel bytes and, at the next 64 KiB, a squashfs that says it has rootfs bytes."""
+    head = uimage(b"k" * (kernel - 64))
+    head += b"\0" * (-len(head) % 65536)
+    return head + b"hsqs" + b"\0" * 36 + struct.pack("<Q", rootfs) + b"r" * (rootfs - 48)
+
+
+def package(path: Path, *names: str) -> None:
+    with tarfile.open(path, "w:gz") as tar:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+
+
 class CheckImage(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.out = self.tmp / "out"
         self.target = self.tmp / "target"
         self.out.mkdir()
-        (self.out / "firmware.bin").write_bytes(uimage(b"k" * 1000) + b"r" * 5000)
+        (self.out / "firmware.bin").write_bytes(firmware())
         (self.out / "os-release").write_text(
             'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nVERSION=0.1.0\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
         )
-        (self.out / "uhiles.ssc30kq-nor-split.tgz").write_bytes(b"tgz")
+        package(self.out / "uhiles.ssc30kq-nor-split.tgz", "firmware.bin.ssc30kq", "uhupgrade", "uhversion")
         for rel in check_image.REQUIRED:
             path = self.target / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x")
+        for rel, words in check_image.HOOKS.items():
+            path = self.target / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\n/usr/bin/{words}\n")
         (self.target / "etc/shadow").write_text("root:*:19477::::::\n")
         (self.target / "etc/init.d/S50dropbear").write_text(
             'DAEMON_ARGS="-R -k -K 300 -s -g"\nlisten=$(/usr/bin/uhssh args)\n'
@@ -78,7 +99,7 @@ class CheckImage(unittest.TestCase):
     def test_good_image(self):
         info, errors = self.check()
         self.assertEqual(errors, [])
-        self.assertEqual(info["kernel_size"], 64 + 1000)
+        self.assertEqual(info["kernel_size"], 1000)
 
     def test_version_is_ours(self):
         (self.out / "os-release").write_text(
@@ -213,10 +234,47 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("uhssh" in e for e in errors), errors)
 
-    def test_too_big_for_a_slot(self):
-        (self.out / "firmware.bin").write_bytes(uimage(b"k") + b"r" * (7 * 1024 * 1024))
-        _, errors = self.check()
-        self.assertTrue(any("firmware.bin" in e for e in errors))
+    def test_each_part_of_a_copy_has_its_own_limit(self):
+        for kernel, rootfs, words in (
+            (2048 * 1024 + 1, 5000, "kernel"),
+            (1000, 5120 * 1024 + 1, "root file system"),
+        ):
+            (self.out / "firmware.bin").write_bytes(firmware(kernel, rootfs))
+            _, errors = self.check()
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn(words, errors[0])
+        (self.out / "firmware.bin").write_bytes(firmware(2048 * 1024, 5120 * 1024))
+        info, errors = self.check()
+        self.assertEqual((info["kernel_left_kib"], info["rootfs_left_kib"], errors), (0, 0, []))
+
+    def test_no_squashfs_behind_the_kernel(self):
+        (self.out / "firmware.bin").write_bytes(uimage(b"k" * 1000) + b"r" * 100000)
+        self.assertTrue(any("squashfs" in e for e in self.check()[1]))
+
+    def test_the_package_brings_the_tool(self):
+        package(self.out / "uhiles.ssc30kq-nor-split.tgz", "firmware.bin.ssc30kq")
+        errors = self.check()[1]
+        self.assertTrue(any("no uhupgrade" in e for e in errors) and any("no uhversion" in e for e in errors))
+
+    def test_init_and_sysupgrade_ask_uhupgrade(self):
+        (self.target / "init").write_text("#!/bin/sh\n")
+        self.assertTrue(any("/init does not call" in e for e in self.check()[1]))
+
+    def test_no_script_of_ours_hides_a_file_of_the_image(self):
+        script = self.target / "usr/bin/uhbad"
+        (self.target / "etc/hosts").write_text("x")
+        for line in (
+            "echo x >/etc/hosts",
+            'F=/etc/hosts\necho x >>"$F"',
+            "mv /tmp/x /etc/hosts",
+            "sed -i 's/a/b/' /etc/hosts",
+            "F=${UH_HOSTS:-/etc/hosts}\ncat /tmp/x | tee ${F}",
+        ):
+            script.write_text(f"#!/bin/sh\n{line}\n")
+            self.assertTrue(any("/etc/hosts" in e for e in self.check()[1]), line)
+        for line in ("echo x >/etc/uhyliant/new", "# echo x >/etc/hosts", "cp /etc/hosts /tmp/x", "cat /etc/hosts"):
+            script.write_text(f"#!/bin/sh\n{line}\n")
+            self.assertEqual(self.check()[1], [], line)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ chmod 600 "$T/etc/shadow"
 chmod 755 "$T/etc/init.d/S00uhfc" "$T/etc/init.d/S94uhfc" "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
 	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S42uhwg" "$T/etc/init.d/S60uhuvc" "$T/etc/init.d/S03uhlastboot" "$T/etc/init.d/S04uhipv6" "$T/usr/bin/uhlastlog" "$T/usr/bin/uhguard" "$T/usr/bin/uhplanned" "$T/usr/bin/uhkeys" "$T/usr/bin/uhwg" "$T/usr/bin/uhircut" \
 	"$T/etc/init.d/S38uhmac" "$T/usr/bin/uhmac" "$T/etc/init.d/S41uhnetwatch" "$T/usr/bin/uhnetwatch" \
-	"$T/etc/init.d/S96uhwbwatch" "$T/usr/bin/uhwbwatch" "$T/etc/init.d/S97uhagent" "$T/etc/init.d/S51uhssh" "$T/usr/bin/uhssh" \
+	"$T/etc/init.d/S96uhwbwatch" "$T/usr/bin/uhwbwatch" "$T/etc/init.d/S97uhagent" "$T/etc/init.d/S98uhupgrade" "$T/usr/bin/uhupgrade" "$T/etc/init.d/S51uhssh" "$T/usr/bin/uhssh" \
 	"$T/usr/share/udhcpc/default.script.d/uhwg"
 # No NTP (the station sets the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
 rm -f "$T/etc/init.d/S49ntpd" "$T/usr/sbin/openipc-claim"
@@ -100,5 +100,15 @@ sed -i -e 's/^NAME=.*/NAME=Uhiles/' \
 	-e"s/^VERSION=.*/VERSION=${UHYLIANT_VERSION:-dev}/" "$T/usr/lib/os-release"
 grep -q '^NAME=Uhiles$' "$T/usr/lib/os-release"
 grep -q '^VERSION=' "$T/usr/lib/os-release" || echo "VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"
+# Two copies of the firmware (uhupgrade). /init asks it before the settings part is mounted: a mount formats what it
+# cannot read, and with the loader's settings lost that part would lie over the second copy. And an older station's
+# «sysupgrade --archive=…» goes to uhupgrade when the camera has two copies.
+sed -i "/^[[:space:]]*grep -q 'nand' \/proc\/cmdline || ! flash_aliased || aliased=true\$/a\\
+\\t\\t\$aliased || /usr/bin/uhupgrade guard || aliased=true" "$T/init"
+grep -q '/usr/bin/uhupgrade guard || aliased=true$' "$T/init"
+# (Not «exec»: that station takes a camera without a process named sysupgrade for one that wrote nothing.)
+sed -i '1a grep -q "(kernel_alt)" /proc/cmdline \&\& { /usr/bin/uhupgrade sysupgrade "$@"; exit; }' "$T/usr/sbin/sysupgrade"
+sed -n 2p "$T/usr/sbin/sysupgrade" | grep -q '{ /usr/bin/uhupgrade sysupgrade "$@"; exit; }$'
+sh -n "$T/init" && sh -n "$T/usr/sbin/sysupgrade"
 # Our version, written last: build.sh takes its presence as «this hook ran to the end».
 echo "UHYLIANT_VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"
