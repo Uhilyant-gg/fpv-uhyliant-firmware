@@ -291,8 +291,9 @@ KNOWN = (
     # The loader's settings are one block: 0.2 s, once in a camera's life for each.
     ("Запитання завантажувачу", "налаштування завантажувача", "ЗАВАНТАЖУВАЧ БЕЗ АДРЕСИ КАМЕРИ"),
     ("Перехід на дві копії", "налаштування завантажувача", "ЗАВАНТАЖУВАЧ БЕЗ АДРЕСИ КАМЕРИ"),
-    # The packed settings go over the first block of the old settings part: 0.2 s, once.
+    # The packed settings go over the first block of the old settings part: 0.2 s, once at every change.
     ("Перехід на дві копії", "система A", "НАЛАШТУВАННЯ ВТРАЧЕНО"),
+    ("Знову дві копії", "система A", "НАЛАШТУВАННЯ ВТРАЧЕНО"),
     # OpenIPC's /init erases the settings part and then writes them back from memory, as after every update until now.
     ("До однієї копії: перший старт: налаштування на місце", "", "НАЛАШТУВАННЯ ВТРАЧЕНО"),
     # The stock firmware lies over both copies.
