@@ -848,11 +848,17 @@ net_turn() {
 	done
 	set +f
 	IFS=" 	$nl" # as it was: kick below reads words
+	# the first look only notes it. After that any change kicks, «no network at all» → a network too: that text is
+	# empty (the checksum this was before never was), so it is the file that says «looked before», not its text
+	if [ ! -f "$NETSIG" ]; then
+		echo "$sig" >"$NETSIG"
+		return 0
+	fi
 	first "$NETSIG"
-	old=$L
-	[ "$sig" = "$old" ] && return 0
+	[ "$sig" = "$L" ] && return 0
 	echo "$sig" >"$NETSIG"
-	[ -n "$old" ] && { logger -t uhwg "own address or route changed"; kick; }
+	logger -t uhwg "own address or route changed"
+	kick
 }
 
 dhcp_event() {

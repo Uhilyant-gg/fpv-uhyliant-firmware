@@ -830,6 +830,12 @@ static void core_kept(void)
 {
 	CHECK(core.streaming && !core.stops && K.fd >= 0, "the video service went and the stream with it");
 }
+/* the stream was kept for a picture that is not the one wanted now: it is not taken as it is */
+static void card_started_anew(void)
+{
+	CHECK(card.stops == 1 && card.starts == 2, "stopped %u times, started %u", card.stops, card.starts);
+	shows(&card, 1000);
+}
 static void no_keeper(void) { g_no_keeper = 1; }
 static void core_as_before(void)
 {
@@ -973,6 +979,13 @@ int main(void)
 	pull(&core);
 	plug(&card, 0);
 	RUN("swapped while the video service was away: after", {AT(6), stream_on}, {AT(10), card_shows}, {AT(11), end});
+	RUN("another rate is wanted after the restart: before", {AT(0), card_in}, {AT(0), stream_on}, {AT(4), card_shows},
+		{AT(5), goes_on});
+	for (int i = 0; i < 4; i++)
+		if (card.size[i][2])
+			card.size[i][2] = card.size[i][2] == 25 ? 30 : 25;
+	RUN("another rate is wanted after the restart: the kept stream is not taken, the device is started anew",
+		{AT(6), stream_on}, {AT(12), card_started_anew}, {AT(13), end});
 	RUN("no keeper: as before", {AT(0), no_keeper}, {AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows},
 		{AT(5), stream_off}, {AT(60), asked_again}, {AT(62), core_as_before}, {AT(63), end});
 	core.fragile = 1;

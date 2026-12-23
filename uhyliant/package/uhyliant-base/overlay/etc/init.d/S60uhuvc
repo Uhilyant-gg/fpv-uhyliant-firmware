@@ -3,8 +3,10 @@
 # modules on the rootfs (the kernel partition is nearly full); Waybeam (S95) finds the camera by itself.
 # A started USB device is never stopped (bench 2.1.49: the owner's thermal camera never wakes from a stop until its
 # power is cut): uhuvchold holds its stream while Waybeam restarts (waybeam/include/uh_usbkeep.h). Before a restart of
-# the camera (Waybeam is stopped already, uhuvchold still holds the stream) the bus just goes quiet, and only then
-# uhuvchold goes: nothing is said to the device. At most 3 s, whatever the bus does.
+# the camera (Waybeam is stopped already, uhuvchold still holds the stream) the bus just goes quiet: nothing is said to
+# the device. At most 3 s, whatever the bus does. uhuvchold is NOT stopped here: stopped with the bus still alive (the
+# 3 s were not enough) it would close the last handle of the stream, and that is a «stop» to the device after all. It
+# ends with the system.
 case "$1" in
 start)
 	modprobe uvcvideo 2>/dev/null || echo "S60uhuvc: no USB camera driver" >&2
@@ -19,7 +21,6 @@ stop)
 		kill -0 $off 2>/dev/null || break
 		usleep 200000 2>/dev/null || sleep 0.2
 	done
-	killall uhuvchold 2>/dev/null
 	exit 0
 	;;
 restart | reload) ;;

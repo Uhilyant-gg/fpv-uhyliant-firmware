@@ -76,6 +76,18 @@ class Usb(unittest.TestCase):
     def station(self, armed, at=95, name="uh_station"):
         (self.root / name).write_text(f"at={at}\narmed={armed}\nstation=192.0.2.10\n", newline="\n")
 
+    def adapter(self, port="1-2", ids=("0bda", "8179"), klass="ff"):
+        """Another USB device beside the camera (a hub's second port): a network adapter."""
+        path = self.devices / port
+        path.mkdir()
+        (path / "idVendor").write_text(ids[0] + "\n")
+        (path / "idProduct").write_text(ids[1] + "\n")
+        (path / "busnum").write_text("1\n")
+        (path / "devnum").write_text("7\n")
+        (path / "bmAttributes").write_text("80\n")
+        (path / f"{port}:1.0").mkdir()
+        (path / f"{port}:1.0/bInterfaceClass").write_text(klass + "\n")
+
     def camera(self, there, own_power=False, number=2):
         path = self.devices / "1-1"
         if there:
@@ -86,6 +98,9 @@ class Usb(unittest.TestCase):
             (path / "devnum").write_text(f"{number}\n")
             # its own word about its power: «c0» = it has its own, «80» = it lives on the plug's
             (path / "bmAttributes").write_text("c0\n" if own_power else "80\n")
+            (path / "1-1:1.0").mkdir(exist_ok=True)
+            (path / "1-1:1.0/bInterfaceClass").write_text("0e\n")  # a video device
+
             (path / "authorized").write_text("1\n")
             (path / "busnum").write_text("1\n")
             (self.devices / "usb1/devnum").write_text("1\n")
@@ -147,7 +162,14 @@ class Usb(unittest.TestCase):
         for n in range(6, 30):  # 5 looks (25 s) each: ten minutes
             self.kernel(FAILED.format(n=n))
             self.tick(5)
-        pauses = [int(line.split()[1]) for line in self.calls().splitlines() if line.startswith("sleep")]
+        # the controller is kept off a second at a time (the arm state is looked at in between): the seconds of each
+        pauses, off = [], 0
+        for line in self.calls().splitlines():
+            if line == "sleep 1":
+                off += 1
+            elif off:
+                pauses.append(off)
+                off = 0
         self.assertEqual(pauses[:4], [3, 10, 30, 60])
         self.assertLessEqual(self.resets(), 12)
         self.assertGreaterEqual(self.resets(), 6)
@@ -212,7 +234,8 @@ class Usb(unittest.TestCase):
         self.assertEqual((self.driver / "unbind").read_text().strip(), DEV.replace(":", "_"))
         calls = self.calls()
         self.assertIn("killall uhusb", calls)
-        self.assertLess(calls.index("killall uhusb"), calls.index("killall uhuvchold"))
+        # the keeper of the stream is not stopped: with the bus still alive that would be a «stop» to the device
+        self.assertNotIn("uhuvchold", calls)
 
     def test_start_loads_the_driver_the_keeper_and_the_watcher(self):
         self.run_sh(S60, "start")
@@ -339,8 +362,7 @@ class Usb(unittest.TestCase):
     def test_armed_only_the_devices_own_port_is_reset_with_growing_pauses(self):
         self.deaf()
         (self.root / "switch").write_text("")  # even where the hub could cut the power
-        for word in ("1", "u"):  # armed, and the arm state not known
-            self.station(armed=word)
+        self.station(armed=1)
         self.tick(1)
         self.assertEqual(self.air_resets(), 1)  # at once: Waybeam asked it three times already
         self.assertTrue(self.state().startswith("state=air"))
@@ -363,6 +385,100 @@ class Usb(unittest.TestCase):
         self.assertNotIn("uhuvchold power", calls)  # never the power
         self.assertFalse((self.driver / "unbind").exists())  # never the controller: the switch is off
         self.assertEqual(calls.count("logger"), 3)  # the log is not filled for an hour of flight
+
+    def test_the_arm_state_not_known_is_flight_too(self):
+        self.deaf()
+        (self.root / "switch").write_text("")
+        self.station(armed="u")
+        self.tick(10)
+        self.assertGreaterEqual(self.air_resets(), 3)
+        self.assertNotIn("uhuvchold power", self.calls())
+        self.assertFalse((self.driver / "unbind").exists())
+        self.assertTrue(self.state().startswith("state=later"))
+
+    # --- review of 2026-12-23 -----------------------------------------------------------------------------------
+    def test_another_device_on_the_bus_is_never_touched_for_the_camera(self):
+        """S1: the deaf camera left the bus (a hub, a network adapter beside it), Waybeam's note is still there: no
+        reset, no power cut, no controller restart for «the first device that is no hub»."""
+        self.deaf()
+        self.adapter()
+        self.camera(False)
+        for armed in (1, 0):
+            self.station(armed=armed)
+            self.tick(30)
+            self.assertEqual(self.sh_calls(), "", f"armed={armed}")
+            self.assertFalse((self.driver / "unbind").exists())
+
+    def test_with_another_device_beside_it_only_the_camera_is_reset(self):
+        self.adapter(port="1-0")  # found first
+        self.deaf()
+        self.station(armed=1)
+        self.tick(3)
+        self.assertIn("uhuvchold reset 1 2", self.calls())
+        self.assertNotIn("uhuvchold reset 1 7", self.calls())
+
+    def test_a_named_device_without_a_video_interface_is_left_alone(self):
+        self.adapter(ids=("32c9", "2004"))  # the id Waybeam named, and nothing of a camera in it
+        (self.root / "uhpip.dead").write_text("id=32c9:2004\n")
+        self.station(armed=1)
+        self.tick(10)
+        self.assertEqual(self.sh_calls(), "")
+        (self.root / "uhpip.dead").write_text("\n")  # a note that names nothing
+        self.camera(True)
+        self.tick(10)
+        self.assertEqual(self.sh_calls(), "")
+
+    def test_given_up_on_the_ground_then_armed_the_calm_word_and_a_try_a_minute(self):
+        """S2: «вимкніть і ввімкніть її живлення» is not said in flight."""
+        self.deaf(own_power=True)
+        self.tick(6 * 4)
+        self.assertTrue(self.state().startswith("state=power"))
+        said = self.calls().count("logger")
+        self.station(armed=1)
+        self.tick(1)
+        self.assertTrue(self.state().startswith("state=later"), self.state())  # Waybeam: «usb-later»
+        self.assertEqual(self.air_resets(), 2)  # the ground's one, and one now
+        self.tick(12)
+        self.assertEqual(self.air_resets(), 3)  # once a minute
+        self.assertEqual(self.resets(), 3)  # the controller: not once more
+        self.station(armed=0)
+        self.tick(1)
+        self.assertTrue(self.state().startswith("state=power"), self.state())  # landed: given up, as it was
+        self.tick(30)
+        self.assertEqual(self.resets(), 3)  # the ground's three tries are not made again
+        self.assertEqual(self.calls().count("logger"), said)  # and nothing is said twice
+
+    def test_a_station_whose_word_goes_to_and_fro_does_not_get_new_ground_tries_each_time(self):
+        self.deaf(own_power=True)
+        for _ in range(12):
+            self.station(armed=1)
+            self.tick(2)
+            self.station(armed=0)
+            self.tick(8)
+        self.assertEqual(self.resets(), 3)
+        self.assertTrue(self.state().startswith("state=power"), self.state())
+
+    def test_armed_in_the_middle_of_a_ground_try_the_controller_is_back_at_once(self):
+        self.deaf(own_power=True)
+        self.tick(6 + 6)  # the reset (refused: the controller for 3 s), then the controller for 3 s
+        # the third try keeps it off for 10 s; the station says «armed» after the second of them
+        sleep = self.root / "bin/uhu-sleep"
+        armed = '[ "$(grep -c "^sleep 1$" "$UHT/calls")" -ge $((N + 2)) ] && printf "at=95\\narmed=1\\nstation=192.0.2.10\\n" >"$UHT/uh_station"\n'
+        n = self.calls().count("sleep 1")
+        sleep.write_text(sleep.read_text().replace("exit 0\n", f"N={n}\n{armed}exit 0\n"), newline="\n")
+        before = self.calls().count("sleep 1")
+        self.tick(6)
+        self.assertEqual(self.resets(), 3)
+        self.assertLessEqual(self.calls().count("sleep 1") - before, 3, "kept off for the whole 10 s though armed")
+        self.assertFalse((self.driver / "unbind").exists() and not (self.driver / "bind").exists())
+        self.assertEqual((self.driver / "bind").read_text().strip(), DEV.replace(":", "_"))  # brought back
+
+    def test_a_heat_that_cannot_be_read_is_no_room_for_a_try(self):
+        self.deaf()
+        self.station(armed=1)
+        (self.root / "temp").unlink()
+        self.tick(5)
+        self.assertEqual(self.air_resets(), 0)
 
     def test_no_station_at_all_is_flight_too(self):
         self.deaf()
