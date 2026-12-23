@@ -30,6 +30,7 @@ CAMERA_ID = hashlib.sha256(CAMERA_PUB.encode()).hexdigest()[:32]
 ST1, ST2, ST3 = ("1" * 43 + "=", "2" * 43 + "=", "3" * 43 + "=")  # three stations of the camera's group
 ST1_ID, ST2_ID, ST3_ID = "a1" * 16, "a2" * 16, "a3" * 16
 N1, N2, N3 = (hashlib.sha256(k.encode()).hexdigest()[:10] for k in (ST1, ST2, ST3))  # their one name on the camera
+HN = hashlib.sha256(HUB_KEY.encode()).hexdigest()[:10]  # the group server's, by its key
 
 WG_STUB = r"""#!/bin/sh
 # kernel WireGuard with many peers: wgstate/peers has «<key> <allowed> <endpoint|-> <removed 0|1>»; the hub's (the
@@ -86,13 +87,14 @@ esac
 IP_STUB = r"""#!/bin/sh
 case "$*" in
 "link add dev wg0 type wireguard") mkdir -p "$UHWG_ROOT/sys/class/net/wg0" ;;
-"link del dev wg0") rm -f "$UHWG_ROOT/wgstate/peers"; rmdir "$UHWG_ROOT/sys/class/net/wg0" 2>/dev/null || exit 1 ;;
+"link del dev wg0") echo del >>"$UHWG_ROOT/linkdel.log"; rm -f "$UHWG_ROOT/wgstate/peers"; rmdir "$UHWG_ROOT/sys/class/net/wg0" 2>/dev/null || exit 1 ;;
 "-4 route show dev eth0") cat "$UHWG_ROOT/route" 2>/dev/null ;;
 "-4 route get "*) cat "$UHWG_ROOT/routeto_$4" 2>/dev/null ;;
 "-6 -o address show scope global") cat "$UHWG_ROOT/v6addr" 2>/dev/null ;;
 "-o address show scope global") cat "$UHWG_ROOT/addrs" 2>/dev/null ;;
 "route replace "* | "route del "*) echo "$*" >>"$UHWG_ROOT/routes.log" ;;
 "address add "*) echo "$3" >>"$UHWG_ROOT/addresses.log" ;;
+"address del "*) echo "-$3" >>"$UHWG_ROOT/addresses.log" ;;
 "route show default") cat "$UHWG_ROOT/defroute" 2>/dev/null ;;
 esac
 exit 0
@@ -129,6 +131,7 @@ class Meet:
         self.passes, self.removed, self.removed_asks = {}, {}, []  # /v1/cam/<id>/removed (the camera's cloud pass)
         # the mailbox (box.js): every look as (id, body); what it answers
         self.looks, self.letters, self.gone, self.words = [], [], set(), set()
+        self.force_gone = None  # a faulty cloud: these, whatever the camera said
         self.gone_first = False
         self.public = {CAMERA_ID: "198.51.100.20", HUB_ID: "203.0.113.5"}
         meet = self
@@ -170,10 +173,15 @@ class Meet:
                     return self._send(403, {"error": "id"})
                 meet.looks.append((parts[3], body))
                 answer = {"ip": "198.51.100.20", "letters": [x for x in meet.letters if x["from"] in body.get("want", [])]}
-                # the order of the real service (box.js): «bound», then «gone»; gone_first = the other way round
-                gone = sorted(n for n in body.get("have", []) if n in meet.gone)
-                if not (gone and len(gone) < len(body["have"])):
+                # the order of the real service (box.js): «bound», then «gone»; gone_first = the other way round.
+                # Who goes as the service decides it (group.js whoGoes): nobody while «fly», and only when somebody
+                # with a tunnel end stays.
+                held = set(body.get("have", [])) | set(body.get("keys", []))
+                gone = sorted(n for n in held if n in meet.gone)
+                if body.get("fly") or not gone or all(n in meet.gone for n in body.get("have", [])):
                     gone = None
+                if meet.force_gone is not None and "have" in body:
+                    gone = meet.force_gone
                 if gone and meet.gone_first:
                     answer["gone"] = gone
                 if body.get("word"):
@@ -1036,7 +1044,7 @@ class UhwgTest(unittest.TestCase):
         self.assertEqual(body["key"], CAMERA_PUB)
         self.assertEqual(sorted(body["want"]), [ST1_ID, ST2_ID])
         self.assertEqual(body["rec"], {"v": 1, "port": 51848, "v6": [], "lan": ["192.168.50.10"]})
-        self.assertEqual(sorted(body["have"]), sorted([N1, N2]), "on the ground: who has to go, in the same call")
+        self.assertEqual(sorted(body["have"]), sorted([HN, N1, N2]), "on the ground: who has to go, in the same call")
         self.assertEqual(len((self.root / "etc/uhyliant/box.token").read_text()), 48)
         # the letter's addresses are tried at the next turn; a letter of nobody we keep is nothing
         self.run_uhwg("watch-turn", clock=101)
@@ -1107,18 +1115,20 @@ class UhwgTest(unittest.TestCase):
         for word in (1, "u"):
             self.station_note(N2, word, 100)
             self.run_uhwg("look", clock=100)
-            self.assertNotIn("have", self.meet.looks[-1][1], word)
+            self.assertNotIn(False, [b["fly"] for _, b in self.meet.looks if "have" in b], word)
         # the flight controller itself says «armed»: the same, whatever the notes say
         self.station_note(N2, 0, 100)
         self.fc(1, 100)
         self.run_uhwg("look", clock=100)
-        self.assertNotIn("have", self.meet.looks[-1][1])
+        self.assertNotIn(False, [b.get("fly", False) for _, b in self.meet.looks if "have" in b])
         self.assertEqual(set(self.peers_now()), {ST1, ST2})
         # …«disarmed»: its word goes before a note that does not know
         self.station_note(N2, "u", 100)
         self.fc(0, 100)
         self.run_uhwg("look", clock=100)
-        self.assertEqual(sorted(self.meet.looks[-1][1]["have"]), sorted([N1, N2]))
+        self.assertEqual(sorted(self.meet.looks[-1][1]["have"]), sorted([HN, N1, N2]))
+        self.assertEqual(sorted(self.meet.looks[-1][1]["keys"]), sorted([N1, N2]))
+        self.assertNotIn("fly", self.meet.looks[-1][1])
         self.assertEqual(set(self.peers_now()), {ST2})
         self.assertEqual([x.split()[0] for x in self.kept() if x], [ST2])
         self.assertEqual(keys.read_text(), f"ssh-ed25519 AAAAtwo uh-{N2}\n")
@@ -1131,7 +1141,8 @@ class UhwgTest(unittest.TestCase):
         # the camera looks again at once: the cloud keeps what it has now (the owner's «доступ забрано ✓»)
         self.fc(0, 101)
         self.run_uhwg("watch-turn", clock=101)
-        self.assertEqual(self.meet.looks[-1][1]["have"], [N2])
+        self.assertEqual(sorted(self.meet.looks[-1][1]["have"]), sorted([HN, N2]))
+        self.assertEqual(self.meet.looks[-1][1]["keys"], [N2])
         # then every 2 min on the ground, not at every turn
         asked = len([1 for _, b in self.meet.looks if "have" in b])
         for t in range(102, 220):
@@ -1182,7 +1193,7 @@ class UhwgTest(unittest.TestCase):
         self.run_uhwg("watch-turn", clock=6)
         self.assertFalse(self.closed())
         self.assertEqual(set(self.peers_now()), {ST2}, "gone before anybody is let in")
-        self.assertEqual(sorted(self.meet.looks[0][1]["have"]), sorted([N1, N2]))
+        self.assertEqual(sorted(self.meet.looks[0][1]["have"]), sorted([HN, N1, N2]))
         # a restart of the link later in the same boot never closes it again
         self.run_uhwg("boot", clock=50)
         self.assertFalse(self.closed())
@@ -1228,7 +1239,8 @@ class UhwgTest(unittest.TestCase):
         for t in range(6, 40):
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(set(self.peers_now()), {ST1, ST2})
-        self.assertEqual([b for _, b in self.meet.looks if "have" in b], [], "nobody is even asked about")
+        said = [b for _, b in self.meet.looks if "have" in b]
+        self.assertEqual([b.get("fly") for b in said], [True], "what it holds is said once, as flown: nobody is asked to go")
         self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=40).returncode, 3)
         self.assertEqual(self.run_uhwg("peer", "set", stdin=f"peer={ST1} 10.64.0.5/32 - -\n", clock=40).returncode, 3)
         self.assertEqual(self.run_uhwg("restart", clock=40).returncode, 3)
@@ -1252,7 +1264,9 @@ class UhwgTest(unittest.TestCase):
         for t in range(101, 500, 7):
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(set(self.peers_now()), {ST1, ST2})
-        self.assertEqual([b for _, b in self.meet.looks if "have" in b], [])
+        said = [b.get("fly") for _, b in self.meet.looks if "have" in b]
+        self.assertTrue(said and set(said) == {True}, said)
+        self.assertLessEqual(len(said), 5, "at the calm pace")
         self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=500).returncode, 3)
 
     def test_a_mark_nobody_confirms_for_ten_minutes_is_taken_off(self):
@@ -1547,6 +1561,145 @@ class UhwgTest(unittest.TestCase):
         # no SSH keys given: the keys stay as they are
         self.assertEqual(self.run_uhwg("apply", stdin=self.written(keys=False), clock=300).returncode, 0)
         self.assertEqual(self.now_kept()["station_keys"], before["station_keys"])
+
+    # --- the group's server and ONE member PC; what the camera says it holds ------------------------------------------
+    def one_station(self, hub=True):
+        self.direct(peers=f"peer={ST1} 10.64.0.5/32 {ST1_ID} -\n", hub=hub)
+        (self.root / "etc/uhyliant/station_keys").write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAhub uh-{HN}\n")
+        self.run_uhwg("up", clock=100)
+
+    def said(self):
+        return [b for _, b in self.meet.looks if "have" in b]
+
+    def test_the_only_station_goes_while_the_groups_server_stays(self):
+        """The owner's own set-up: the group's server PC and one member PC. The server is the hub's end here."""
+        self.one_station()
+        self.put("etc/uhyliant/box.bound", "")
+        self.meet.gone = {N1}
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertEqual(sorted(self.said()[-1]["have"]), sorted([HN, N1]))
+        self.assertEqual(self.peers_now(), {})
+        self.assertEqual((self.root / "etc/dropbear/authorized_keys").read_text(), f"ssh-ed25519 AAAAhub uh-{HN}\n")
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847", "the server's end is as it was")
+        self.assertIn("peers=0\n", self.run_uhwg("status", clock=100).stdout)
+        # it looks again at once, and goes on saying what it holds with no station left on it
+        self.fc(0, 101)
+        self.run_uhwg("watch-turn", clock=101)
+        self.assertEqual([self.said()[-1][k] for k in ("have", "keys", "old")], [[HN], [HN], 0])
+        asked = len(self.said())
+        for t in range(102, 230):
+            self.fc(0, t)
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(len(self.said()), asked + 1, "every 2 min")
+        self.assertLessEqual(len(self.meet.looks), asked + 3, "and nothing else is asked: nobody's letters to read")
+
+    def test_a_camera_of_no_group_with_no_station_asks_nothing(self):
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        for t in range(100, 140):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.meet.looks, [])
+
+    def test_the_only_station_never_goes_without_a_server(self):
+        self.one_station(hub=False)
+        self.meet.gone = {N1}
+        self.run_uhwg("look", clock=100)
+        self.assertEqual(self.said()[-1]["have"], [N1])
+        self.assertEqual(set(self.peers_now()), {ST1})
+        # … nor when a faulty cloud asks for it, nor the server together with the last station
+        self.meet.force_gone = [N1]
+        self.run_uhwg("look", clock=300)
+        self.assertEqual(set(self.peers_now()), {ST1})
+        self.assertIn(f"uh-{N1}", (self.root / "etc/uhyliant/station_keys").read_text())
+
+    def test_a_faulty_cloud_cannot_take_the_server_and_the_last_station(self):
+        self.one_station()
+        self.meet.force_gone = sorted([HN, N1])
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertEqual(set(self.peers_now()), {ST1})
+        self.assertEqual((self.root / "etc/uhyliant/station_keys").read_text().count("uh-"), 2)
+
+    def test_a_key_left_without_its_tunnel_end_is_said_and_taken_away(self):
+        """The tunnel end went, the SSH key did not (no room at that moment): it is not «gone» until it is."""
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        keys.write_text(f"ssh-ed25519 AAAAtwo uh-{N2}\nssh-ed25519 AAAAthree uh-{N3}\nssh-ed25519 AAAAold stationkey\n")
+        self.run_uhwg("up", clock=100)
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertEqual(sorted(self.said()[-1]["keys"]), sorted([N2, N3]))
+        self.assertEqual(self.said()[-1]["old"], 1, "a key with no name: nobody can tell whose")
+        self.assertEqual(set(self.peers_now()), {ST1, ST2})
+        self.meet.gone = {N3}
+        self.fc(0, 300)
+        self.run_uhwg("look", clock=300)
+        self.assertNotIn(f"uh-{N3}", (self.root / "etc/dropbear/authorized_keys").read_text())
+        self.assertEqual(set(self.peers_now()), {ST1, ST2})
+        self.fc(0, 301)
+        self.run_uhwg("watch-turn", clock=301)
+        self.assertEqual(self.said()[-1]["keys"], [N2])
+
+    def test_taken_off_in_flight_said_at_once_gone_soon_after_the_landing(self):
+        self.one_station()
+        self.meet.gone = {N1}
+        self.fc(1, 100)
+        self.run_uhwg("watch-turn", clock=100)
+        for t in range(101, 400):
+            self.fc(1, t)
+            self.run_uhwg("watch-turn", clock=t)
+        said = self.said()
+        self.assertEqual({b.get("fly") for b in said}, {True})
+        self.assertIn(len(said), (3, 4), "every 2 min in flight")
+        self.assertEqual(set(self.peers_now()), {ST1})
+        for t in range(400, 416):
+            self.fc(0, t)
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.peers_now(), {}, "within seconds of the landing")
+        self.assertNotIn("fly", self.said()[-1])
+
+    def test_the_cloud_taking_the_camera_is_kept_and_forgotten_with_the_group(self):
+        self.one_station()
+        self.meet.words = {"ab" * 16}
+        self.put("etc/uhyliant/meet.word", "ab" * 16)
+        self.assertIn("bound=no\n", self.run_uhwg("status", clock=100).stdout)
+        self.run_uhwg("look", clock=100)
+        self.assertIn("bound=yes\n", self.run_uhwg("status", clock=100).stdout)
+        self.run_uhwg("clear", clock=100)
+        self.assertIn("bound=no\n", self.run_uhwg("status", clock=100).stdout)
+
+    def test_a_list_that_only_adds_the_direct_address_keeps_the_running_link(self):
+        """The first list a station writes through the group's server: the link it came over is not made anew."""
+        self.before_apply()
+        dels = self.root / "linkdel.log"
+        dels.unlink(missing_ok=True)
+        (self.root / "addresses.log").unlink(missing_ok=True)
+        hub_key = f"sshkey=ssh-ed25519 AAAAhub uh-{HN}\n"
+        done = self.run_uhwg("apply", stdin=self.written(hub_key, by=HN), clock=100)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(dels.exists(), "the link was never taken down")
+        self.assertEqual((self.root / "addresses.log").read_text().split(), ["10.72.0.9/32"])
+        self.assertEqual(self.peers_now(), {ST1: ("10.64.0.5/32", "198.51.100.7:51850"), ST3: ("10.64.0.7/32", "-")})
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+        self.assertIn("address=10.72.0.9/32", self.now_kept()["wg.conf"])
+        # its writer says «kept» through that same link
+        self.assertEqual(self.run_uhwg("kept", HN, clock=105).returncode, 0)
+        self.assertIn("pending=no", self.run_uhwg("status", clock=105).stdout)
+        # the same list again changes nothing; another server (its key) does make the link anew
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(hub_key, by=HN), clock=110).returncode, 0)
+        self.assertFalse(dels.exists())
+        other = self.written(by=N1).replace(HUB_KEY, "J" * 43 + "=")
+        self.assertEqual(self.run_uhwg("apply", stdin=other, clock=120).returncode, 0)
+        self.assertTrue(dels.exists())
+
+    def test_an_empty_station_list_is_taken_from_the_groups_server(self):
+        self.before_apply()
+        text = self.config() + f"address=10.72.0.9/32\nsshkey=ssh-ed25519 AAAAhub uh-{HN}\nby={HN}\n"
+        self.assertEqual(self.run_uhwg("apply", stdin=text, clock=100).returncode, 0)
+        self.assertEqual(self.peers_now(), {})
+        self.assertEqual((self.root / "etc/dropbear/authorized_keys").read_text(), f"ssh-ed25519 AAAAhub uh-{HN}\n")
+        self.assertEqual(self.run_uhwg("kept", HN, clock=101).returncode, 0)
 
     def test_after_somebody_was_taken_away_the_next_word_comes_with_a_new_secret(self):
         self.direct()

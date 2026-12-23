@@ -70,14 +70,18 @@
 #    loss, 10 s up to 5 min, 30 s up to 1 h, then 60 s; 60 s while a station is connected. Asked in the background: a
 #    turn never waits for the cloud. The id proves itself (sha256 of the camera's own secret box.token and its public
 #    key), so nobody takes the camera's box by knowing its id. The secret is made here and never leaves the camera.
-#  - WHO HAS TO GO. In the same call the camera says which stations it keeps («have», their places in the group:
-#    the first 10 hex of the sha256 of a station's key = its one name here: SSH key comment uh-<name>, control slot,
-#    note /tmp/uh_station.<name>) and the cloud answers which of them are no longer in its group («gone»). Taking away
-#    is one act: the tunnel peer, the SSH key with the open sessions, the agent's control slot, the note, and
-#    /etc/uhagent.boot when that station wrote it; then the camera looks again at once (the cloud keeps what it said:
-#    the owner's «доступ забрано ✓»). Every GONE_S on the ground, every GONE_FIRST_S until the first answer; never
-#    armed: the flight controller's own word (the agent's /tmp/uhagent.armed) goes first, and when it cannot be asked
-#    no fresh note of a station may say «armed» or «unknown». The cloud can only take away, never add.
+#  - WHO HAS TO GO. In the same call the camera says what it holds: «have» = who has a tunnel end on it, its stations
+#    and the group's server (their places in the group: the first 10 hex of the sha256 of a key = its one name here:
+#    SSH key comment uh-<name>, control slot, note /tmp/uh_station.<name>), «keys» = whose SSH key may log in, by that
+#    name, «old» = how many more SSH keys bear no name, «fly» when it is flown or cannot tell. The cloud answers which
+#    of them are no longer in its group («gone»), never while «fly». Taking away is one act: the tunnel peer, the SSH
+#    key with the open sessions, the agent's control slot, the note, and /etc/uhagent.boot when that station wrote it;
+#    then the camera looks again at once (the cloud keeps what it said: the owner's «доступ забрано ✓»). The last
+#    station goes only while the group's server stays as the way in. Every GONE_S, on the ground every GONE_FIRST_S
+#    until the first answer; nothing is taken away armed: the flight controller's own word (the agent's
+#    /tmp/uhagent.armed) goes first, and when it cannot be asked no fresh note of a station may say «armed» or
+#    «unknown». The cloud can only take away, never add. A camera the cloud took as its group's own (box.bound) goes
+#    on saying what it holds with no station left on it.
 #  - THE DOOR. A camera that keeps stations asks before it admits: from power-on there are no station peers in the
 #    tunnel, no SSH (S50dropbear) and no agent (S97uhagent) until the first of: the cloud answered and «gone» was
 #    carried out; there is no default route for DOOR_NOGW_S (no internet to ask over); DOOR_WAIT_S after a route is
@@ -88,7 +92,8 @@
 #  - `uhwg apply` (stdin: the config lines as for `set`, «peer=» lines as for `peer set`, «sshkey=<public key line>»
 #    lines = the stations' SSH keys (all of them; none given = the keys stay), «by=<the writing station's name>»,
 #    optional «word=<32 hex>» = the cloud's one-time word that binds this camera to its entry): everything at once.
-#    What was there before is kept and COMES BACK BY ITSELF when the station that wrote it has no handshake within
+#    A list that changes only the camera's further addresses and its stations is taken by the running link as it is:
+#    the link is not made anew. What was there before is kept and COMES BACK BY ITSELF when the station that wrote it has no handshake within
 #    APPLY_S (or the camera restarted meanwhile): a camera can never be cut off by what was written to it. Armed inside
 #    that wait: the return waits for disarming. Refused while armed (exit 3).
 #  - A peer's route names the camera's own address of the same network as its source (two addresses: the group's old
@@ -179,9 +184,11 @@ WHERE=$RUN/uhwg.wh   # .<station's id>: … from its record of the older kind (/
 BOX=$R/etc/uhyliant/box.token   # the camera's own secret for its mailbox (made here, never leaves the camera)
 WORD=$R/etc/uhyliant/meet.word  # the cloud's one-time word, sent with the next look
 RENEW=$R/etc/uhyliant/box.renew # somebody was taken away: a new secret at the next preparation that brings a word
+BOUND=$R/etc/uhyliant/box.bound # the cloud took this camera as its group's own: it says what it holds, stations or none
+AUTH=$R/etc/dropbear/authorized_keys
 LOOK=$RUN/uhwg.look       # <asked> <answered, -1 never> <asked who has to go> <… answered, -1 never> <1 = now>
 LOOK_ANS=$RUN/uhwg.lookans # the answer of the look that runs in the background
-LOOK_ASK=$RUN/uhwg.lookask # … what it asked: have=0|1, word=0|1
+LOOK_ASK=$RUN/uhwg.lookask # … what it asked: have=0|1, word=0|1, fly=0|1
 LOOKING=$RUN/uhwg.looking  # … since when it runs
 LOOK_WAIT=4
 SINCE=$RUN/uhwg.since     # the watch started, or a station was lost: the mailbox's pace counts from here
@@ -975,10 +982,42 @@ look_every() {
 	return 0
 }
 
+look_wanted() {
+	# anything to ask the cloud about: stations, a camera of a group with none left, or the cloud's word to say
+	[ -s "$PEERS" ] || [ -e "$BOUND" ] || [ -s "$WORD" ]
+}
+
+keys_held() {
+	# → KN: the names of the stations whose SSH key the camera holds (what may log in now, and the stations' own file
+	# it is made from at power-on; JSON-quoted, at most 64), KO: how many more keys bear no name (written the older
+	# way: nobody can tell whose they are). The image's own developer keys are not stations'. One process.
+	local out
+	out=$(cat "$R"/usr/share/uhyliant/keys/*.pub 2>/dev/null | awk -v auth="$AUTH" -v own="$SKEYS" '
+	function take(file,    line, n, f, i, name) {
+		while ((getline line < file) > 0) {
+			n = split(line, f, " ")
+			if (f[1] !~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256)$/ || (f[2] in dev) || (f[2] in had)) continue
+			had[f[2]] = 1
+			name = ""
+			for (i = 3; i <= n; i++) if (f[i] ~ /^uh-[0-9a-f]+$/ && length(f[i]) == 13) name = substr(f[i], 4)
+			if (name == "") old++
+			else if (!(name in seen) && c < 64) { seen[name] = 1; list = list (c++ ? "," : "") "\"" name "\"" }
+		}
+	}
+	{ dev[$2] = 1 }
+	END {
+		take(auth)
+		take(own)
+		print (old > 64 ? 64 : old + 0) " " list
+	}')
+	KO=${out%% *} KN=${out#* }
+	is_num "$KO" || KO=0
+}
+
 look_turn() {
 	# every second: the answer of the last look taken, the next one asked when it is time
-	local now asked ok hasked gone_ok due have
-	meet_on && [ -s "$PEERS" ] || return 0
+	local now asked ok hasked gone_ok due have fly
+	meet_on && look_wanted || return 0
 	look_take
 	clock
 	now=$T
@@ -993,7 +1032,7 @@ look_turn() {
 	asked=${1:--100000} ok=${2:--1} hasked=${3:--100000} gone_ok=${4:--1} due=${5:-0}
 	[ "$asked" -gt "$now" ] && asked=-100000 # the clock of another boot
 	[ "$hasked" -gt "$now" ] && hasked=-100000
-	have=0
+	have=0 fly=0
 	if [ -e "$CLOSED" ]; then
 		have=1 # at the door: who has to go, before anybody is let in (no mark «in flight»: on the ground)
 	elif gone_ground; then
@@ -1003,30 +1042,44 @@ look_turn() {
 			have=1
 		fi
 		[ "$due" = 1 ] && have=1
+	else
+		# flown, or it cannot be told: what it holds is still said, at the calm pace, and nobody is taken away (the
+		# owner's line «забере після посадки»)
+		fly=1
+		[ $((now - hasked)) -ge $GONE_S ] && have=1
 	fi
 	if [ "$due" != 1 ]; then
 		[ $((now - asked)) -ge 3 ] || return 0 # never more often, whatever asks
 		if [ $have != 1 ]; then
+			# no station: nobody's letters to read, only what it holds is said
+			[ -s "$PEERS" ] || [ -s "$WORD" ] || return 0
 			look_every
 			[ $((now - asked)) -ge $E ] || return 0
 		fi
 	fi
 	[ $have = 1 ] && hasked=$now
 	echo "$now $ok $hasked $gone_ok 0" >"$LOOK"
-	look_ask $have
+	look_ask $have $fly
 }
 
 look_ask() {
-	# $1 = 1: with the stations the camera keeps (who has to go). In the background: a turn is a second and the search
-	# for a lost station never waits for the cloud. The secret goes in a header file and only over a checked connection.
-	local id pub want nodes w wsent body
+	# $1 = 1: with what the camera holds (who has to go), $2 = 1: flown or it cannot tell. In the background: a turn is a
+	# second and the search for a lost station never waits for the cloud. The secret goes in a header file and only
+	# over a checked connection.
+	local id pub want nodes w wsent body hub
 	id=$(box_id) || return 0
 	pub=$(wg pubkey <"$KEY" 2>/dev/null)
 	want=$(peers | awk '$3 != "-" && !seen[$3]++ { printf "%s\"%s\"", (n++ ? "," : ""), $3 }')
 	body="{\"key\":\"$pub\",\"rec\":{\"v\":1,\"port\":$(value listen | grep . || echo 0),\"v6\":[$(own_v6)],\"lan\":[$(own_lan)]},\"want\":[$want]"
 	if [ "$1" = 1 ]; then
-		nodes=$(peers | while read -r k a m e; do node_of "$k"; done | awk '{ printf "%s\"%s\"", (n++ ? "," : ""), $1 }')
-		body="$body,\"have\":[$nodes]"
+		hub=$(hub_key)
+		nodes=$({
+			[ -n "$hub" ] && node_of "$hub"
+			peers | while read -r k a m e; do node_of "$k"; done
+		} | sort -u | awk '{ printf "%s\"%s\"", (n++ ? "," : ""), $1 }')
+		keys_held
+		body="$body,\"have\":[$nodes],\"keys\":[$KN],\"old\":$KO"
+		[ "$2" = 1 ] && body="$body,\"fly\":true"
 	fi
 	wsent=0
 	w=$(cat "$WORD" 2>/dev/null)
@@ -1034,7 +1087,7 @@ look_ask() {
 		body="$body,\"word\":\"$w\""
 		wsent=1
 	fi
-	printf 'have=%s\nword=%s\n' "$1" "$wsent" >"$LOOK_ASK"
+	printf 'have=%s\nword=%s\nfly=%s\n' "$1" "$wsent" "${2:-0}" >"$LOOK_ASK"
 	uptime_s >"$LOOKING"
 	rm -f "$LOOK_ANS"
 	(
@@ -1055,11 +1108,12 @@ look_ask() {
 }
 
 look_take() {
-	local json had wsent now gone tail bound g n
+	local json had wsent now gone tail bound g n flew
 	[ -e "$LOOK_ANS" ] || return 0
 	json=$(tr -d '\n\r ' <"$LOOK_ANS" | head -c 32768)
 	had=$(sed -n 's/^have=//p' "$LOOK_ASK" 2>/dev/null)
 	wsent=$(sed -n 's/^word=//p' "$LOOK_ASK" 2>/dev/null)
+	flew=$(sed -n 's/^fly=//p' "$LOOK_ASK" 2>/dev/null)
 	rm -f "$LOOK_ANS" "$LOOK_ASK"
 	case "$json" in *'"letters":['*) ;; *) return 0 ;; esac
 	# The answer's own end, in whatever order the cloud writes it: …] ,"bound":true|false ,"gone":[…] }. Taken off the
@@ -1084,8 +1138,11 @@ look_take() {
 	now=$T
 	first "$LOOK"
 	set -- $L
-	if [ "$had" = 1 ]; then
+	if [ "$had" = 1 ] && [ "$flew" != 1 ]; then
 		echo "${1:-$now} $now ${3:-$now} $now ${5:-0}" >"$LOOK"
+	elif [ "$had" = 1 ]; then
+		# said in flight: nobody was asked to go, so it is asked soon after the landing
+		echo "${1:-$now} $now ${3:-$now} -1 ${5:-0}" >"$LOOK"
 	else
 		echo "${1:-$now} $now ${3:--100000} ${4:--1} ${5:-0}" >"$LOOK"
 	fi
@@ -1093,13 +1150,14 @@ look_take() {
 		# one use, ten minutes: taken or not, it is spent
 		rm -f "$WORD"
 		if [ "$bound" = 1 ]; then
+			: >"$BOUND"
 			logger -t uhwg "the cloud took this camera as its group's own"
 		else
 			logger -t uhwg "the cloud did not take the word (too old?): at the next preparation"
 		fi
 	fi
 	letters_take "$json"
-	[ "$had" = 1 ] || return 0
+	{ [ "$had" = 1 ] && [ "$flew" != 1 ]; } || return 0
 	gone=$(echo "$gone" | tr ',' '\n' | tr -d '"' | grep -E '^[0-9a-f]{10}$')
 	if [ -n "$gone" ]; then
 		# armed while the cloud was answering: nothing is done, asked again after landing
@@ -1135,17 +1193,29 @@ take_away() {
 	# $* = the names of the stations that are no longer in the camera's group. One act: the tunnel, the SSH key with
 	# the open sessions, the agent's control slot (never the pilot's while armed: the agent's own rule), the note, the
 	# boot agent's file when that station wrote it.
-	local gone left n
+	local gone left n hub here
 	gone=" $* "
 	left=$(peers | while read -r k a m e; do
 		case "$gone" in *" $(node_of "$k") "*) ;; *) echo "$k $a $m $e" ;; esac
 	done)
-	[ "$left" = "$(peers)" ] && return 1 # none of them is here
-	# never everybody: a fault in the cloud must not empty a camera (the cloud never asks for it either)
-	[ -n "$left" ] || { logger -t uhwg "everybody would have to go: nobody goes"; return 1; }
+	here=0
+	[ "$left" = "$(peers)" ] || here=1
+	for n in "$@"; do grep -qE " uh-$n( |\$)" "$SKEYS" "$AUTH" 2>/dev/null && here=1; done
+	[ $here = 1 ] || return 1 # none of them is here: neither a tunnel end nor a key
+	# never the last way in: a fault in the cloud must not empty a camera (the cloud never asks for it either). With no
+	# station left, the group's server has to be there and to stay.
+	if [ -z "$left" ]; then
+		hub=$(hub_key)
+		{ [ -n "$hub" ] && case "$gone" in *" $(node_of "$hub") "*) false ;; esac; } ||
+			{ logger -t uhwg "everybody would have to go: nobody goes"; return 1; }
+	fi
 	trap '' HUP # this very command may run in a session that is closed below: it finishes
-	echo "$left" | peers_write || return 1
+	if [ "$left" != "$(peers)" ]; then
+		{ [ -n "$left" ] && echo "$left"; } | peers_write || return 1
+		[ -n "$left" ] || rm -f "$PEERS" "$ST" "$STP"
+	fi
 	for n in "$@"; do
+		# (a key that could not be removed stays in what the camera says it holds: no «доступ забрано ✓» for it)
 		$UHKEYS remove "uh-$n" >/dev/null 2>&1
 		if [ -d "$AGENT_KEYS" ]; then
 			(umask 077 && echo "gone=$n" >"$AGENT_KEYS/gone-$n.tmp") && mv -f "$AGENT_KEYS/gone-$n.tmp" "$AGENT_KEYS/gone-$n"
@@ -1270,7 +1340,7 @@ flying_turn() {
 
 # --- everything a station writes, at once, and back by itself -------------------------------------------------------
 apply() {
-	local inp by word keys list hub bykey changed rx0
+	local inp by word keys list hub bykey changed rx0 was a
 	mkdir -p "$R/etc/uhyliant" "$RUN"
 	chmod 700 "$R/etc/uhyliant"
 	inp=$RUN/uhwg.apply
@@ -1310,7 +1380,23 @@ apply() {
 	[ -e "$CONF" ] && [ "$(cat "$CONF")" = "$(cat "$inp.conf")" ] && changed=0
 	printf 'by=%s\nboot=%s\nat=%s\nrx=-\n' "$bykey" "$(boot_id)" "$(uptime_s)" | keep "$PENDING" 600 ||
 		{ rm -f "$inp.conf" "$PREV.conf" "$PREV.peers" "$PREV.keys"; no_room wg.pending; return 4; }
-	if [ $changed = 1 ]; then
+	if [ $changed = 1 ] && [ -d "$NET/$DEV" ] && [ -e "$CONF" ] &&
+		[ "$(grep -v '^address=' "$CONF")" = "$(grep -v '^address=' "$inp.conf")" ] &&
+		[ "$(sed -n 's/^address=//p' "$CONF" | head -n 1)" = "$(sed -n 's/^address=//p' "$inp.conf" | head -n 1)" ]; then
+		# Only the camera's further addresses differ (its direct one comes or goes): the running link takes them as
+		# it is. It is not made anew, so the link this very command came over, and a video that goes over it, stay up.
+		was=$(sed -n 's/^address=//p' "$CONF")
+		keep "$CONF" 600 <"$inp.conf" || { rm -f "$inp.conf"; apply_back "no room"; return 4; }
+		echo "$was" | while read -r a; do
+			[ -n "$a" ] && ! grep -qxF "address=$a" "$CONF" && ip address del "$a" dev "$DEV" 2>/dev/null
+		done
+		sed -n 's/^address=//p' "$CONF" | while read -r a; do
+			echo "$was" | grep -qxF "$a" || ip address add "$a" dev "$DEV" 2>/dev/null
+		done
+		echo "$list" | awk 'NF { print $1, $2, ($3 == "" ? "-" : $3), ($4 == "" ? "-" : $4) }' | peers_write ||
+			{ rm -f "$inp.conf"; apply_back "no room"; return 4; }
+		peers_up # every station's route by the addresses of now
+	elif [ $changed = 1 ]; then
 		keep "$CONF" 600 <"$inp.conf" && echo "$list" | awk 'NF { print $1, $2, ($3 == "" ? "-" : $3), ($4 == "" ? "-" : $4) }' |
 			keep "$PEERS" 600 || { rm -f "$inp.conf"; apply_back "no room"; return 4; }
 		ip link del dev "$DEV" 2>/dev/null
@@ -1426,7 +1512,7 @@ turn() {
 		failed=$(cat "$UP_FAILED" 2>/dev/null)
 		[ $(($(uptime_s) - ${failed:--100000})) -ge $UP_AGAIN_S ] && { up || uptime_s >"$UP_FAILED"; }
 	fi
-	[ -s "$PEERS" ] && flying_turn
+	{ [ -s "$PEERS" ] || [ -e "$BOUND" ]; } && flying_turn
 	pending_turn
 	door_turn
 	# the door closed: only the question to the cloud, nothing that may wait for the network stands before it
@@ -1569,7 +1655,7 @@ kick() {
 	set -- $(cat "$RX" 2>/dev/null)
 	[ -n "${4:-}" ] && [ "$4" != 0 ] && echo "$1 $2 $3 $(uptime_s)" >"$RX"
 	uptime_s >"$SINCE" # the mailbox at its fast pace again, and now
-	[ -s "$PEERS" ] && look_due
+	look_wanted && look_due
 	rm -f "$NEAR"
 	[ -d "$NET/$DEV" ] || return 0
 	logger -t uhwg "network changed: publishing, waking the tunnel"
@@ -1650,6 +1736,7 @@ status() {
 	echo "api=2" # direct tunnels: `apply`, a line per station, the mailbox (the station tells by this, never by a version)
 	echo "box=$(box_id)"
 	echo "renew=$([ -e "$RENEW" ] && echo yes || echo no)"
+	echo "bound=$([ -e "$BOUND" ] && echo yes || echo no)"
 	echo "door=$([ -e "$CLOSED" ] && echo closed || echo open)"
 	echo "pending=$([ -e "$PENDING" ] && echo yes || echo no)"
 	# this flight's mark: yes, no, or unsaved (it should be there and the flash did not take it)
@@ -1717,7 +1804,7 @@ restart)
 clear)
 	# «Втрачено» (camera_lost.py): the camera forgets every station and its cloud pass too
 	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX" "$KICK" "$PEERS" "$PASS" "$PEER_STATE" "$REMOVED_STATE" "$PEER_RX"
-	rm -f "$BOX" "$WORD" "$RENEW" "$PENDING" "$PREV.conf" "$PREV.peers" "$PREV.keys" "$FLYING" "$CLOSED"
+	rm -f "$BOX" "$WORD" "$RENEW" "$BOUND" "$PENDING" "$PREV.conf" "$PREV.peers" "$PREV.keys" "$FLYING" "$CLOSED"
 	rm -f "$ST" "$STP" "$NEAR" "$LOOK" "$LOOK_ANS" "$LOOK_ASK" "$LOOKING" "$LETTERS".* "$WHERE".* "$FLOWN" "$FLY_FAIL"
 	ip link del dev "$DEV" 2>/dev/null
 	true
