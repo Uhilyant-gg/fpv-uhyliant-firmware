@@ -287,6 +287,7 @@ class UhwgTest(unittest.TestCase):
 
     def test_hub_moved_is_found_through_the_rendezvous(self):
         # The hub PC went from home to Starlink: wg.conf knows only the old address.
+        self.date_still()  # the handshake and the look at it fall into one second, always
         self.meet.records[HUB_ID] = {"v": 1, "port": 51847, "v6": ["2001:db8::7"], "lan": ["192.168.8.20"]}
         (self.root / "hub_at").write_text("203.0.113.5:51847\n")
         self.run_uhwg("set", stdin=self.config())
@@ -860,6 +861,12 @@ class UhwgTest(unittest.TestCase):
             self.assertEqual(self.run_uhwg(*args, stdin=stdin, clock=100).returncode, 4, args)
         self.assertEqual([(self.root / "etc/uhyliant" / n).read_text() for n in names], before)
         self.assertEqual(set(self.peers_now()), {ST1})
+
+    def date_still(self, at=1_800_000_000):
+        """The camera's wall clock stands still: «how long ago» is exact, whatever second the test runs in."""
+        path = self.bin / "date"
+        path.write_text(f'#!/bin/sh\n[ "$1" = +%s ] && echo {at} || exec {shutil.which("date")} "$@"\n', newline="\n")
+        path.chmod(0o755)
 
     def date_ahead(self, seconds):
         """The camera's wall clock jumps (the station or NTP set it)."""
