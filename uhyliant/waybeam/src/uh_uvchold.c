@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #define UH_UVCHOLD_LOOK_MS 2000
@@ -52,6 +53,7 @@ static void let_go(const char *why)
 	if (g_kept < 0)
 		return;
 	fprintf(stderr, "uhuvchold: %s let go (%s)\n", g_key, why);
+	syslog(LOG_NOTICE, "%s let go (%s)", g_key, why); /* started in the background: logread is where it is read */
 	close(g_kept);
 	g_kept = -1;
 	g_key[0] = '\0';
@@ -126,6 +128,7 @@ static void serve(int c)
 		fd = -1;
 		snprintf(g_key, sizeof(g_key), "%s", text + 1);
 		fprintf(stderr, "uhuvchold: keeping %s\n", g_key);
+		syslog(LOG_NOTICE, "keeping %s", g_key);
 		answer(c, "k", -1);
 		break;
 	case 'G':
@@ -168,6 +171,7 @@ static int keep(const char *path)
 		return 1;
 	}
 	(void)signal(SIGPIPE, SIG_IGN);
+	openlog("uhuvchold", 0, LOG_DAEMON);
 	for (;;) {
 		struct pollfd p = {s, POLLIN, 0};
 		int r = poll(&p, 1, UH_UVCHOLD_LOOK_MS);

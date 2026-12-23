@@ -75,6 +75,7 @@ typedef struct {
 	char path[16];
 	uint32_t fourcc;      /* chosen format, 0 = none the own stream takes */
 	uint32_t w, h, stride, fps;
+	uint32_t ask_w, ask_h, ask_fps; /* the picture asked of the device (it may give another): usb_key */
 	uint32_t image_h;     /* a thermal core's picture rows (its temperature rows under them are not sent) */
 	int kind;             /* UH_USB_GRABBER / THERMAL / CAMERA */
 	int crop_bands;       /* an analogue grabber: its black bands are cut off */
@@ -359,7 +360,8 @@ static void usb_ids(int n, uint16_t *vid, uint16_t *pid)
 
 /* Something is plugged in and does not answer (no /dev/video, or -71 to all we ask): 1 = uhusb is at it or waits for
  * «not armed», 2 = uhusb tried all that reaches a device over the wires and gave up: only the device's own power, off
- * and on, helps (one with its own supply, like the owner's thermal camera on its BEC, is not restarted by our plug). */
+ * and on, helps (one with its own supply, like the owner's thermal camera on its BEC, is not restarted by our plug);
+ * armed: 3 = uhusb resets the device's own port now and then, 4 = it did that a few times and goes on once a minute. */
 static int usb_stuck(void)
 {
 	char line[32] = "";
@@ -371,6 +373,10 @@ static int usb_stuck(void)
 	fclose(f);
 	if (!strncmp(line, "state=power", 11))
 		return 2;
+	if (!strncmp(line, "state=air", 9))
+		return 3;
+	if (!strncmp(line, "state=later", 11))
+		return 4;
 	return !strncmp(line, "state=stuck", 11) || !strncmp(line, "state=waiting", 13);
 }
 
@@ -580,11 +586,13 @@ static uint32_t usb_fps_now(int fd)
 	return 0;
 }
 
-/* What a kept stream is, for the process that takes it over. */
+/* What a kept stream is, for the process that takes it over: the device, the picture the driver gave, and the
+ * picture that was asked for (the next process takes the stream only if it would ask for the same). */
 static void usb_key(const Usb *u, int node, char *key, size_t size)
 {
-	snprintf(key, size, "id=%s node=%d fourcc=%u w=%u h=%u bufs=%d", u->id[0] ? u->id : "-", node, (unsigned)u->fourcc,
-		(unsigned)u->w, (unsigned)u->h, u->nbufs);
+	snprintf(key, size, "id=%s node=%d fourcc=%u w=%u h=%u bufs=%d ask=%ux%u@%u", u->id[0] ? u->id : "-", node,
+		(unsigned)u->fourcc, (unsigned)u->w, (unsigned)u->h, u->nbufs, (unsigned)u->ask_w, (unsigned)u->ask_h,
+		(unsigned)u->ask_fps);
 }
 
 /* The stream the last video service left with uhuvchold (kfd, key): taken as it is when it is this device (node n,
@@ -594,14 +602,17 @@ static int usb_adopt(Usb *u, int kfd, const char *key, int n, const UhUsbChoice 
 {
 	char id[sizeof(u->id)] = "";
 	int node = -1, bufs = 0;
-	unsigned fourcc = 0, w = 0, h = 0;
+	unsigned fourcc = 0, w = 0, h = 0, aw = 0, ah = 0, afps = 0;
 	struct v4l2_format fmt;
 
-	if (sscanf(key, "id=%9s node=%d fourcc=%u w=%u h=%u bufs=%d", id, &node, &fourcc, &w, &h, &bufs) != 6)
+	if (sscanf(key, "id=%9s node=%d fourcc=%u w=%u h=%u bufs=%d ask=%ux%u@%u", id, &node, &fourcc, &w, &h, &bufs, &aw,
+		    &ah, &afps) != 9)
 		return 0;
 	if (node != n || strcmp(id, u->id[0] ? u->id : "-") || !c->supported || fourcc != c->fourcc || bufs < 2 ||
 	    bufs > UH_PIP_BUFS)
 		return 0;
+	if (aw != c->w || ah != c->h || afps != usb_want_fps(c->fps))
+		return 0; /* another size or rate is wanted now than the one it was started for */
 	memset(&fmt, 0, sizeof(fmt));
 	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	if (xioctl(kfd, VIDIOC_G_FMT, &fmt) != 0 || fmt.fmt.pix.width != w || fmt.fmt.pix.height != h ||
@@ -632,6 +643,9 @@ static int usb_adopt(Usb *u, int kfd, const char *key, int n, const UhUsbChoice 
 		b.index = (uint32_t)i;
 		(void)xioctl(kfd, VIDIOC_QBUF, &b); /* (one in the driver's hands already says so: fine) */
 	}
+	u->ask_w = aw;
+	u->ask_h = ah;
+	u->ask_fps = afps;
 	u->fd = kfd;
 	u->streaming = u->kept = 1;
 	u->idle = 0;
@@ -696,13 +710,16 @@ static int usb_find(Usb *u, const char *want_id, int again, int kfd, const char 
 		fmt.fmt.pix.height = c.h;
 		fmt.fmt.pix.pixelformat = c.fourcc;
 		fmt.fmt.pix.field = V4L2_FIELD_ANY;
+		u->ask_w = c.w;
+		u->ask_h = c.h;
+		u->ask_fps = usb_want_fps(c.fps);
 		if (xioctl(u->fd, VIDIOC_S_FMT, &fmt) != 0) {
 			u->err = errno;
 		} else if (usb_format_taken(u, &c, &fmt)) {
 			memset(&parm, 0, sizeof(parm));
 			parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			parm.parm.capture.timeperframe.numerator = 1;
-			parm.parm.capture.timeperframe.denominator = usb_want_fps(c.fps);
+			parm.parm.capture.timeperframe.denominator = u->ask_fps;
 			(void)xioctl(u->fd, VIDIOC_S_PARM, &parm);
 			fps = usb_fps_now(u->fd);
 		}
@@ -930,10 +947,12 @@ static void *worker(void *arg)
 			set_stream_error("");
 			mjpg_stop(&mj); /* its broken pictures, its budget: not the next one's */
 		}
-		if (u.fd < 0 && now >= next_scan && now < given_up && !strcmp(used_for, set.dev) && usb_stuck() == 2) {
-			/* given up: the device is left in peace (uhusb sees it come anew and takes its word back at once) */
+		int word = u.fd < 0 && now >= next_scan && now < given_up && !strcmp(used_for, set.dev) ? usb_stuck() : 0;
+		if (word == 2 || word == 4) {
+			/* given up, or only once a minute by now: the device is left in peace (uhusb sees it come anew and takes
+			 * its word back at once) */
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
-			stuck = 2;
+			stuck = word;
 		} else if (u.fd < 0 && now >= next_scan) {
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
 			snprintf(used_for, sizeof(used_for), "%s", set.dev);
@@ -953,7 +972,7 @@ static void *worker(void *arg)
 			}
 			chosen_there = set.dev[0] && usb_there(set.dev);
 			stuck = (u.fd < 0 || silent || u.refused) ? usb_stuck() : 0;
-			given_up = stuck == 2 ? now + UH_PIP_GIVEN_UP_US : 0;
+			given_up = stuck == 2 || stuck == 4 ? now + UH_PIP_GIVEN_UP_US : 0;
 			if (u.fd >= 0 && u.refused && usb_no_answer(u.err) && ++dead == UH_PIP_DEAD_TIMES) {
 				fprintf(stderr, "[uh_pip] %s is on the bus and does not answer (%s)\n", u.id, strerror(u.err));
 				dead_note(u.id);
@@ -1042,7 +1061,8 @@ static void *worker(void *arg)
 				usb_idle(&u, now);
 			if (mj.dec || mj.niced)
 				mjpg_stop(&mj);
-			const char *deaf = stuck == 2 ? "usb-power" : "usb-stuck";
+			static const char *const DEAF[5] = {"", "usb-stuck", "usb-power", "usb-air", "usb-later"};
+			const char *deaf = DEAF[stuck > 0 && stuck < 5 ? stuck : 1];
 			set_error(silent || u.refused ? (stuck ? deaf : "usb-stream")
 				: (u.fd < 0 ? (stuck ? deaf : "no-usb") : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
 			usleep(200000);
