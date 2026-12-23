@@ -238,7 +238,8 @@ class UhwbwatchTest(unittest.TestCase):
             self.tick()
 
     def planned(self):
-        return [c for c in self.calls() if c.startswith(("uhplanned", "reboot"))]
+        # without the forced «reboot -f» 90 s later: the stand-in for sleep does not wait
+        return [c for c in self.calls() if c.startswith(("uhplanned", "reboot")) and c != "reboot -f"]
 
     def test_no_start_for_3_min_on_the_ground_restarts_the_camera_once_with_the_reason(self):
         self.sick(1000, 170)
