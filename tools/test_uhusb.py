@@ -78,6 +78,7 @@ class Usb(unittest.TestCase):
             UHU_UPTIME=(self.root / "uptime").as_posix(),
             UHU_STATE=(self.root / "uhusb").as_posix(),
             UHU_SLEEP="uhu-sleep",
+            UH_LIB=(OVERLAY / "usr/share/uhyliant/uh.sh").as_posix(),
         )
         done = subprocess.run(["sh", script.as_posix(), *args], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -136,7 +137,7 @@ class Usb(unittest.TestCase):
     def test_every_station_must_agree(self):
         (self.root / "uptime").write_text("200.5 50.1\n")
         self.station(0, at=195)
-        for armed, at in ((1, 195), (1, 120), ("u", 195)):
+        for armed, at in ((1, 195), (1, 145), ("u", 195)):
             self.station(armed, at, "uh_station.0123abcd")
             self.tick(2)
             self.assertEqual(self.resets(), 0, (armed, at))

@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
 
+os.environ["UH_LIB"] = str(Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/share/uhyliant/uh.sh")
 STANDINS = {
     "sleep": 'echo "sleep $*" >>"$UHT/calls"\n',
     "sync": 'echo sync >>"$UHT/calls"\n',
@@ -77,6 +78,16 @@ class LastLog(unittest.TestCase):
         calls = self.run_it("25.40", loops=1)
         self.assertEqual(calls.count("sync"), 1)
         self.assertIn("up=500 temp=700", (self.root / "flash/lastlog.txt").read_text())
+
+    def test_no_key_print_reaches_the_flash(self):
+        (self.root / "log").write_text(
+            "dropbear: Pubkey auth succeeded for root with ssh-ed25519 key SHA256:AbCdEf from 203.0.113.77:51000\n"
+        )
+        self.run_it("25.40", loops=1)
+        copy = (self.root / "flash/lastlog.txt").read_text()
+        self.assertIn("Pubkey auth succeeded", copy)
+        self.assertNotIn("AbCdEf", copy)
+        self.assertNotIn("203.0.113", copy)
 
     def test_without_an_agent_there_is_no_tape_line(self):
         self.run_it("25.40", loops=1)

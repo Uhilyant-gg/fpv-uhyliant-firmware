@@ -1,0 +1,34 @@
+#!/bin/sh
+# FPV Uhyliant: the camera's clock from the internet once a boot, in the background: nothing ever waits for it.
+# OpenIPC's DHCP script asked NTP itself and held the boot up to 10 s (the network, SSH, the video) in a network without
+# internet (audit 2.1.48, W2): post-build.sh takes that line out, the hook default.script.d/uhwg starts this instead.
+# The time is still needed: after a power cut the clock is up to an hour behind (fake-hwclock), and a WireGuard hub
+# drops a handshake older than the last one it saw, so a camera far away would stay without its tunnel; the rendezvous'
+# certificate is checked by date too. The station sets the clock as well, but only once it can log in.
+#
+#   uhtime start    ask in the background (a new address on the cable)
+#   uhtime run      the asking itself
+RUN=${UHTM_RUN:-/tmp}
+DONE=$RUN/uhtime.ok
+
+case "$1" in
+start)
+	[ -e "$DONE" ] || start-stop-daemon -S -b -q -m -p "$RUN/uhtime.pid" -x /bin/sh -- /usr/bin/uhtime run
+	;;
+run)
+	[ -e "$DONE" ] && exit 0
+	wait=${UHTM_WAIT:-5}
+	# timeout -k: a name server that never answers holds ntpd for ever otherwise
+	until timeout -k 2 10 ntpd -q -N -n >/dev/null 2>&1; do
+		sleep $wait
+		wait=$((wait * 2))
+		[ $wait -gt 20 ] && wait=20
+	done
+	: >"$DONE"
+	logger -t uhtime "the clock is set from the internet"
+	;;
+*)
+	echo "Usage: $0 start|run" >&2
+	exit 2
+	;;
+esac

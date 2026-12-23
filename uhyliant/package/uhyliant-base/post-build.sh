@@ -4,12 +4,18 @@
 set -eu
 T=$1
 chmod 600 "$T/etc/shadow"
-chmod 755 "$T/etc/init.d/S00uhfc" "$T/etc/init.d/S94uhfc" "$T/etc/init.d/S01uhforget" "$T/etc/init.d/S02uhfirstboot" "$T/etc/init.d/S50dropbear" \
-	"$T/etc/init.d/S99uhguard" "$T/etc/init.d/S42uhwg" "$T/etc/init.d/S60uhuvc" "$T/etc/init.d/S03uhlastboot" "$T/etc/init.d/S04uhipv6" "$T/usr/bin/uhlastlog" "$T/usr/bin/uhguard" "$T/usr/bin/uhplanned" "$T/usr/bin/uhkeys" "$T/usr/bin/uhwg" "$T/usr/bin/uhircut" \
-	"$T/etc/init.d/S38uhmac" "$T/usr/bin/uhmac" "$T/etc/init.d/S41uhnetwatch" "$T/usr/bin/uhnetwatch" \
-	"$T/etc/init.d/S96uhwbwatch" "$T/usr/bin/uhwbwatch" "$T/etc/init.d/S97uhagent" "$T/etc/init.d/S51uhssh" "$T/usr/bin/uhssh" \
-	"$T/usr/share/udhcpc/default.script.d/uhwg"
-# No NTP (the station sets the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
+# Every script of ours, by its name (uh…), and our own SSH start.
+chmod 755 "$T"/etc/init.d/S??uh* "$T/etc/init.d/S50dropbear" "$T"/usr/bin/uh* "$T"/usr/share/udhcpc/default.script.d/uh*
+# The boot never waits for internet time (audit 2.1.48, W2): OpenIPC's DHCP script asks NTP before it lets the network,
+# SSH and the video start, up to 10 s without internet. uhtime asks in the background instead. Exactly this line, or the
+# build stops: a changed script must be looked at.
+grep -q '^[[:space:]]*timeout -k 2 10 ntpd -q -N -n$' "$T/usr/share/udhcpc/default.script"
+sed -i '/^[[:space:]]*timeout -k 2 10 ntpd -q -N -n$/d' "$T/usr/share/udhcpc/default.script"
+# Waybeam's log is appended to, so uhwbwatch can cut it while it is written (W15: /tmp is RAM).
+grep -qF '"$DAEMON_PATH" > "$LOG_PATH" 2>&1 &' "$T/etc/init.d/S95waybeam"
+sed -i 's|"$DAEMON_PATH" > "$LOG_PATH" 2>&1 &|: >"$LOG_PATH"; "$DAEMON_PATH" >>"$LOG_PATH" 2>\&1 \&|' "$T/etc/init.d/S95waybeam"
+grep -qF '>>"$LOG_PATH" 2>&1 &' "$T/etc/init.d/S95waybeam"
+# No NTP service (uhtime and the station set the clock), no first-login claim (there is no password to claim), no Majestic leftovers.
 rm -f "$T/etc/init.d/S49ntpd" "$T/usr/sbin/openipc-claim"
 # OpenIPC's own WireGuard start (wg_privkey etc. in the environment) is not ours: uhwg + S42uhwg replace it.
 rm -f "$T/etc/init.d/S98wireguard" "$T/usr/sbin/wireguard" "$T/etc/wireguard.conf"

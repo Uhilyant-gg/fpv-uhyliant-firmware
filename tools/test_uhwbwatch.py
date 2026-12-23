@@ -11,9 +11,14 @@ from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
 
+os.environ["UH_LIB"] = str(Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/share/uhyliant/uh.sh")
 # Stand-ins: each records its call in $UHT/calls and answers from files under $UHT.
 STANDINS = {
     "logger": 'echo "logger $*" >>"$UHT/calls"\n',
+    "uhplanned": 'echo "uhplanned $*" >>"$UHT/calls"\n',
+    "reboot": 'echo "reboot $*" >>"$UHT/calls"\n',
+    "sleep": "exit 0\n",
+    "sync": "exit 0\n",
     "pidof": 'for n in "$@"; do [ -f "$UHT/run_$n" ] && { echo 1; exit 0; }; done\nexit 1\n',
     "S95waybeam": 'echo "start $*" >>"$UHT/calls"\n[ -f "$UHT/starts_ok" ] && : >"$UHT/run_waybeam"\nexit 0\n',
 }
@@ -24,7 +29,7 @@ class UhwbwatchTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="uhwb-"))
         self.addCleanup(shutil.rmtree, self.root, True)
-        for sub in ("bin", "run"):
+        for sub in ("bin", "run", "etc"):
             (self.root / sub).mkdir()
         for name, text in STANDINS.items():
             path = self.root / "bin" / name
@@ -71,6 +76,7 @@ class UhwbwatchTest(unittest.TestCase):
             UHT=str(self.root),
             PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
             UHWB_RUN=str(self.root / "run"),
+            UHWB_DIR=str(self.root / "etc"),
             UHWB_INIT=str(self.root / "bin/S95waybeam"),
             UHWB_LOG=str(self.root / "waybeam.log"),
             UHWB_UPTIME=str(self.root / "uptime"),
@@ -208,7 +214,7 @@ class UhwbwatchTest(unittest.TestCase):
         self.tick(7)
         self.assertEqual(self.starts(), [])
 
-    def test_nothing_during_an_update_or_by_hand(self):
+    def test_no_frames_nothing_during_an_update_or_by_hand(self):
         self.running()
         self.venc("0.00")
         self.tick(30)
@@ -219,6 +225,93 @@ class UhwbwatchTest(unittest.TestCase):
         (self.root / "run/uhwbwatch.off").touch()
         self.tick(60)
         self.assertEqual(self.starts(), [])
+
+    # --- the video service cannot start at all: one planned restart of the camera ---
+
+    def sick(self, start, seconds, armed=0, note="uh_station", fresh=True):
+        """No video for so many seconds, a look every 5 s of the camera's clock."""
+        for now in range(start, start + seconds, 5):
+            self.uptime(now)
+            if armed is not None:
+                at = now - 3 if fresh else start - 500
+                (self.root / "run" / note).write_text(f"at={at}\narmed={armed}\nstation=x\n")
+            self.tick()
+
+    def planned(self):
+        # without the forced «reboot -f» 90 s later: the stand-in for sleep does not wait
+        return [c for c in self.calls() if c.startswith(("uhplanned", "reboot")) and c != "reboot -f"]
+
+    def test_no_start_for_3_min_on_the_ground_restarts_the_camera_once_with_the_reason(self):
+        self.sick(1000, 170)
+        self.assertEqual(self.planned(), [])
+        self.sick(1170, 300)
+        planned = self.planned()
+        self.assertTrue(planned[0].startswith("uhplanned video "), planned)
+        self.assertEqual(planned[1], "reboot ")
+        self.assertEqual(len([c for c in planned if c.startswith("uhplanned")]), 1)
+        self.assertIn("waybeam.log: Segmentation fault", "\n".join(self.calls()))
+
+    def test_a_running_encoder_without_frames_counts_too(self):
+        self.running()
+        self.venc("0.00")
+        self.sick(1000, 400)
+        self.assertEqual(len(self.planned()), 2)
+
+    def test_a_service_that_dies_again_and_again_counts_too(self):
+        for now in range(1000, 1300, 5):
+            self.running(on=now % 10 == 0)
+            self.sick(now, 5)
+        self.assertGreaterEqual(len(self.planned()), 2)
+
+    def test_never_unless_the_ground_is_known(self):
+        self.sick(1000, 400, armed=None)
+        self.sick(2000, 400, armed="u")
+        self.sick(3000, 400, armed=1)
+        self.sick(4000, 400, armed=0, fresh=False)
+        self.assertEqual(self.planned(), [])
+        (self.root / "run/uh_station.0a1b2c3d").write_text("at=9000\narmed=0\n")
+        for now in range(5000, 5400, 5):  # another station does not know: not either
+            (self.root / "run/uh_station.0a1b2c3d").write_text(f"at={now}\narmed=u\n")
+            self.sick(now, 5)
+        self.assertEqual(self.planned(), [])
+
+    def test_at_most_one_an_hour(self):
+        self.sick(1000, 400)
+        self.assertEqual(len(self.planned()), 2)
+        (self.root / "calls").unlink()
+        for old in (self.root / "run").iterdir():
+            old.unlink()  # the next boot
+        self.sick(60, 600)
+        self.assertEqual(self.planned(), [], "it did not help: not again and again")
+        self.sick(3600, 30)
+        self.assertEqual(len(self.planned()), 2)
+
+    def test_no_room_to_note_it_means_no_restart(self):
+        (self.root / "etc/video.restart.new").symlink_to("/dev/full")
+        for now in range(1000, 1400, 5):
+            (self.root / "etc/video.restart.new").unlink(missing_ok=True)
+            (self.root / "etc/video.restart.new").symlink_to("/dev/full")
+            self.sick(now, 5)
+        self.assertEqual(self.planned(), [], "else it could restart for ever")
+
+    def test_a_flowing_video_is_no_reason(self):
+        self.running()
+        self.venc("30.00")
+        self.sick(1000, 500)
+        self.venc(None)  # the frames cannot be read: no judgement
+        self.sick(1500, 500)
+        self.assertEqual(self.planned(), [])
+
+    def test_the_log_of_the_video_service_does_not_grow_for_ever(self):
+        """Audit 2.1.48 W15: /tmp is RAM."""
+        self.running()
+        self.venc("30.00")
+        log = self.root / "waybeam.log"
+        log.write_text("noise\n" * 60000 + "the last line\n")
+        self.tick(61)
+        self.assertLess(log.stat().st_size, 1000)
+        self.assertTrue((self.root / "waybeam.log.old").read_text().endswith("the last line\n"))
+        self.assertLess((self.root / "waybeam.log.old").stat().st_size, 70000)
 
     def test_never_in_a_hurry_the_restarts_slow_down(self):
         self.running()

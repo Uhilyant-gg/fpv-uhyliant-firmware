@@ -4,6 +4,11 @@ OPENIPC_COMMIT=c81d41a02cc1e283145de7564f79d7d68de49bea
 LINUX_COMMIT=3f8eedef66f26c517cf5e3355475aa2ccde8709c
 TOOLCHAIN_URL=https://github.com/OpenIPC/firmware/releases/download/toolchain/toolchain.sigmastar-infinity6e.tgz
 TOOLCHAIN_SHA256=0588f40ee8fb193a096b0875b34834c19e72340d9b94bc1a49c1417ef7d73839
+# OpenIPC takes these three from the newest commit of the day (_VERSION = HEAD): pinned here (audit 2.1.48, W16: the
+# same tag built twice could carry two different sensor drivers).
+IPCTOOL_COMMIT=9acf8bc4ed2a344208f78f7d2498732b5a963525
+SENSORS_COMMIT=df745d404ea9f64a93534695406c151d91e66275
+YAML_CLI_COMMIT=dbde3bdd957e8232ecadfe87e7f6e06d09d65224
 # The camera agent: the station's own build (its tools/build_agent.py) at this commit, byte for byte, and its md5
 # (tools/sync_agent.py writes both; CI builds it again and compares).
 STATION_REPO=Uhilyant-gg/fpv-uhyliant-updates
