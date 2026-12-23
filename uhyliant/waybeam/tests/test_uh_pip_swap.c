@@ -41,6 +41,7 @@ static int fake_access(const char *path, int mode);
 #define access(p, m) fake_access(p, m)
 #define setpriority(a, b, c) 0
 #define UH_PIP_CONF "/tmp/uhpip-swap-test.conf"
+#define UH_PIP_USB_STATE "/tmp/uhpip-swap-test.usb"
 #include "../src/uh_pip.c"
 #undef open
 #undef close
@@ -237,12 +238,13 @@ static FILE *fake_fopen(const char *path, const char *mode)
 {
 	int n;
 	char what[16] = "";
-	(void)mode;
 	if (sscanf(path, "/sys/class/video4linux/video%d/device/../%15s", &n, what) == 2)
 		return n >= 0 && n < 8 && g_node[n] ? text("%04x\n", !strcmp(what, "idVendor") ? g_node[n]->vid : g_node[n]->pid)
 			: NULL;
 	if (!strcmp(path, "/proc/stat")) /* the rest of the camera takes 40 % */
 		return text("cpu  %llu 0 0 %llu 0 0 0 0\n", (unsigned long long)(T / MS * 4 / 10), (unsigned long long)(T / MS * 6 / 10));
+	if (!strcmp(path, UH_PIP_USB_STATE))
+		return (fopen)(path, mode);
 	return strstr(path, "TEMP_R") ? text("Temperature 60\n") : NULL;
 }
 
@@ -590,6 +592,18 @@ static void none_there(void)
 	CHECK(!strstr(g_json, "mjpg"), "%s", g_json);
 }
 
+static void port_says(const char *text)
+{
+	FILE *f = (fopen)(UH_PIP_USB_STATE, "w");
+	if (f) {
+		(void)fputs(text, f);
+		(void)fclose(f);
+	}
+}
+static void port_stuck(void) { port_says("state=stuck\ntries=1\n"); }
+static void port_ok(void) { port_says("state=ok\ntries=1\n"); }
+static void stuck_told(void) { CHECK(!E.open && says("\"error\":\"usb-stuck\""), "%s", g_json); }
+
 static void run(const char *name, const Event *ev, int n)
 {
 	g_name = name;
@@ -714,6 +728,8 @@ int main(void)
 		{AT(61), card_again}, {AT(62), end});
 	RUN("the encoder refused the other device", {AT(0), encoder_refuses_card}, {AT(0), card_in}, {AT(0), stream_on},
 		{AT(4), encoder_said_no}, {AT(5), card_out}, {AT(6), core_in}, {AT(10), core_shows}, {AT(11), end});
+	RUN("a camera that does not answer after a restart", {AT(0), port_stuck}, {AT(0), stream_on}, {AT(5), stuck_told},
+		{AT(6), port_ok}, {AT(6), core_in}, {AT(10), core_shows}, {AT(11), core_out}, {AT(16), none_there}, {AT(17), end});
 	core.broken = 1;
 	RUN("broken pictures, another MJPG camera", {AT(0), core_in}, {AT(0), stream_on}, {AT(12), broken_told},
 		{AT(13), core_out}, {AT(13), other_in_0}, {AT(17), other_shows}, {AT(18), end});
@@ -722,6 +738,7 @@ int main(void)
 		free(ycc[i]);
 	free(g_jpg);
 	(void)remove(UH_PIP_CONF);
+	(void)remove(UH_PIP_USB_STATE);
 	if (g_failed) {
 		printf("uh_pip swap: %d failed\n", g_failed);
 		return 1;

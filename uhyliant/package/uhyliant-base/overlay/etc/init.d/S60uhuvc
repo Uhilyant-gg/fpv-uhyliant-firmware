@@ -1,11 +1,24 @@
 #!/bin/sh
 # FPV Uhyliant: USB cameras (UVC, incl. analog through a UVC capture card) for the picture-in-picture. The driver is
 # modules on the rootfs (the kernel partition is nearly full); Waybeam (S95) finds the camera by itself.
+# Before a restart (Waybeam is stopped already) the USB camera is let go: its plug keeps the power, and one left in the
+# middle of its work did not answer the next start (bench 2.1.48 bug 2). At most 3 s, whatever the bus does.
 case "$1" in
 start)
 	modprobe uvcvideo 2>/dev/null || echo "S60uhuvc: no USB camera driver" >&2
+	start-stop-daemon -S -b -q -x /usr/bin/uhusb
 	;;
-stop | restart | reload) ;;
+stop)
+	killall uhusb 2>/dev/null
+	sh "$(dirname "$0")/../../usr/bin/uhusb" off >/dev/null 2>&1 &
+	off=$!
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+		kill -0 $off 2>/dev/null || break
+		usleep 200000 2>/dev/null || sleep 0.2
+	done
+	exit 0
+	;;
+restart | reload) ;;
 *)
 	echo "Usage: $0 {start|stop}"
 	exit 1

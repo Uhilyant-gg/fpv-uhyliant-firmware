@@ -350,16 +350,25 @@ static void test_gov(void)
 	CHECK(g.fps < 25 && g.why == UH_MJPEG_CPU, "two seconds later: %u", g.fps);
 	fly(&g, 6, 9, 70, 70, 25); /* …15 % left = 16 */
 	CHECK(g.fps >= 14 && g.fps <= 17 && g.why == UH_MJPEG_CPU, "fewer pictures: %u", g.fps);
-	fly(&g, 4, 9, 83, 70, 25); /* nothing left */
+	/* bench 2.1.48 bug 3: one busy second (96 %) stopped the thermal camera for 15 s, three times in ten minutes */
+	fly(&g, 1, 9, 96, 70, 25);
+	CHECK(g.fps >= UH_MJPEG_FPS_MIN, "one busy second is no pause: %u", g.fps);
+	fly(&g, 8, 9, 60, 70, 25);
+	CHECK(g.fps >= 14, "and forgotten in seconds: %u", g.fps);
+	fly(&g, 3, 9, 88, 70, 25); /* nothing left: the least first… */
+	CHECK(g.fps == UH_MJPEG_FPS_MIN && g.why == UH_MJPEG_CPU, "the least first: %u", g.fps);
+	fly(&g, 6, 9, 88, 70, 25);
 	CHECK(g.fps == 0 && g.why == UH_MJPEG_CPU, "then a pause: %u", g.fps);
-	fly(&g, 5, 9, 60, 70, 25);
+	fly(&g, 1, 9, 60, 70, 25);
 	CHECK(g.fps == 0, "not back at the first quiet second");
+	fly(&g, 7, 9, 60, 70, 25);
+	CHECK(g.fps >= UH_MJPEG_FPS_MIN, "back in seconds: %u", g.fps);
 	fly(&g, 60, 9, 60, 70, 25);
 	CHECK(g.fps == 25, "back by itself: %u", g.fps);
-	fly(&g, 1, 9, 96, 70, 25); /* a full core: how much over is not seen while pictures are decoded in it… */
-	CHECK(g.fps <= 8, "a full core: %u", g.fps);
-	fly(&g, 1, 9, 96, 70, 25); /* …the next second it is */
-	CHECK(g.fps == 0, "a full core, the second after: %u", g.fps);
+	fly(&g, 2, 9, 96, 70, 25); /* a full core: the main video gets all but the least at once */
+	CHECK(g.fps == UH_MJPEG_FPS_MIN, "a full core: %u", g.fps);
+	fly(&g, UH_MJPEG_OVER_S, 9, 96, 70, 25);
+	CHECK(g.fps == 0, "a core full for long: %u", g.fps);
 	/* a cheaper picture (a small thermal core) on a busy camera: all its frames */
 	uh_mjpeg_gov_start(&g);
 	fly(&g, 20, 3, 72, 70, 25);

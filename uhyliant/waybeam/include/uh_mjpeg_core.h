@@ -56,7 +56,10 @@ int uh_mjpeg_decode(UhMjpeg *m, const uint8_t *jpg, size_t len, uint32_t w, uint
  * really free. */
 #define UH_MJPEG_BUSY_MAX 85  /* %: the whole core with camera 2 on it; the rest is the main video's peaks */
 #define UH_MJPEG_FPS_START 10 /* the first second, before a picture's cost is known */
-#define UH_MJPEG_FPS_MIN 5    /* fewer = a pause: nobody flies by that */
+#define UH_MJPEG_FPS_MIN 5    /* fewer = a pause: nobody flies by that… */
+#define UH_MJPEG_OVER_S 5     /* …but only after so many seconds without room even for these; the decoding thread is
+                               * niced, so the main video has the core first anyway */
+#define UH_MJPEG_BACK_S 4     /* seconds with room again before a pause ends */
 /* The chip's temperature, °C: camera 2 gives way before the main video is eased (the agent: from 87 °C). */
 #define UH_MJPEG_WARM_C 86
 #define UH_MJPEG_WARM_FPS 15
@@ -75,6 +78,8 @@ typedef struct {
 	int heat;      /* 0…3 */
 	int good;      /* seconds in a row with room for more */
 	int wait;      /* …how many are needed before the next step up */
+	int over;      /* seconds in a row without room even for UH_MJPEG_FPS_MIN */
+	int full;      /* the core was full at the last look too */
 } UhMjpegGov;
 
 typedef struct {

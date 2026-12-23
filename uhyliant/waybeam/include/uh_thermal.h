@@ -26,6 +26,7 @@
 #define UH_THERMAL_KBPS_DEFAULT 400 /* before the first uh_thermal_quality */
 #define UH_THERMAL_KBPS_MIN 64    /* Waybeam's floor on our image (uh_venc_floor.h) */
 #define UH_THERMAL_GOP_S 1
+#define UH_THERMAL_RATE_GAP_S 5
 
 /* The video's output (state->output) the stream rides on; NULL before the output goes (pipeline stop). */
 void uh_thermal_set_output(const void *video_output, uint16_t max_payload);
