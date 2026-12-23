@@ -44,6 +44,9 @@ static int fake_access(const char *path, int mode);
 #define UH_PIP_CONF "/tmp/uhpip-swap-test.conf"
 #define UH_PIP_USB_STATE "/tmp/uhpip-swap-test.usb"
 #define UH_PIP_DEAD_NOTE "/tmp/uhpip-swap-test.dead"
+#define UH_PIP_QUIET_NOTE "/tmp/uhpip-swap-test.quiet"
+#define UH_PIP_GROUND "/tmp/uhpip-swap-test.ground"
+#define UH_PIP_FRAGILE "/tmp/uhpip-swap-test.fragile"
 #include "../src/uh_pip.c"
 #undef open
 #undef close
@@ -135,6 +138,9 @@ typedef struct {
 	uint64_t pause_at, pause_for; /* bench 2.1.50: started, its pictures come, then none for a while, then again */
 	int paused_once;
 	unsigned pings;      /* «are you there» asked over the bus (a status question: nothing of the stream is touched) */
+	int stalls_status;   /* it refuses that question at once (a stall): alive all the same */
+	int hangs;           /* an ordinary webcam whose stream hangs: no picture until it is stopped and started again */
+	int hung;
 	unsigned stops, taken; /* streams stopped; pictures handed out */
 	int owner;           /* the open file that started the stream (g_fd[].same): its last handle closed = stopped */
 	unsigned asked;      /* how many times its format was asked for */
@@ -175,6 +181,7 @@ static void plug(Dev *d, int node)
 	d->stops = d->taken = 0;
 	d->paused_once = 0;
 	d->pings = 0;
+	d->hung = 0;
 	g_node[node] = d;
 }
 
@@ -339,6 +346,9 @@ static FILE *text(const char *fmt, ...)
 	return fmemopen(b, strlen(b), "r");
 }
 
+static int g_on_ground;       /* uhusb is there and a station says «not armed» */
+static unsigned g_ground_asked;
+
 static FILE *fake_fopen(const char *path, const char *mode)
 {
 	int n;
@@ -352,7 +362,16 @@ static FILE *fake_fopen(const char *path, const char *mode)
 	}
 	if (!strcmp(path, "/proc/stat")) /* the rest of the camera takes 40 % */
 		return text("cpu  %llu 0 0 %llu 0 0 0 0\n", (unsigned long long)(T / MS * 4 / 10), (unsigned long long)(T / MS * 6 / 10));
-	if (!strcmp(path, UH_PIP_USB_STATE) || !strcmp(path, UH_PIP_DEAD_NOTE))
+	if (!strcmp(path, UH_PIP_GROUND)) { /* uhusb: asked by the note, it answers while a station says «not armed» */
+		FILE *note = g_on_ground ? (fopen)(UH_PIP_QUIET_NOTE, "r") : NULL;
+		if (!note)
+			return NULL;
+		fclose(note);
+		g_ground_asked++;
+		return text("at=%llu\n", (unsigned long long)(T / SEC));
+	}
+	if (!strcmp(path, UH_PIP_USB_STATE) || !strcmp(path, UH_PIP_DEAD_NOTE) || !strcmp(path, UH_PIP_QUIET_NOTE) ||
+	    !strcmp(path, UH_PIP_FRAGILE))
 		return (fopen)(path, mode);
 	return strstr(path, "TEMP_R") ? text("Temperature 60\n") : NULL;
 }
@@ -393,7 +412,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 		CHECK(req == USBDEVFS_CONTROL && ((struct usbdevfs_ctrltransfer *)arg)->bRequestType == 0x80 &&
 			((struct usbdevfs_ctrltransfer *)arg)->bRequest == 0, "something else than its status was asked of the device");
 		d->pings++;
-		return d->dead ? fail(ETIMEDOUT) : 2;
+		return d->dead ? fail(ETIMEDOUT) : (d->stalls_status ? fail(EPIPE) : 2);
 	}
 	switch (req) {
 	case VIDIOC_QUERYCAP: {
@@ -496,6 +515,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			d->next = d->since + d->pictures_after;
 		if (d->quiet_first && d->starts == 1)
 			d->next = UINT64_MAX;
+		d->hung = 0;
 		return 0;
 	case VIDIOC_STREAMOFF:
 		if (g_fd[fd].same != d->owner)
@@ -506,7 +526,9 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 		struct v4l2_buffer *b = arg;
 		if (g_fd[fd].same != d->owner)
 			return fail(EBUSY);
-		if (!d->streaming || T < d->next || !d->queued)
+		if (d->hangs && d->streaming && !d->hung && d->starts == 1 && T - d->since >= 6 * SEC)
+			d->hung = 1; /* 6 s after it was plugged in, until its stream is started anew */
+		if (!d->streaming || T < d->next || !d->queued || d->hung)
 			return fail(EAGAIN);
 		b->index = (uint32_t)__builtin_ctz(d->queued);
 		d->queued &= ~(1u << b->index);
@@ -563,7 +585,9 @@ static int fake_select(int nfds, fd_set *rf, struct timeval *tv)
 	called();
 	if (!d)
 		return 1; /* pulled out: the file says so at once (POLLERR) */
-	if (d->streaming && d->queued && d->next <= end) {
+	if (d->hangs && d->streaming && !d->hung && d->starts == 1 && d->next - d->since >= 6 * SEC)
+		d->hung = 1;
+	if (d->streaming && d->queued && d->next <= end && !d->hung) {
 		move_clock(d->next);
 		return 1;
 	}
@@ -652,6 +676,7 @@ void uh_usbctl_attach(int fd, const char *id, int as_it_runs)
 	g_put += !as_it_runs;
 }
 void uh_usbctl_reapply(void) {}
+void uh_usbctl_settle(void) {}
 void uh_usbctl_detach(void) {}
 unsigned uh_usbctl_changes(void) { return 0; }
 
@@ -795,6 +820,11 @@ static void run(const char *name, const Event *ev, int n)
 	core = CORE;
 	other = WEBCAM;
 	(void)remove(UH_PIP_DEAD_NOTE);
+	CHECK(!(fopen)(UH_PIP_QUIET_NOTE, "r"), "the question to uhusb outlived the video service");
+	(void)remove(UH_PIP_QUIET_NOTE);
+	(void)remove(UH_PIP_FRAGILE);
+	g_on_ground = 0;
+	g_ground_asked = 0;
 }
 
 #define AT(s) (100 * (uint64_t)SEC + (uint64_t)((s) * SEC))
@@ -966,7 +996,8 @@ static void core_never_stopped(void)
 static void quiet_calmly(void)
 {
 	quiet_told();
-	CHECK(core.starts == 1 && E.opens <= 1 && core.pings >= 2 && core.pings <= 8,
+	/* (no station says «not armed»: uhusb is asked for a quarter of a minute now and then, and nothing more is done) */
+	CHECK(core.starts == 1 && E.opens <= 1 && core.pings >= 2 && core.pings <= 12,
 		"started %u times, the encoder opened %d times, asked «are you there» %u times", core.starts, E.opens, core.pings);
 }
 static void dead_at_rest_told(void)
@@ -976,6 +1007,116 @@ static void dead_at_rest_told(void)
 }
 static void note_gone(void) { CHECK(note_says(NULL), "the note outlived the trouble"); }
 static void core_power(void) { pull(&core); plug(&core, 0); look(); }
+/* ── Review of #89 ──────────────────────────────────────────────────────────────────────────────────────────── */
+static int fragile_says(const Dev *d)
+{
+	char id[10], line[16];
+	FILE *f = (fopen)(UH_PIP_FRAGILE, "r");
+	int found = 0;
+	snprintf(id, sizeof(id), "%04x:%04x", d->vid, d->pid);
+	while (f && fscanf(f, "%15s", line) == 1)
+		found |= !strcmp(line, id);
+	if (f)
+		fclose(f);
+	return found;
+}
+static void on_ground(void) { g_on_ground = 1; }
+static void armed(void) { g_on_ground = 0; }
+/* S2: a quiet device that refuses «your status» at once is alive: uhusb is not told (its tries are resets, a power cut
+ * and restarts of the USB port, and «only its power helps» for a healthy capture card without a signal) */
+static void stall_is_alive(void)
+{
+	CHECK(other.pings >= 3, "it was asked %u times", other.pings);
+	CHECK(note_says(NULL), "a device that refuses the status question was told to uhusb as deaf");
+	CHECK(says("\"error\":\"usb-stream\""), "%s", g_json);
+	CHECK(!other.stops, "stopped %u times", other.stops);
+}
+/* S1: an ordinary webcam whose stream hangs is cured by a new start, on the ground */
+static void other_cured(void)
+{
+	CHECK(other.stops == 1 && other.starts == 2, "stopped %u times, started %u", other.stops, other.starts);
+	shows(&other, 1000);
+	CHECK(!fragile_says(&other), "a device that survived a stop is noted as one that does not");
+}
+static void other_cured_watched(void)
+{
+	other_cured();
+	CHECK(E.opens == 1, "the encoder opened %d times", E.opens); /* (it stays open over the new start) */
+}
+static void other_waited_for(void)
+{
+	CHECK(!other.stops && other.starts == 1, "its stream was stopped before half a minute (%u)", other.stops);
+	CHECK(says("\"error\":\"usb-stream\""), "%s", g_json);
+}
+static void other_not_stopped(void)
+{
+	CHECK(!other.stops && other.starts == 1, "stopped %u times, started %u", other.stops, other.starts);
+	CHECK(says("\"error\":\"usb-stream\""), "%s", g_json);
+	CHECK(!fragile_says(&other), "noted as fragile without a stop");
+}
+static void other_asked_seldom(void)
+{
+	other_not_stopped();
+	CHECK(other.pings <= 60, "asked «your status» %u times in 10 minutes", other.pings); /* (once in 14 s or so) */
+}
+/* …at most three times, with growing pauses (after 30, 60, 120 s), then only waited for */
+static void other_three_tries(void)
+{
+	CHECK(other.stops == 3 && other.starts == 4, "stopped %u times, started %u in 10 minutes", other.stops, other.starts);
+	CHECK(says("\"error\":\"usb-stream\""), "%s", g_json);
+	CHECK(E.opens <= 1, "the encoder opened %d times", E.opens);
+	CHECK(!fragile_says(&other), "it answered after each stop and is noted as one that does not survive it");
+}
+static void other_one_try(void) { CHECK(other.stops == 1, "stopped %u times by 45 s", other.stops); }
+static void other_two_tries(void) { CHECK(other.stops == 2, "stopped %u times by 110 s", other.stops); }
+static void other_replug(void) { pull(&other); plug(&other, 0); look(); }
+static void other_tried_anew(void) { CHECK(other.stops >= 1, "a replugged device got no new try"); }
+/* the owner's thermal camera: answers «your status», its picture hangs; the one stop kills it (fragile). It is noted
+ * before the stop, and after its power was cut and given back it is never stopped by this rule again */
+static void core_killed_once(void)
+{
+	CHECK(core.stops == 1 && core.dead, "stopped %u times", core.stops);
+	CHECK(fragile_says(&core), "a device that went deaf after the stop is not noted");
+	CHECK(note_says("id=32c9:2004\n"), "uhusb is not told of it");
+}
+static void core_marked_never_again(void)
+{
+	CHECK(!core.stops && core.streaming && !core.dead, "a device noted as fragile was stopped again (%u)", core.stops);
+	CHECK(fragile_says(&core), "the note was lost");
+	CHECK(says("\"error\":\"usb-stream\""), "%s", g_json);
+}
+static void core_noted_before(void)
+{
+	FILE *f = (fopen)(UH_PIP_FRAGILE, "w");
+	if (f) {
+		fputs("1234:5678\n32c9:2004\n", f);
+		fclose(f);
+	}
+}
+static void rows_from_the_real_picture(void)
+{
+	Usb u;
+	UhUsbChoice c;
+	struct v4l2_format fmt;
+	g_name = "a stream taken as it runs at another size than the one chosen now";
+	memset(&u, 0, sizeof(u));
+	memset(&c, 0, sizeof(c));
+	memset(&fmt, 0, sizeof(fmt));
+	c.kind = UH_USB_THERMAL;
+	c.supported = 1;
+	c.fourcc = V4L2_PIX_FMT_YUYV;
+	/* 640x512 would be chosen now; the kept stream runs the stacked 256x384 (192 rows of picture, 192 of data) */
+	c.w = 640, c.h = 512, c.image_h = 512;
+	fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+	fmt.fmt.pix.width = 256, fmt.fmt.pix.height = 384;
+	CHECK(usb_format_taken(&u, &c, &fmt) && u.image_h == 192, "the data rows of a stream taken as it runs are shown (%u rows)",
+		(unsigned)u.image_h);
+	/* the stacked one would be chosen now; the kept stream runs the plain 640x512 */
+	c.w = 256, c.h = 384, c.image_h = 192;
+	fmt.fmt.pix.width = 640, fmt.fmt.pix.height = 512;
+	CHECK(usb_format_taken(&u, &c, &fmt) && u.image_h == 512, "only the top strip of a stream taken as it runs is shown (%u rows)",
+		(unsigned)u.image_h);
+}
 
 int main(void)
 {
@@ -1111,6 +1252,44 @@ int main(void)
 	RUN("deaf at the hand-over with nobody watching: uhusb is told all the same, nothing is stopped; back after its power",
 		{AT(5), core_kept}, {AT(6), core_dies}, {AT(30), dead_at_rest_told}, {AT(31), asked_again}, {AT(33), dead_told},
 		{AT(34), core_power}, {AT(38), core_shows}, {AT(38), note_gone}, {AT(39), end});
+	/* Review of #89 */
+	rows_from_the_real_picture();
+	other.pictures_after = 1000 * (uint64_t)SEC;
+	other.stalls_status = 1;
+	RUN("S2: a quiet device that refuses the status question is alive", {AT(0), other_in_0}, {AT(0), stream_on},
+		{AT(100), stall_is_alive}, {AT(101), end});
+	other.hangs = 1;
+	RUN("S1: a webcam whose stream hangs, on the ground: started again after half a minute, cured", {AT(0), on_ground},
+		{AT(0), other_in_0}, {AT(0), stream_on}, {AT(4), other_shows}, {AT(30), other_waited_for}, {AT(45), other_cured_watched},
+		{AT(200), other_cured_watched}, {AT(201), end});
+	other.hangs = 1;
+	RUN("S1: the same with nobody watching: cured at rest, there at once when asked for", {AT(0), on_ground},
+		{AT(0), other_in_0}, {AT(0), stream_on}, {AT(4), other_shows}, {AT(5), stream_off}, {AT(60), asked_again},
+		{AT(62), other_cured}, {AT(63), end});
+	other.hangs = 1;
+	RUN("S1: armed (uhusb gives no «not armed»): never stopped", {AT(0), armed}, {AT(0), other_in_0}, {AT(0), stream_on},
+		{AT(4), other_shows}, {AT(600), other_asked_seldom}, {AT(601), end});
+	other.hangs = 1;
+	RUN("S1: armed, then landed: cured within a minute and a half of the landing", {AT(0), armed}, {AT(0), other_in_0},
+		{AT(0), stream_on}, {AT(4), other_shows}, {AT(300), other_not_stopped}, {AT(300), on_ground}, {AT(395), other_cured},
+		{AT(396), end});
+	other.pictures_after = 100000 * (uint64_t)SEC;
+	RUN("S1: answers and never gives a picture: three tries with growing pauses, then waited for; a replug = anew",
+		{AT(0), on_ground}, {AT(0), other_in_0}, {AT(0), stream_on}, {AT(29), other_not_stopped}, {AT(45), other_one_try},
+		{AT(110), other_two_tries}, {AT(600), other_three_tries}, {AT(601), other_replug}, {AT(700), other_tried_anew},
+		{AT(701), end});
+	core.fragile = 1;
+	core.pause_at = 3 * SEC;
+	core.pause_for = 100000 * (uint64_t)SEC;
+	RUN("S1: a restart followed by deafness: noted, told to uhusb; after its power never stopped by this rule again",
+		{AT(0), on_ground}, {AT(0), core_in}, {AT(0), stream_on}, {AT(2.5), core_shows}, {AT(80), core_killed_once},
+		{AT(81), core_power}, {AT(83.5), core_shows}, {AT(700), core_marked_never_again}, {AT(701), end});
+	core.fragile = 1;
+	core.pause_at = 3 * SEC;
+	core.pause_for = 100000 * (uint64_t)SEC;
+	RUN("S1: noted as fragile before (the note survives restarts): never stopped", {AT(0), core_noted_before},
+		{AT(0), on_ground}, {AT(0), core_in}, {AT(0), stream_on}, {AT(2.5), core_shows}, {AT(600), core_marked_never_again},
+		{AT(601), end});
 	core.broken = 1;
 	RUN("broken pictures, another MJPG camera", {AT(0), core_in}, {AT(0), stream_on}, {AT(12), broken_told},
 		{AT(13), core_out}, {AT(13), other_in_0}, {AT(17), other_shows}, {AT(18), end});

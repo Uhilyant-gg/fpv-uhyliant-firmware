@@ -67,6 +67,9 @@ typedef struct {
 
 /* What the device is and which of its formats/sizes is taken. */
 void uh_usb_classify(const UhUsbInfo *in, UhUsbChoice *out);
+/* The picture's own rows in a frame of w x h as the device really sends it (a thermal core's stacked frame: without its
+ * temperature rows; anything else: h). For a stream that runs at another size than the one that would be chosen now. */
+uint32_t uh_usb_image_rows(int kind, uint32_t w, uint32_t h);
 /* Which of the n plugged in devices is used: the pilot's choice (want, "vvvv:pppp") while it is there, else the first
  * one that gives a picture we take, else the first one (the station says why not). -1 = none. */
 typedef struct {

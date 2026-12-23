@@ -121,6 +121,9 @@ class Usb(unittest.TestCase):
             UHU_STATE=(self.root / "uhusb").as_posix(),
             UHU_SLEEP="uhu-sleep",
             UHU_DEAD=(self.root / "uhpip.dead").as_posix(),
+            UHU_COUNT=(self.root / "uhusb.n").as_posix(),
+            UHU_QUIET=(self.root / "uhpip.quiet").as_posix(),
+            UHU_GROUND=(self.root / "uhusb.ground").as_posix(),
             UH_LIB=(OVERLAY / "usr/share/uhyliant/uh.sh").as_posix(),
             **more,
         )
@@ -678,6 +681,93 @@ class Usb(unittest.TestCase):
         self.tick(4)
         self.assertEqual(self.calls(), "")
         self.assertFalse((self.driver / "unbind").exists())
+
+    # --- review of #89 ------------------------------------------------------------------------------------------
+    def test_on_the_ground_too_the_controller_is_never_started_again_beside_another_device(self):
+        """A network adapter on the same hub would go with the bus: only the camera's own port is reset."""
+        self.adapter(port="1-0")
+        self.deaf()
+        self.tick(60)
+        calls = self.calls()
+        self.assertFalse((self.driver / "unbind").exists(), calls)
+        self.assertNotIn("USB port started again", calls)
+        self.assertIn("another device is on the bus: only its own port was reset", calls)
+        self.assertIn("uhuvchold reset 1 2", calls)
+        self.assertNotIn("uhuvchold reset 1 7", calls)
+        self.assertNotIn("uhuvchold power 1 1 2", calls)
+        self.assertTrue(self.state().startswith("state=power"), self.state())
+
+    def test_a_hub_beside_it_is_nobody_the_controller_is_started_again_as_before(self):
+        self.adapter(port="1-0", ids=("05e3", "0608"), klass="09")
+        (self.devices / "1-0/bDeviceClass").write_text("09\n")
+        self.deaf()
+        self.tick(6)
+        self.assertIn("USB port started again after 3 s (1)", self.calls())
+        self.assertTrue((self.driver / "unbind").exists())
+
+    def test_it_comes_back_and_is_truly_disconnected_over_and_over_the_restarts_end_for_this_power_on(self):
+        """Each true «USB disconnect» forgets the state (an unplugged camera's must be forgotten), so each round got
+        its own tries: bounded by the count since the power-on, then the word, once."""
+        n = 5
+        for _ in range(12):
+            n += 1
+            self.kernel(FAILED.format(n=n))
+            self.tick(2)  # the kernel gave up: one start of the port
+            self.camera(True)
+            self.kernel("usb 1-1: New USB device found, idVendor=32c9, idProduct=2004\n")
+            self.tick(2)
+            self.camera(False)
+            self.kernel("usb 1-1: New USB device found, idVendor=32c9\nusb 1-1: USB disconnect, device number 6\n")
+            self.tick(2)
+            self.assertEqual(self.state(), "")
+        self.assertEqual(self.resets(), 12)
+        for _ in range(10):
+            n += 1
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+            self.camera(True)
+            self.tick(2)
+            self.camera(False)
+            self.kernel("usb 1-1: New USB device found, idVendor=32c9\nusb 1-1: USB disconnect, device number 6\n")
+            self.tick(2)
+        self.assertEqual(self.resets(), 12, "more starts of the port than the bound for one power-on")
+        n += 1
+        self.kernel(FAILED.format(n=n))
+        self.tick(5)
+        self.assertIn("state=power", self.state())
+
+    def test_waybeam_asks_whether_it_is_on_the_ground_and_only_a_known_not_armed_says_yes(self):
+        ground = self.root / "uhusb.ground"
+        self.camera(True)
+        self.tick(3)
+        self.assertFalse(ground.exists(), "said without being asked")
+        (self.root / "uhpip.quiet").write_text("id=046d:0825\n")
+        self.tick()
+        self.assertEqual(ground.read_text(), "at=100\n")
+        for armed in (1, "u"):
+            self.station(armed)
+            self.tick()
+            self.assertFalse(ground.exists(), f"armed={armed}: «on the ground» was said")
+        self.station(armed=0)
+        self.tick()
+        self.assertTrue(ground.exists())
+        self.station(armed=0, at=30)  # an old word is no word
+        self.tick()
+        self.assertFalse(ground.exists(), "a stale «not armed» was taken")
+        (self.root / "uh_station").unlink()
+        self.tick()
+        self.assertFalse(ground.exists(), "no station at all: «on the ground» was said")
+        self.station(armed=0)
+        self.station(armed=1, name="uh_station.a1b2c3")  # another station says «armed»
+        self.tick()
+        self.assertFalse(ground.exists(), "one station says «armed»")
+        (self.root / "uh_station.a1b2c3").unlink()
+        self.tick()
+        self.assertTrue(ground.exists())
+        (self.root / "uhpip.quiet").unlink()  # the question is withdrawn: so is the answer
+        self.tick()
+        self.assertFalse(ground.exists())
+        self.assertEqual(self.sh_calls(), "", "something was done to a working camera")
 
 
 if __name__ == "__main__":

@@ -31,6 +31,16 @@
 # is the vendor's code and what its restart costs the main video was never measured. ARMED_CONTROLLER below is the
 # one switch for it, off. After the landing the ground's tries begin at once.
 #
+# The controller is never started again while another device (not a hub) is on the bus: a network adapter beside the
+# camera on a hub would go with it. Then only the named device's own port is reset, the ground's tries too.
+# And every start of the controller counts for the whole time since the camera's power-on (BOOT_TRIES, $COUNT): a
+# device that comes back and leaves again with a true «USB disconnect» gets new tries each time (its state is
+# forgotten, as an unplugged one's must be), and that must end too. After BOOT_TRIES: the word, nothing more.
+#
+# One more thing only this script knows is whether a station says «not armed» now. Waybeam asks it (its note $QUIET:
+# a started device answers and gives no picture, may its stream be started again?) and gets «at=<uptime>» in $ANSWER
+# while the answer is «not armed»; armed or not known: no file, and Waybeam does nothing. Read only while it asks.
+#
 # On the ground it gives up for good after them (state=power: Waybeam tells the station that only the device's own power, off and on,
 # helps, and stops asking the device): nothing more is done until the device is on the bus anew.
 #
@@ -49,6 +59,10 @@ HOLD=${UHU_HOLD:-uhuvchold}
 DEAD_LOOKS=6 # × LOOK_S: a device that is only slow to start is left alone
 DEAD_TRIES=3 # then only its own power helps: said once, nothing more is tried
 OFF_TRIES=4  # the same for a device that left the bus: the USB port started again after 3, 10, 30, 60 s of quiet
+BOOT_TRIES=12 # starts of the USB port since the camera's power-on, whatever was forgotten between them
+COUNT=${UHU_COUNT:-/tmp/uhusb.n} # …counted here (not removed with the state; /tmp is empty after a power-on)
+QUIET=${UHU_QUIET:-/tmp/uhpip.quiet}   # Waybeam asks: «on the ground?»
+ANSWER=${UHU_GROUND:-/tmp/uhusb.ground} # the answer, only while «not armed» (uh.sh has a GROUND of its own)
 # THE SWITCH: 1 = the USB controller may be started again while armed (the third try in the air, and for a device the
 # kernel cannot reach at all). 0 until a bench measured what it costs the main video and the controls (frames lost,
 # dmesg, the controls' answers while it restarts). The port's power is never cut armed, whatever stands here.
@@ -74,8 +88,30 @@ not_armed() {
 	# a station says «not armed» now and no other says else (uh.sh)
 	local up=
 	read -r up _ <"$UPTIME" 2>/dev/null
-	armed_now "$NOTE" "${up%%.*}"
+	UP=${up%%.*}
+	armed_now "$NOTE" "$UP"
 	[ "$ARMED" = 0 ]
+}
+
+# → BOOT: starts of the USB port since the power-on
+boot_tries() {
+	BOOT=0
+	[ -f "$COUNT" ] && read -r BOOT <"$COUNT" 2>/dev/null
+	is_num "$BOOT" || BOOT=0
+}
+
+# 0 = another device than $1 (a folder in sysfs, or nothing) is on the bus, and it is not a hub
+others_on_bus() {
+	local d c
+	for d in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*/idVendor; do
+		[ -f "$d" ] || continue
+		d=${d%/idVendor}
+		[ "$d" = "$1" ] && continue
+		c=
+		[ -f "$d/bDeviceClass" ] && read -r c <"$d/bDeviceClass" 2>/dev/null
+		[ "$c" = 09 ] || return 0
+	done
+	return 1
 }
 
 # Given up on a device that left the bus: the word for the station, written when it changes. On the ground the true
@@ -153,6 +189,8 @@ dead_save() {
 # in the middle of it: looked at every second, and then the controller is back at once. It is never left off.
 restart_port() {
 	local n=$1
+	boot_tries
+	echo $((BOOT + 1)) >"$COUNT"
 	port_off
 	while [ "$n" -gt 0 ]; do
 		$SLEEP 1
@@ -261,8 +299,17 @@ dead_tick() {
 				if self_powered; then why="it has its own power"; else why="no power switch on its port"; fi
 				power=no
 				case "$tries" in 1 | 2) quiet=3 ;; *) quiet=10 ;; esac
-				logger -t uhusb "USB camera answers nothing, $why: USB port started again after $quiet s ($tries)"
-				restart_port "$quiet"
+				boot_tries
+				if others_on_bus "$DEVP"; then
+					# the whole bus is not ours to restart: only this device's own port, once more
+					"$HOLD" reset "$bus" "$num" >/dev/null 2>&1
+					logger -t uhusb "USB camera answers nothing, $why, another device is on the bus: only its own port was reset ($tries)"
+				elif [ "$BOOT" -ge $BOOT_TRIES ]; then
+					logger -t uhusb "USB camera answers nothing, $why: the USB port was started $BOOT times since the power-on, not again ($tries)"
+				else
+					logger -t uhusb "USB camera answers nothing, $why: USB port started again after $quiet s ($tries)"
+					restart_port "$quiet"
+				fi
 			fi
 		fi
 	fi
@@ -271,6 +318,12 @@ dead_tick() {
 
 tick() {
 	state= tries=0 looks=0 last= wait=0 dlooks=0 power= dev= good=0 atries=0 await=0 gave= off=
+	if [ -f "$QUIET" ]; then
+		# Waybeam asks whether a quiet device's stream may be started again: only a known «not armed» says yes
+		if not_armed; then echo "at=$UP" >"$ANSWER"; else [ -f "$ANSWER" ] && rm -f "$ANSWER"; fi
+	elif [ -f "$ANSWER" ]; then
+		rm -f "$ANSWER"
+	fi
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
 	if on_bus && [ -f "$DEAD" ]; then
 		# (the named device not on the bus just now, another one is: nothing is done to anything)
@@ -321,6 +374,14 @@ tick() {
 		off_word
 		return 0
 	fi
+	boot_tries
+	if [ "$BOOT" -ge $BOOT_TRIES ] && [ "$looks" -ge 1 ] && [ "$wait" = 0 ]; then
+		# it came back and left again, over and over: the same word, however often its state was forgotten between
+		[ "$gave" = 1 ] || logger -t uhusb "USB camera left the bus again and the USB port was started $BOOT times since the power-on: only its own power, off and on, helps now"
+		gave=1
+		off_word
+		return 0
+	fi
 	if ! not_armed && [ "$ARMED_CONTROLLER" != 1 ]; then
 		state=waiting
 	elif [ "$looks" -ge 1 ] && [ "$wait" = 0 ] && { not_armed || load_ok; }; then
@@ -341,7 +402,7 @@ off)
 	exit 0
 	;;
 "" | watch)
-	rm -f "$STATE"
+	rm -f "$STATE" "$ANSWER"
 	while :; do
 		$SLEEP $LOOK_S
 		tick
