@@ -213,6 +213,24 @@ class Usb(unittest.TestCase):
         self.assertLessEqual(self.calls().count("USB port started again"), 4)
         self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
 
+    def test_silent_after_our_own_restart_of_the_port_is_not_unplugged_the_word_still_comes(self):
+        """The end of the bench: after a restart the kernel says only that its own hub went with the controller."""
+        own = "usb usb1-port1: unable to enumerate USB device\nSstar-ehci-1 soc:Sstar-ehci-1: remove, state 1\nusb usb1: USB disconnect, device number 1\n"
+        self.tick(2)
+        self.assertEqual(self.resets(), 1)
+        self.kernel(FAILED.format(n=5) + own)
+        self.tick(60)
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def test_a_camera_really_unplugged_is_still_forgotten(self):
+        self.tick(2)
+        self.kernel(FAILED.format(n=5) + "usb 1-1: New USB device found, idVendor=32c9\nusb 1-1: USB disconnect, device number 6\n")
+        self.tick(30)
+        self.assertEqual(self.resets(), 1)
+        self.assertEqual(self.state(), "")
+
     def test_given_up_off_the_bus_and_powered_anew_it_is_back_by_itself_with_no_restart(self):
         self.gone_for_good()
         self.camera(True)

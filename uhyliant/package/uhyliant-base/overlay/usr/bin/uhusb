@@ -295,8 +295,10 @@ tick() {
 		off_word
 		return 0
 	fi
-	# what the kernel said last about a device (its own hub is 1d6b)
-	said=$(dmesg | grep -i 'usb.*\(unable to enumerate\|New USB device found\|USB disconnect\|USB device number\)' | grep -v 'idVendor=1d6b' | tail -n 1)
+	# what the kernel said last about a device (its own hub is 1d6b, and «usb usbN: USB disconnect» is that hub going
+	# with the controller at our own restart of it: after such a restart a device that stays silent must not look
+	# like «unplugged», or its tries are forgotten and the word is never said)
+	said=$(dmesg | grep -i 'usb.*\(unable to enumerate\|New USB device found\|USB disconnect\|USB device number\)' | grep -v 'idVendor=1d6b\|usb usb[0-9]*: USB disconnect' | tail -n 1)
 	number=$(dmesg | sed -n 's/.*USB device number \([0-9]*\) using.*/\1/p' | tail -n 1)
 	case "$said" in
 	*"unable to enumerate"*) ;;
