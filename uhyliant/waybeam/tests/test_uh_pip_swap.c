@@ -856,6 +856,21 @@ static void dead_told(void)
 	CHECK(E.opens <= 2, "the encoder opened %d times for a dead device", E.opens);
 }
 static void dead_stuck_told(void) { CHECK(says("\"present\":true") && says("\"error\":\"usb-stuck\""), "%s", g_json); }
+/* uhusb tried all that reaches a device over the wires (bench 2.1.49: the thermal camera has its own power, our plug
+ * cannot restart it) and gave up: the station is told the true remedy, and the device is left in peace. */
+static unsigned g_asked_then;
+static void port_gave_up(void) { port_says("state=power\ntries=3\n"); }
+static void power_told(void)
+{
+	CHECK(says("\"error\":\"usb-power\""), "%s", g_json);
+	g_asked_then = core.asked;
+}
+static void left_in_peace(void)
+{
+	CHECK(says("\"error\":\"usb-power\""), "%s", g_json);
+	CHECK(core.asked - g_asked_then <= 4, "a given-up device was asked %u times in 3 minutes", core.asked - g_asked_then);
+	CHECK(E.opens <= 2, "the encoder opened %d times for a dead device", E.opens);
+}
 static void note_gone(void) { CHECK(note_says(NULL), "the note outlived the trouble"); }
 static void core_power(void) { pull(&core); plug(&core, 0); look(); }
 
@@ -947,6 +962,12 @@ int main(void)
 	RUN("it died all the same: told, and back after its power was cut", {AT(0), core_in}, {AT(0), stream_on},
 		{AT(4), core_shows}, {AT(5), core_dies}, {AT(40), dead_told}, {AT(41), port_stuck}, {AT(46), dead_stuck_told},
 		{AT(50), port_ok}, {AT(50), core_power}, {AT(54), core_shows}, {AT(54), note_gone}, {AT(55), end});
+	core.fragile = 1;
+	RUN("nothing woke it: «only its own power helps», asked no more; back when it was powered anew",
+		{AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows}, {AT(5), core_dies}, {AT(40), dead_told},
+		{AT(41), port_stuck}, {AT(46), dead_stuck_told}, {AT(50), port_gave_up}, {AT(60), power_told},
+		{AT(240), left_in_peace}, {AT(241), port_ok}, {AT(241), core_power}, {AT(246), core_shows},
+		{AT(246), note_gone}, {AT(247), end});
 	core.broken = 1;
 	RUN("broken pictures, another MJPG camera", {AT(0), core_in}, {AT(0), stream_on}, {AT(12), broken_told},
 		{AT(13), core_out}, {AT(13), other_in_0}, {AT(17), other_shows}, {AT(18), end});

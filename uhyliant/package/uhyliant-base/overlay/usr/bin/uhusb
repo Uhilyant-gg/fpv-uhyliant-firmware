@@ -11,9 +11,15 @@
 # A second kind (bench 2.1.49): the device stays on the bus and what it answers is no answer (-71) — the owner's thermal
 # camera after its stream was stopped once. Waybeam says so in /tmp/uhpip.dead (its uh_pip.c; it never stops a started
 # device any more, uh_usbkeep.h, so this is for what still goes wrong). After DEAD_LOOKS looks of it, and only «not
-# armed»: the port's power is really cut where the hub has a switch for it (uhuvchold power: asked of the hub itself,
-# never assumed; this board's own port has none), else the controller is started again as above. A power cut that did
-# not help is not tried again.
+# armed», what can reach it is tried, at most DEAD_TRIES times:
+#   1. its own port is reset (uhuvchold reset: the data lines of this device only, nothing else on the bus is touched);
+#   2. its port's power is cut, where that can do anything: the hub has a switch for it (asked of the hub itself, never
+#      assumed; this board's own port has none) AND the device does not say it has its own power (bmAttributes). The
+#      owner's thermal camera is fed by its own BEC: the plug's power is not what keeps it alive. A device may say it
+#      wrong, so a cut that did not bring it back is «the power is not ours» and is not tried again;
+#   3. the controller is started again as above (the data side of the whole bus).
+# Then it gives up for good (state=power: Waybeam tells the station that only the device's own power, off and on,
+# helps, and stops asking the device): nothing more is done until the device is on the bus anew.
 #
 #   uhusb          watch (S60uhuvc)
 #   uhusb tick     one look (tests)
@@ -24,10 +30,12 @@ SYS=${UHU_SYS:-/sys}
 HCD=${UHU_HCD:-soc:Sstar-ehci-1}
 NOTE=${UHU_NOTE:-/tmp/uh_station}
 UPTIME=${UHU_UPTIME:-/proc/uptime}
-STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|ok tries=N: Waybeam's /api/v1/pip tells the station
+STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|power|ok tries=N: Waybeam's /api/v1/pip tells the station
 DEAD=${UHU_DEAD:-/tmp/uhpip.dead} # Waybeam: «id=vvvv:pppp» is on the bus and answers nothing
 HOLD=${UHU_HOLD:-uhuvchold}
 DEAD_LOOKS=6 # × LOOK_S: a device that is only slow to start is left alone
+DEAD_TRIES=3 # then only its own power helps: said once, nothing more is tried
+GOOD_LOOKS=24 # × LOOK_S on the bus with no complaint: the tries of the last trouble are forgotten
 DRIVER=$SYS/bus/platform/drivers/Sstar-ehci-1
 SLEEP=${UHU_SLEEP:-sleep} # tests: busybox has its own sleep built in
 LOOK_S=5
@@ -54,29 +62,103 @@ port_on() {
 	echo "$HCD" >"$DRIVER/bind"
 }
 
-# The power of the port a device hangs on, off and on. 0 = the hub says it was off.
-repower() {
+# → DEVP: the deaf device's folder in sysfs (the one Waybeam named; else the first that is no hub). 1 = none.
+deaf_dev() {
+	local want= line v p c
+	DEVP=
+	[ -f "$DEAD" ] && read -r line <"$DEAD" 2>/dev/null
+	case "$line" in id=*) want=${line#id=} ;; esac
 	for d in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*/idVendor; do
 		[ -f "$d" ] || continue
 		d=${d%/idVendor}
-		name=${d##*/}
-		case "$name" in
-		*:*) continue ;;
-		*.*) parent=${name%.*} port=${name##*.} ;;
-		*) parent=usb${name%%-*} port=${name#*-} ;;
-		esac
-		bus= hub=
-		read -r bus <"$d/busnum" 2>/dev/null
-		read -r hub <"$SYS/bus/usb/devices/$parent/devnum" 2>/dev/null
-		is_num "$bus" && is_num "$hub" && is_num "$port" || return 1
-		"$HOLD" power "$bus" "$hub" "$port" 3 >/dev/null 2>&1
-		return
+		v= p= c=
+		read -r v <"$d/idVendor" 2>/dev/null
+		[ -f "$d/idProduct" ] && read -r p <"$d/idProduct" 2>/dev/null
+		[ -f "$d/bDeviceClass" ] && read -r c <"$d/bDeviceClass" 2>/dev/null
+		[ "$c" = 09 ] && continue # a hub between
+		if [ "$v:$p" = "$want" ]; then
+			DEVP=$d
+			return 0
+		fi
+		[ -n "$DEVP" ] || DEVP=$d
 	done
+	[ -n "$DEVP" ]
+}
+
+# 0 = the device says it has its own power (bit 6 of its configuration's bmAttributes: «c0», «e0»)
+self_powered() {
+	local a=
+	[ -f "$DEVP/bmAttributes" ] && read -r a <"$DEVP/bmAttributes" 2>/dev/null
+	case "$a" in [c-fC-F4-7]?) return 0 ;; esac
 	return 1
+}
+
+# The power of the port the device hangs on, off and on. 0 = the hub says it was off.
+repower() {
+	local name=${DEVP##*/} parent port bus= hub=
+	case "$name" in
+	*.*) parent=${name%.*} port=${name##*.} ;;
+	*) parent=usb${name%%-*} port=${name#*-} ;;
+	esac
+	read -r bus <"$DEVP/busnum" 2>/dev/null
+	read -r hub <"$SYS/bus/usb/devices/$parent/devnum" 2>/dev/null
+	is_num "$bus" && is_num "$hub" && is_num "$port" || return 1
+	"$HOLD" power "$bus" "$hub" "$port" 3 >/dev/null 2>&1
+}
+
+dead_save() {
+	printf 'state=%s\ntries=%s\nwait=%s\ndlooks=%s\npower=%s\ndev=%s\n' "$state" "$tries" "$wait" "$dlooks" "$power" "$dev" >"$STATE"
 }
 
 # On the bus and deaf (Waybeam's note).
 dead_tick() {
+	local bus= num=
+	deaf_dev || return 0
+	read -r bus <"$DEVP/busnum" 2>/dev/null
+	read -r num <"$DEVP/devnum" 2>/dev/null
+	if [ "$state" = power ]; then
+		# given up. A device whose power was cut and given back is a new one on the bus: Waybeam asks it again
+		if [ -n "$dev" ] && [ -n "$num" ] && [ "$num" != "$dev" ]; then
+			logger -t uhusb "USB camera is on the bus anew: asked again"
+			rm -f "$DEAD"
+			printf 'state=ok\ntries=0\n' >"$STATE"
+		fi
+		return 0
+	fi
+	dlooks=$((dlooks + 1))
+	[ "$wait" -gt 0 ] && wait=$((wait - 1))
+	if [ "$dlooks" -ge $DEAD_LOOKS ]; then
+		state=stuck
+		if ! not_armed; then
+			state=waiting
+		elif [ "$wait" = 0 ] && [ "$tries" -ge $DEAD_TRIES ]; then
+			state=power dev=$num
+			logger -t uhusb "USB camera answers nothing after $tries tries: only its own power, off and on, helps now"
+		elif [ "$wait" = 0 ]; then
+			tries=$((tries + 1))
+			wait=6
+			[ "$power" = tried ] && power=no # it was cut and the device is as deaf as before: the power is not ours
+			dead_save
+			if [ "$tries" = 1 ] && is_num "$bus" && is_num "$num" && "$HOLD" reset "$bus" "$num" >/dev/null 2>&1; then
+				logger -t uhusb "USB camera answers nothing: its port was reset ($tries)"
+			elif [ "$power" != no ] && ! self_powered && repower; then
+				power=tried
+				logger -t uhusb "USB camera answers nothing: its port's power was cut for 3 s ($tries)"
+			else
+				if self_powered; then why="it has its own power"; else why="no power switch on its port"; fi
+				power=no
+				case "$tries" in 1 | 2) quiet=3 ;; *) quiet=10 ;; esac
+				logger -t uhusb "USB camera answers nothing, $why: USB port started again after $quiet s ($tries)"
+				port_off
+				$SLEEP "$quiet"
+				port_on
+			fi
+		fi
+	fi
+	dead_save
+}
+
+tick() {
 	dlooks=$((dlooks + 1))
 	[ "$wait" -gt 0 ] && wait=$((wait - 1))
 	if [ "$dlooks" -ge $DEAD_LOOKS ]; then
@@ -106,7 +188,7 @@ dead_tick() {
 }
 
 tick() {
-	state= tries=0 looks=0 last= wait=0 dlooks=0 power=
+	state= tries=0 looks=0 last= wait=0 dlooks=0 power= dev= good=0
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
 	if on_bus && [ -f "$DEAD" ]; then
 		dead_tick
@@ -114,7 +196,15 @@ tick() {
 	fi
 	if on_bus; then
 		[ "$tries" -gt 0 ] && [ "$state" != ok ] && logger -t uhusb "USB camera back after $tries"
-		[ -n "$state" ] && [ "$state" != ok ] && printf 'state=ok\ntries=%s\n' "$tries" >"$STATE"
+		if [ -n "$state" ] && [ "$state" != ok ]; then
+			printf 'state=ok\ntries=%s\npower=%s\ngood=0\n' "$tries" "$power" >"$STATE"
+		elif [ "$tries" -gt 0 ]; then
+			# it may be deaf again in a moment (Waybeam needs some answers to say so): the tries of this trouble are
+			# kept until it stood GOOD_LOOKS without a complaint
+			good=$((good + 1))
+			[ "$good" -ge $GOOD_LOOKS ] && tries=0 power=
+			printf 'state=ok\ntries=%s\npower=%s\ngood=%s\n' "$tries" "$power" "$good" >"$STATE"
+		fi
 		return 0
 	fi
 	# what the kernel said last about a device (its own hub is 1d6b)

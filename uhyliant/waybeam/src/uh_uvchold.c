@@ -5,6 +5,7 @@
  *
  *   uhuvchold [socket]                              keep (the default socket: UH_USBKEEP_SOCK)
  *   uhuvchold power <bus> <hub device> <port> [s]   the port's power off for s seconds (default 3) and on again
+ *   uhuvchold reset <bus> <device>                  this device's port is reset (its data lines; its power is not touched)
  *
  * Keeping: one file at a time, handed over by the video service the moment it starts the device's stream («P<key>»
  * with the file), given back to the next one («G» → «k<key>» with the file, or «-»), let go when told («D») or when
@@ -13,7 +14,11 @@
  *
  * Power: exit 0 = the port's power was off and is on again; 3 = this hub has no power switch (said by its own
  * descriptor); 4 = the hub took the order and the port stayed powered; 2 = the hub could not be asked. A switch that
- * exists on paper only cannot be told from here: the caller (uhusb) looks whether the device came back.
+ * exists on paper only cannot be told from here: the caller (uhusb) looks whether the device came back. And a device
+ * with its own power (the owner's thermal camera: its own BEC) does not go off with the port's: uhusb does not ask
+ * for it then.
+ *
+ * Reset: exit 0 = the kernel reset the port and the device answered again as the same device; 2 = not.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -229,6 +234,24 @@ static int power(int bus, int hub, int port, int seconds)
 	return 0;
 }
 
+static int reset(int bus, int dev)
+{
+	char path[40];
+	int fd, r;
+
+	snprintf(path, sizeof(path), "/dev/bus/usb/%03d/%03d", bus, dev);
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0) {
+		fprintf(stderr, "uhuvchold: %s: %s\n", path, strerror(errno));
+		return 2;
+	}
+	r = ioctl(fd, USBDEVFS_RESET, 0);
+	if (r < 0)
+		fprintf(stderr, "uhuvchold: reset: %s\n", strerror(errno));
+	close(fd);
+	return r < 0 ? 2 : 0;
+}
+
 #ifndef UH_UVCHOLD_NO_MAIN
 int main(int argc, char **argv)
 {
@@ -236,8 +259,10 @@ int main(int argc, char **argv)
 		int s = argc >= 6 ? atoi(argv[5]) : 3;
 		return power(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), s >= 1 && s <= 60 ? s : 3);
 	}
-	if (argc >= 2 && argv[1][0] == '-') {
-		fprintf(stderr, "Usage: %s [socket] | power <bus> <hub device> <port> [seconds]\n", argv[0]);
+	if (argc >= 4 && !strcmp(argv[1], "reset"))
+		return reset(atoi(argv[2]), atoi(argv[3]));
+	if (argc >= 2 && (argv[1][0] == '-' || !strcmp(argv[1], "power") || !strcmp(argv[1], "reset"))) {
+		fprintf(stderr, "Usage: %s [socket] | power <bus> <hub device> <port> [seconds] | reset <bus> <device>\n", argv[0]);
 		return 2;
 	}
 	return keep(argc >= 2 ? argv[1] : UH_USBKEEP_SOCK);

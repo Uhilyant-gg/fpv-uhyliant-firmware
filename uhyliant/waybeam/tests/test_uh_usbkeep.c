@@ -122,6 +122,7 @@ int main(void)
 
 	/* the port's power: a hub that is not there cannot be asked (2), never «done» */
 	assert(power(250, 250, 1, 1) == 2);
+	assert(reset(250, 250) == 2);
 
 	kill(keeper, SIGTERM);
 	(void)waitpid(keeper, NULL, 0);

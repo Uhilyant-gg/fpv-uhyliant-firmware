@@ -63,6 +63,7 @@
 #define UH_PIP_REFUSED_US 10000000u /* …and then only this often: it is not starting, it does not answer */
 #define UH_PIP_STREAM_RETRY_US 30000000u /* the own stream's encoder could not start: tried again after this */
 #define UH_PIP_IDLE_LOOK_US 1000000u /* nobody watches: one picture of the started device is let through this often */
+#define UH_PIP_GIVEN_UP_US 60000000ull /* uhusb gave up on a device: it is asked this seldom (no CPU spent on it) */
 #define UH_PIP_DEAD_TIMES 3 /* answers that are no answers (-71 and the like) in a row: told to uhusb… */
 #ifndef UH_PIP_DEAD_NOTE
 #define UH_PIP_DEAD_NOTE "/tmp/uhpip.dead" /* …here: «id=vvvv:pppp»; gone with the device or its first picture */
@@ -356,7 +357,9 @@ static void usb_ids(int n, uint16_t *vid, uint16_t *pid)
 	}
 }
 
-/* Something is plugged in and does not answer the kernel at all (no /dev/video; uhusb starts the port again). */
+/* Something is plugged in and does not answer (no /dev/video, or -71 to all we ask): 1 = uhusb is at it or waits for
+ * «not armed», 2 = uhusb tried all that reaches a device over the wires and gave up: only the device's own power, off
+ * and on, helps (one with its own supply, like the owner's thermal camera on its BEC, is not restarted by our plug). */
 static int usb_stuck(void)
 {
 	char line[32] = "";
@@ -366,6 +369,8 @@ static int usb_stuck(void)
 	if (!fgets(line, sizeof(line), f))
 		line[0] = '\0';
 	fclose(f);
+	if (!strncmp(line, "state=power", 11))
+		return 2;
 	return !strncmp(line, "state=stuck", 11) || !strncmp(line, "state=waiting", 13);
 }
 
@@ -878,6 +883,7 @@ static void *worker(void *arg)
 	int stuck = 0;               /* no device, and one that does not answer the kernel (usb_stuck) */
 	int dead = 0;                /* answers that are no answers, in a row; UH_PIP_DEAD_TIMES = told to uhusb */
 	int kept_asked = 0;          /* uhuvchold was asked for the stream the last video service left */
+	uint64_t given_up = 0;       /* uhusb gave up on the device (usb_stuck 2): not asked again before then */
 	(void)arg;
 	memset(&mj, 0, sizeof(mj));
 	dead_note(NULL); /* the last video service's word about a device is not this one's */
@@ -913,7 +919,7 @@ static void *worker(void *arg)
 			}
 			chosen_there = there;
 			if (silent || u.refused)
-				stuck = usb_stuck(); /* uhusb gave up on it meanwhile: only its power helps */
+				stuck = usb_stuck(); /* uhusb is at it, or gave up on it meanwhile: only its power helps */
 		}
 		if (let_go) {
 			if (uh_thermal_is_open())
@@ -924,7 +930,11 @@ static void *worker(void *arg)
 			set_stream_error("");
 			mjpg_stop(&mj); /* its broken pictures, its budget: not the next one's */
 		}
-		if (u.fd < 0 && now >= next_scan) {
+		if (u.fd < 0 && now >= next_scan && now < given_up && !strcmp(used_for, set.dev) && usb_stuck() == 2) {
+			/* given up: the device is left in peace (uhusb sees it come anew and takes its word back at once) */
+			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
+			stuck = 2;
+		} else if (u.fd < 0 && now >= next_scan) {
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
 			snprintf(used_for, sizeof(used_for), "%s", set.dev);
 			char was[sizeof(u.id)], key[UH_USBKEEP_KEY_MAX] = "";
@@ -942,7 +952,8 @@ static void *worker(void *arg)
 				dead = 0;
 			}
 			chosen_there = set.dev[0] && usb_there(set.dev);
-			stuck = (u.fd < 0 || silent || u.refused) && usb_stuck();
+			stuck = (u.fd < 0 || silent || u.refused) ? usb_stuck() : 0;
+			given_up = stuck == 2 ? now + UH_PIP_GIVEN_UP_US : 0;
 			if (u.fd >= 0 && u.refused && usb_no_answer(u.err) && ++dead == UH_PIP_DEAD_TIMES) {
 				fprintf(stderr, "[uh_pip] %s is on the bus and does not answer (%s)\n", u.id, strerror(u.err));
 				dead_note(u.id);
@@ -1031,8 +1042,9 @@ static void *worker(void *arg)
 				usb_idle(&u, now);
 			if (mj.dec || mj.niced)
 				mjpg_stop(&mj);
-			set_error(silent || u.refused ? (stuck ? "usb-stuck" : "usb-stream")
-				: (u.fd < 0 ? (stuck ? "usb-stuck" : "no-usb") : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
+			const char *deaf = stuck == 2 ? "usb-power" : "usb-stuck";
+			set_error(silent || u.refused ? (stuck ? deaf : "usb-stream")
+				: (u.fd < 0 ? (stuck ? deaf : "no-usb") : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
 			usleep(200000);
 			continue;
 		}
