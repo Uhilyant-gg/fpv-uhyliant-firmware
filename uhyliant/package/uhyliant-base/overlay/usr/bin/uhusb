@@ -19,7 +19,8 @@ STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|ok tries=N: Waybeam's /api/
 DRIVER=$SYS/bus/platform/drivers/Sstar-ehci-1
 SLEEP=${UHU_SLEEP:-sleep} # tests: busybox has its own sleep built in
 LOOK_S=5
-FRESH_S=60
+FRESH_S=60 # «not armed» counts this long
+VETO_S=90  # any other word of any station this long (a station may note only every 80 s)
 
 on_bus() {
 	for d in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*/idVendor; do
@@ -29,10 +30,20 @@ on_bus() {
 }
 
 not_armed() {
-	[ "$(sed -n 's/^armed=//p' "$NOTE" 2>/dev/null)" = 0 ] || return 1
-	seen=$(sed -n 's/^at=\([0-9]*\).*/\1/p' "$NOTE")
-	now=$(cut -d. -f1 "$UPTIME")
-	[ -n "$seen" ] && [ $((now - seen)) -le $FRESH_S ]
+	# Each station writes its own $NOTE.<id> (up to 2.1.48 all write $NOTE): one says «not armed» now and none says else.
+	now=$(cut -d. -f1 "$UPTIME") ground=1
+	for note in "$NOTE" "$NOTE".*; do
+		[ -f "$note" ] || continue
+		word=$(sed -n 's/^armed=//p' "$note" 2>/dev/null)
+		seen=$(sed -n 's/^at=\([0-9]*\).*/\1/p' "$note" 2>/dev/null)
+		[ -n "$seen" ] || continue
+		if [ "$word" = 0 ]; then
+			[ $((now - seen)) -le $FRESH_S ] && ground=0
+		elif [ $((now - seen)) -le $VETO_S ]; then
+			return 1
+		fi
+	done
+	return $ground
 }
 
 port_off() {

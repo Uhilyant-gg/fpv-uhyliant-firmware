@@ -55,8 +55,8 @@ class Usb(unittest.TestCase):
     def kernel(self, text):
         (self.root / "dmesg").write_text("usb usb1: New USB device found, idVendor=1d6b, idProduct=0002\n" + text, newline="\n")
 
-    def station(self, armed, at=95):
-        (self.root / "uh_station").write_text(f"at={at}\narmed={armed}\nstation=192.0.2.10\n", newline="\n")
+    def station(self, armed, at=95, name="uh_station"):
+        (self.root / name).write_text(f"at={at}\narmed={armed}\nstation=192.0.2.10\n", newline="\n")
 
     def camera(self, there):
         path = self.devices / "1-1"
@@ -132,6 +132,23 @@ class Usb(unittest.TestCase):
         self.tick(4)
         self.assertEqual(self.resets(), 0)
         self.assertFalse((self.driver / "unbind").exists())
+
+    def test_every_station_must_agree(self):
+        (self.root / "uptime").write_text("200.5 50.1\n")
+        self.station(0, at=195)
+        for armed, at in ((1, 195), (1, 120), ("u", 195)):
+            self.station(armed, at, "uh_station.0123abcd")
+            self.tick(2)
+            self.assertEqual(self.resets(), 0, (armed, at))
+        self.station(1, 20, "uh_station.0123abcd")  # that station left long ago
+        self.tick()
+        self.assertEqual(self.resets(), 1)
+
+    def test_a_station_with_its_own_note_is_enough(self):
+        (self.root / "uh_station").unlink()
+        self.station(0, name="uh_station.0123abcd")
+        self.tick(2)
+        self.assertEqual(self.resets(), 1)
 
     def test_nothing_plugged_in_or_unplugged_is_left_alone(self):
         self.kernel("")
