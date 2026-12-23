@@ -4,35 +4,56 @@
 #   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment)
 #   uhkeys list                        what may log in now
 #   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
-STATION=/etc/uhyliant/station_keys
-AUTH=/etc/dropbear/authorized_keys
-apply() {
-	mkdir -p /etc/dropbear
-	chmod 700 /etc/dropbear
-	{
-		[ -f "$STATION" ] && grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) ' "$STATION"
-		for f in /usr/share/uhyliant/keys/*.pub; do [ -f "$f" ] && grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) ' "$f"; done
-	} | awk '!seen[$2]++' >"$AUTH.new"
-	chmod 600 "$AUTH.new"
-	mv "$AUTH.new" "$AUTH"
+# A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
+# log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, unless the last key was
+# just removed on purpose.
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
+R=${UH_ROOT:-} # tests only: a folder standing in for /
+STATION=$R/etc/uhyliant/station_keys
+AUTH=$R/etc/dropbear/authorized_keys
+LINE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) '
+
+failed() {
+	logger -t uhkeys "$1 not saved, the old one stays ($(flash_free_kb "$R/etc") KB left)"
+	echo "not saved" >&2
+	return 1
 }
+
+lines() { [ -z "$1" ] || printf '%s\n' "$1"; }
+
+apply() {
+	mkdir -p "$R/etc/dropbear"
+	chmod 700 "$R/etc/dropbear"
+	new=$({
+		[ -f "$STATION" ] && grep -E "$LINE" "$STATION"
+		for f in "$R"/usr/share/uhyliant/keys/*.pub; do [ -f "$f" ] && grep -E "$LINE" "$f"; done
+	} | awk '!seen[$2]++')
+	[ -z "$new" ] && [ ! -e "$AUTH" ] && return 0 # nobody yet: no empty file either
+	if [ -z "$new" ] && [ -s "$AUTH" ] && [ "$1" != empty ]; then
+		logger -t uhkeys "no station keys left in the list: the keys that work now stay"
+		return 0
+	fi
+	[ -f "$AUTH" ] && [ "$new" = "$(cat "$AUTH")" ] && return 0
+	lines "$new" | keep "$AUTH" 600 || failed authorized_keys
+}
+
 case "$1" in
 add)
 	case "$2" in
 	ssh-ed25519\ * | ssh-rsa\ * | ecdsa-sha2-nistp256\ *) ;;
 	*) echo "not a public key" >&2; exit 1 ;;
 	esac
-	mkdir -p /etc/uhyliant
-	touch "$STATION"
-	chmod 600 "$STATION"
-	grep -qF "$(echo "$2" | cut -d' ' -f2)" "$STATION" || echo "$2" >>"$STATION"
+	mkdir -p "$R/etc/uhyliant"
+	old=$(cat "$STATION" 2>/dev/null)
+	if ! lines "$old" | grep -qF "$(echo "$2" | cut -d' ' -f2)"; then
+		{ lines "$old"; echo "$2"; } | keep "$STATION" 600 || { failed station_keys; exit 1; }
+	fi
 	apply
 	;;
 remove)
 	[ -n "$2" ] && [ -f "$STATION" ] || exit 1
-	grep -vF "$2" "$STATION" >"$STATION.new"
-	mv "$STATION.new" "$STATION"
-	apply
+	grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
+	apply empty
 	;;
 list) cat "$AUTH" 2>/dev/null ;;
 apply) apply ;;

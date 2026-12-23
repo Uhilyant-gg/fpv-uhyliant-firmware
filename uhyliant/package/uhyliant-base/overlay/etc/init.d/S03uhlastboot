@@ -12,7 +12,8 @@
 # reset — the owner's camera looked like it lost power or hung 12 minutes before it really restarted):
 #  1. netwatch: uhnetwatch restarted it (its network was dead) — /etc/uhyliant/netwatch.last;
 #  2. a restart the camera made on purpose, noted before it by uhplanned: guard (uhguard: no station 3 min) or
-#     reboot (a reboot/poweroff command: the station, a person — rcK runs our stop, which notes it);
+#     reboot (a reboot/poweroff command: the station, a person — rcK runs our stop, which notes it; or uhwbwatch when
+#     the video service does not start: by=video and why= say so, the reason is a word every station knows);
 #  3. update: the image changed since the last start and the power never went (sysupgrade's own reboot);
 #  4. watchdog: the power never went and nobody planned it = the camera hung (or the kernel crashed) and the
 #     hardware watchdog reset it;
@@ -24,6 +25,7 @@
 # also after a watchdog reset that cleared the RAM — the minutes of temperature, load, frames and bitrate before it.
 # The last boots' reports stay on the flash (lastboot.1 newest … lastboot.3): the station that was not running at the
 # camera's next start (2026-12-09: a hung camera powered off and on, the station started later) still finds out why.
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 OUT=${UHLB_OUT:-/tmp/uh-lastboot.log}
 D=${UHLB_DIR:-/etc/uhyliant}
 FLASH=$D/lastlog.txt
@@ -86,6 +88,8 @@ collect() {
 	# The last pulse of the boot before (uhlastlog, every 5 min while its log stayed the same).
 	[ -s "$ALIVE" ] && echo "alive=$(sed -n 's/.*uptime=//p' "$ALIVE")"
 	echo "chip=power:${power:-?},wdt:${wdt:-?}"
+	free=$(flash_free_kb "$D") # the settings partition: full = nothing is saved any more
+	[ -n "$free" ] && echo "flash_free_kb=$free"
 	if [ -n "$by" ]; then
 		echo "by=$by"
 		echo "why=$(sed -n 's/^why=//p' "$PLANNED")"

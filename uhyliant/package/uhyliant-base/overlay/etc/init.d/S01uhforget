@@ -6,34 +6,78 @@
 # file stays on the flash across a sysupgrade, so without this a newer image's defaults never apply (2026-12-09: sound
 # and snapshot off on 0.2.10, kept from an older image). What the station sets live (address, size, fps, bitrate,
 # picture) is not in that list and stays as it is.
-IMAGE_CONF=/usr/share/uhyliant/waybeam-image.conf
-STAMP=/etc/uhyliant/waybeam-image
+#
+# The file is never left empty or cut (audit 2.1.48, W1: json_cli empties the file it writes, a power cut right then
+# left 0 bytes and Waybeam did not start ever again): the changes are made on a copy in RAM, the copy is checked, and
+# only when something changed it is written to the flash whole (uh.sh, keep). A file that is empty, cut or gone comes
+# back from the image (/rom); with no room for it the video starts from the copy in RAM.
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
+R=${UH_ROOT:-} # tests only: a folder standing in for /
+CFG=$R/etc/waybeam.json
+ROM=$R/rom/etc/waybeam.json
+WORK=$R/tmp/uhforget.json
+IMAGE_CONF=$R/usr/share/uhyliant/waybeam-image.conf
+STAMP=$R/etc/uhyliant/waybeam-image
 
 image_version() {
-	sed -n 's/^UHYLIANT_VERSION=//p' /usr/lib/os-release 2>/dev/null
+	sed -n 's/^UHYLIANT_VERSION=//p' "$R/usr/lib/os-release" 2>/dev/null
+}
+
+whole() {
+	# a cut JSON does not parse; both sections are in every Waybeam's file
+	[ -s "$1" ] && json_cli -g .outgoing.enabled -i "$1" >/dev/null 2>&1 &&
+		json_cli -g .video0.size -i "$1" >/dev/null 2>&1
+}
+
+settings() {
+	broken=
+	if whole "$CFG"; then
+		cat "$CFG" >"$WORK"
+	elif whole "$ROM"; then
+		broken=1
+		logger -t uhforget "waybeam.json was empty or cut: the image's own settings are back"
+		cat "$ROM" >"$WORK"
+	else
+		return 0 # nothing to go by: left as it is
+	fi
+	json_cli -s .outgoing.enabled false -i "$WORK"
+	json_cli -s .outgoing.server '""' -i "$WORK"
+	version=$(image_version)
+	new=
+	if [ -f "$IMAGE_CONF" ] && [ -n "$version" ] && [ "$(cat "$STAMP" 2>/dev/null)" != "$version" ]; then
+		new=1
+		while read -r key value; do
+			case "$key" in "" | \#*) continue ;; esac
+			json_cli -s "$key" "$value" -i "$WORK" || new=0
+		done <"$IMAGE_CONF"
+	fi
+	if ! whole "$WORK"; then
+		logger -t uhforget "waybeam.json: could not be changed, left as it is"
+		return 0
+	fi
+	if [ -n "$broken" ] || [ "$(cat "$WORK")" != "$(cat "$CFG")" ]; then
+		if ! keep "$CFG" <"$WORK"; then
+			logger -t uhforget "waybeam.json: no room on the flash ($(flash_free_kb "$R/etc") KB), not changed"
+			# without a whole file the video would not start: this boot from RAM
+			[ -n "$broken" ] && { [ -e "$CFG" ] || : >"$CFG"; } && mount --bind "$WORK" "$CFG" && return 0
+			rm -f "$WORK"
+			return 0
+		fi
+		sync
+	fi
+	rm -f "$WORK"
+	if [ "$new" = 1 ]; then
+		mkdir -p "${STAMP%/*}"
+		echo "$version" | keep "$STAMP"
+		logger -t uhforget "waybeam.json: settings of image $version applied"
+	elif [ "$new" = 0 ]; then
+		logger -t uhforget "waybeam.json: some settings of image $version not applied, again at next boot"
+	fi
 }
 
 case "$1" in
 start)
-	if [ -f /etc/waybeam.json ]; then
-		json_cli -s .outgoing.enabled false -i /etc/waybeam.json
-		json_cli -s .outgoing.server '""' -i /etc/waybeam.json
-		version=$(image_version)
-		if [ -f "$IMAGE_CONF" ] && [ -n "$version" ] && [ "$(cat "$STAMP" 2>/dev/null)" != "$version" ]; then
-			ok=1
-			while read -r key value; do
-				case "$key" in "" | \#*) continue ;; esac
-				json_cli -s "$key" "$value" -i /etc/waybeam.json || ok=0
-			done <"$IMAGE_CONF"
-			if [ "$ok" = 1 ]; then
-				mkdir -p /etc/uhyliant
-				echo "$version" >"$STAMP"
-				logger -t uhforget "waybeam.json: settings of image $version applied"
-			else
-				logger -t uhforget "waybeam.json: some settings of image $version not applied, again at next boot"
-			fi
-		fi
-	fi
-	rm -f /tmp/uh_station
+	settings
+	rm -f "$R"/tmp/uh_station "$R"/tmp/uh_station.*
 	;;
 esac

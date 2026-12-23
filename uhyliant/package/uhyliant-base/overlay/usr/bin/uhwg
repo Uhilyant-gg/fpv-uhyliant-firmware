@@ -46,10 +46,13 @@
 # a station on the ground) it asks the cloud every REMOVED_S which stations were removed from its group and drops
 # them. The cloud can only take a peer away, never add one: a broken cloud account can ground a camera, never open it.
 # FLIGHT SAFETY (owner, the plan's main rule): no peer, pass or password change acts on an armed or flying drone.
-# The station's note /tmp/uh_station (armed=1|0|u, at=<uptime>, every 20 s and at every change, camera_guard.py):
-# a fresh note saying armed=1 refuses `peer add|del|set` and `token set` (exit 3); the camera drops removed
-# stations itself only while a fresh note says armed=0 (a drone with no note, or «u», waits for the station's own
-# preparation on the ground, which sends the whole list).
+# The stations' notes /tmp/uh_station.<station> (older stations: /tmp/uh_station; armed=1|0|u, at=<uptime>, every 20 s
+# and at every change, camera_guard.py; read by uh.sh): a fresh armed=1 in ANY of them refuses `set`, `restart`,
+# `peer add|del|set` and `token set|clear` (exit 3; audit 2.1.48, F4: a second station rewrote the tunnel of a camera
+# another one flew); the camera drops removed stations itself only while a fresh note says armed=0 and none armed=1 (a
+# drone with no note, or only «u», waits for the station's own preparation on the ground, which sends the whole list).
+# `clear` («Втрачено», a lost drone) is a person's own decision and is never refused.
+# What is kept (wg.conf, wg.peers, the pass) is written whole or not at all: exit 4 = no room, the old one stays.
 #
 # Fast return after the hub PC changed network (owner, 2026-12-08: video back in under 10 s). A handshake happens
 # only every 2 minutes, so its age says too late that the hub is gone. The station sends a small packet through the
@@ -75,13 +78,15 @@
 #   address=10.47.1.5/16   the camera's address in the group's network (up to 4 lines: one per network it is in)
 #   allowed=10.47.0.0/16   what goes through the hub
 #   hub_key=<base64>       the hub's public key
-#   endpoint=host:port     the hub's addresses, tried in order (public IPv4, [IPv6], LAN, a name); one or more.
+#   endpoint=ip:port       the hub's addresses, tried in order (public IPv4, [IPv6], LAN); one or more. Never a name:
+#                          `wg` would ask DNS for it again and again and hold the boot.
 #                          One on the camera's own network that answers there (ARP) is tried first.
 #                          allowed, hub_key and endpoint come together or not at all (no hub: stations only)
 #   keepalive=15           seconds (optional)
 #   listen=51848           the camera's own UDP port (optional; fixed, so the hub knows where to send)
 #   meet=https://host      the rendezvous (optional; also the cloud the removed stations are asked from)
 #   meet_hub=<32 hex>      the hub's id there (optional, only with meet and a hub)
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 R=${UHWG_ROOT:-} # tests only: a directory standing in for /
 CONF=$R/etc/uhyliant/wg.conf
 KEY=$R/etc/uhyliant/wg.key
@@ -114,24 +119,30 @@ SILENT_S=30      # the cable in and the hub silent this long: DHCP asked again
 DHCP_AGAIN_S=120 # … then at most this often
 PEERS=$R/etc/uhyliant/wg.peers # <key> <ip/32> <meet id|-> <endpoint|->, one station per line
 PASS=$R/etc/uhyliant/cloud.token # the camera's own pass to the cloud (a station gives it on the ground)
-NOTE=$R/tmp/uh_station           # the station's note: at=<uptime> armed=1|0|u (camera_guard.py)
-NOTE_FRESH_S=60                  # a note older than this says nothing (the station notes every 20 s)
+NOTE=$R/tmp/uh_station           # the stations' notes: this and .<station> (uh.sh)
 MAX_PEERS=32
 PEER_GET_S=60   # a station whose tunnel has no fresh handshake: looked up in the rendezvous this often
 PEER_STATE=$RUN/uhwg.peerget # <last look-up> <turn number>
 REMOVED_S=120   # the removed stations asked from the cloud this often (on the ground only)
 REMOVED_STATE=$RUN/uhwg.removed # <last look-up>
+PEER_RX=$RUN/uhwg.peerrx     # <key> <bytes received at the last look-up>
+GROW_S=20       # bytes that came this recently = the link lives, whatever the clock says of its handshake
+UP_AGAIN_S=30   # a link that did not come up is tried again this often
+UP_FAILED=$RUN/uhwg.upfailed # <when it was tried last>
+DOWN=$RUN/uhwg.down          # taken down on purpose (`uhwg down`)
 
 value() { sed -n "s/^$1=//p" "$CONF" | head -n 1; }
 uptime_s() { if [ -n "$UHWG_CLOCK" ]; then cat "$UHWG_CLOCK"; else cut -d. -f1 /proc/uptime; fi; } # tests: a clock file
 
 check() {
-	# $1 = file; every line must be one of the known keys with a safe value.
-	awk '
+	# $1 = file; every line must be one of the known keys with a safe value. $2 = 1: a name as the hub's address (kept
+	# by an older firmware) is let through here; endpoints() leaves it out.
+	awk -v names="$2" '
 	/^address=([0-9]{1,3}\.){3}[0-9]{1,3}\/[0-9]{1,2}$/ { a++; next }
 	/^allowed=([0-9]{1,3}\.){3}[0-9]{1,3}\/[0-9]{1,2}$/ { w++; next }
 	/^hub_key=[A-Za-z0-9+\/]{43}=$/ { k++; next }
-	/^endpoint=(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9][A-Za-z0-9.-]*):[0-9]{1,5}$/ { e++; next }
+	/^endpoint=(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$/ { e++; next }
+	names && /^endpoint=[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$/ { e++; next }
 	/^keepalive=[0-9]{1,3}$/ { next }
 	/^listen=[0-9]{1,5}$/ { l++; next }
 	/^meet=https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$/ { m++; next }
@@ -158,19 +169,29 @@ peer_ok() {
 
 peers() { awk 'NF == 4' "$PEERS" 2>/dev/null; }
 
-armed_note() {
-	# the station's note if it is fresh: 1 / 0 / u; «-» when there is none or it is old
-	at=$(sed -n 's/^at=//p' "$NOTE" 2>/dev/null | head -n 1)
-	a=$(sed -n 's/^armed=//p' "$NOTE" 2>/dev/null | head -n 1)
-	now=$(uptime_s)
-	case "$at" in "" | *[!0-9]*) echo -; return ;; esac
-	if [ $((now - at)) -gt $NOTE_FRESH_S ] || [ "$at" -gt "$now" ]; then echo -; else echo "${a:--}"; fi
+not_armed() {
+	# a station's changes: refused while a fresh note of any station says the drone is armed
+	armed_now "$NOTE" "$(uptime_s)"
+	[ "$ARMED" = 1 ] && { echo "armed: not now, after landing" >&2; return 1; }
+	return 0
 }
 
-not_armed() {
-	# the station's changes: refused while a fresh note says the drone is armed
-	[ "$(armed_note)" = 1 ] && { echo "armed: not now, after landing" >&2; return 1; }
-	return 0
+on_ground() {
+	# a station that reads the flight controller says «not armed» now, and none says «armed»
+	armed_now "$NOTE" "$(uptime_s)"
+	[ $GROUND = 1 ]
+}
+
+maybe_armed() {
+	# some station says «armed» or «unknown» now: it talks to the camera, so its address and link stay as they are
+	armed_now "$NOTE" "$(uptime_s)"
+	[ "$ARMED" = 1 ] || [ "$ARMED" = u ]
+}
+
+no_room() {
+	echo "not saved: no room" >&2
+	logger -t uhwg "$1 not saved, the old one stays ($(flash_free_kb "$R/etc") KB left)"
+	return 4
 }
 
 peer_up() {
@@ -193,9 +214,9 @@ peer_down() {
 }
 
 peers_write() {
-	# stdin = the new list (checked lines); kept, then the running link brought in line with it
+	# stdin = the new list (checked lines); kept, then the running link brought in line with it. 4 = not saved.
 	old=$(peers)
-	(umask 077 && cat >"$PEERS.new") && mv "$PEERS.new" "$PEERS"
+	keep "$PEERS" 600 || { no_room wg.peers; return 4; }
 	new=$(peers)
 	echo "$old" | while read -r k a m e; do
 		[ -n "$k" ] || continue
@@ -217,14 +238,14 @@ peer_add() {
 	{
 		[ -n "$list" ] && echo "$list"
 		echo "$1 $2 ${3:--} ${4:--}"
-	} | peers_write
+	} | peers_write || return
 	logger -t uhwg "station added: $1 $2"
 }
 
 peer_del() {
 	not_armed || return 3
 	peers | awk -v k="$1" '$1 == k { f = 1 } END { exit !f }' || return 0
-	peers | awk -v k="$1" '$1 != k' | peers_write
+	peers | awk -v k="$1" '$1 != k' | peers_write || return
 	logger -t uhwg "station removed: $1"
 }
 
@@ -240,7 +261,7 @@ peer_set() {
 	[ -z "$bad" ] || { echo "bad peer" >&2; return 2; }
 	[ -z "$(echo "$list" | awk 'NF {print $1}' | sort | uniq -d)" ] || { echo "a key twice" >&2; return 2; }
 	not_armed || return 3
-	echo "$list" | awk 'NF { print $1, $2, ($3 == "" ? "-" : $3), ($4 == "" ? "-" : $4) }' | peers_write
+	echo "$list" | awk 'NF { print $1, $2, ($3 == "" ? "-" : $3), ($4 == "" ? "-" : $4) }' | peers_write || return
 	logger -t uhwg "stations set: $(echo "$list" | grep -c .)"
 }
 
@@ -263,7 +284,7 @@ token_set() {
 	echo "$t" | grep -qE '^[A-Za-z0-9_-]{32,128}$' || { echo "bad token" >&2; return 2; }
 	not_armed || return 3
 	mkdir -p "$R/etc/uhyliant"
-	(umask 077 && printf '%s' "$t" >"$PASS.new") && mv "$PASS.new" "$PASS"
+	printf '%s' "$t" | keep "$PASS" 600 || { no_room cloud.token; return 4; }
 	rm -f "$REMOVED_STATE" # asked with the new pass at the next turn
 	logger -t uhwg "cloud pass set"
 }
@@ -288,11 +309,11 @@ near() {
 
 endpoints() {
 	# the rendezvous' addresses first (where the hub is now), then wg.conf's; each once. An address next to the camera
-	# (near) before all of them.
+	# (near) before all of them. Never a name (an older firmware could keep one): `wg` would wait for DNS.
 	all=$({
 		cat "$MEET_EP" 2>/dev/null
 		sed -n 's/^endpoint=//p' "$CONF"
-	} | awk 'NF && !seen[$0]++')
+	} | awk '/^[0-9.]+:[0-9]+$|^\[/ && !seen[$0]++')
 	{
 		echo "$all" | while read -r e; do near "$e" </dev/null && echo "$e"; done
 		echo "$all"
@@ -309,7 +330,17 @@ endpoint_at() {
 
 up() {
 	[ -s "$CONF" ] && [ -s "$KEY" ] || return 0
-	check "$CONF" || { logger -t uhwg "bad config, link not started"; return 1; }
+	check "$CONF" 1 || { logger -t uhwg "bad config, link not started"; return 1; }
+	rm -f "$DOWN" "$UP_FAILED"
+	link_up && return 0
+	# no half-made link: turn() tries again (audit 2.1.48, W10: it was tried once and the camera had no tunnel)
+	ip link del dev "$DEV" 2>/dev/null
+	uptime_s >"$UP_FAILED"
+	logger -t uhwg "link not started, again in $UP_AGAIN_S s"
+	return 1
+}
+
+link_up() {
 	modprobe wireguard 2>/dev/null
 	ip link del dev "$DEV" 2>/dev/null
 	ip link add dev "$DEV" type wireguard || return 1
@@ -322,10 +353,11 @@ up() {
 		wg set "$DEV" peer "$hub" allowed-ips "$(value allowed)" persistent-keepalive "${ka:-15}" || return 1
 	fi
 	sed -n 's/^address=//p' "$CONF" | while read -r a; do ip address add "$a" dev "$DEV"; done
-	ip link set up dev "$DEV"
+	ip link set up dev "$DEV" || return 1
 	peers_up # each station's /32 (more specific than the hub's network: straight to that station)
 	[ -n "$hub" ] && use 0
 	logger -t uhwg "link up as $(sed -n 's/^address=//p' "$CONF" | tr '\n' ' ')($(peers | grep -c .) stations)"
+	return 0
 }
 
 use() {
@@ -365,7 +397,7 @@ own_id() { wg pubkey <"$KEY" 2>/dev/null | tr -d '\n' | sha256sum | cut -c1-32; 
 
 token() {
 	if [ ! -s "$TOKEN" ]; then
-		(umask 077 && head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$TOKEN.new" && mv "$TOKEN.new" "$TOKEN")
+		head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' | keep "$TOKEN" 600
 	fi
 	cat "$TOKEN" 2>/dev/null
 }
@@ -498,7 +530,11 @@ lost_now() {
 		lost=$now # the heartbeat was there (two growths within 2 s) and is gone now
 	fi
 	age=$(handshake_age)
-	if [ "$lost" = 0 ] && { [ "$age" -lt 0 ] || [ "$age" -ge $STALE_S ]; }; then
+	# Bytes still coming = not lost, whatever the handshake's age says: the clock can jump (the station or the internet
+	# set it; audit 2.1.48, W9: +1 h moved a live link to another address every 20 s).
+	growing=0
+	[ "$before" != -100 ] && [ $((now - grew)) -le $GROW_S ] && growing=1
+	if [ "$lost" = 0 ] && [ $growing = 0 ] && { [ "$age" -lt 0 ] || [ "$age" -ge $STALE_S ]; }; then
 		LOST_AT=$((now - FAST_S)) # judged by the handshake (no heartbeat seen): the old slow pace
 		echo "${rx:-0} $grew $before 0" >"$RX"
 		return 0
@@ -534,8 +570,14 @@ peers_turn() {
 		n=$((n + 1))
 		echo "$now $n" >"$PEER_STATE"
 		ka=$(value keepalive)
+		was=$(cat "$PEER_RX" 2>/dev/null)
+		is=$(wg show "$DEV" transfer 2>/dev/null | awk '{ print $1, $2 }')
+		echo "$is" >"$PEER_RX"
 		peers | while read -r k a m e; do
 			[ "$m" != - ] || continue
+			# bytes came since the last look: it lives, whatever the clock says of its handshake
+			b=$(echo "$was" | awk -v k="$k" '$1 == k { print $2; exit }')
+			[ -n "$b" ] && [ "$b" != "$(echo "$is" | awk -v k="$k" '$1 == k { print $2; exit }')" ] && continue
 			h=$(handshake_age "$k")
 			[ "$h" -ge 0 ] && [ "$h" -lt $STALE_S ] && continue
 			list=$(GET_WAIT=4 rec_endpoints "$m" </dev/null) || continue
@@ -552,7 +594,7 @@ removed_tick() {
 	# $1 = now (tests, the station's «now»): the stations removed from the camera's group, asked from the cloud with
 	# the camera's pass, dropped here. FLIGHT SAFETY: only while a fresh note of the station says «not armed».
 	meet_on && [ -s "$PASS" ] && [ -s "$PEERS" ] || return 0
-	[ "$(armed_note)" = 0 ] || return 0
+	on_ground || return 0
 	now=$(uptime_s)
 	last=$(cat "$REMOVED_STATE" 2>/dev/null)
 	[ -n "$1" ] || [ -z "$last" ] || [ $((now - last)) -ge $REMOVED_S ] || return 0
@@ -565,8 +607,8 @@ removed_tick() {
 	keep=$(peers | awk -v g="$(echo $gone)" 'BEGIN { n = split(g, x, " "); for (i = 1; i <= n; i++) r[x[i]] = 1 }
 		!($1 in r)')
 	[ "$keep" = "$(peers)" ] && return 0
-	[ "$(armed_note)" = 0 ] || return 0 # armed while the cloud answered: not now
-	echo "$keep" | awk NF | peers_write
+	on_ground || return 0 # armed while the cloud answered: not now
+	echo "$keep" | awk NF | peers_write || return 0
 	logger -t uhwg "removed from the group, dropped: $(echo $gone)"
 }
 
@@ -579,6 +621,10 @@ turn() {
 	if [ -e "$KICK" ]; then
 		rm -f "$KICK"
 		[ -n "$KICKED" ] || kick
+	fi
+	if [ ! -d "$NET/$DEV" ] && [ ! -e "$DOWN" ] && [ -s "$CONF" ]; then
+		failed=$(cat "$UP_FAILED" 2>/dev/null)
+		[ $(($(uptime_s) - ${failed:--100000})) -ge $UP_AGAIN_S ] && { up || uptime_s >"$UP_FAILED"; }
 	fi
 	[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || return 0
 	if [ -z "$(hub_key)" ]; then
@@ -633,8 +679,11 @@ dhcp_client() {
 
 dhcp_again() {
 	# $1 = why. The lease given back (the address goes) and a new one asked for; no client → a new one, in the
-	# background (ifup's gives up for good when no server answers at boot).
-	if dhcp_client; then
+	# background. While a station says «armed» or «unknown» the address stays: the server is only asked.
+	if dhcp_client && maybe_armed; then
+		logger -t uhwg "$1: DHCP renewed, the address stays (maybe armed)"
+		kill -USR1 "$pid" 2>/dev/null
+	elif dhcp_client; then
 		logger -t uhwg "$1: DHCP again"
 		kill -USR2 "$pid" 2>/dev/null
 		sleep 1
@@ -685,8 +734,11 @@ hub_silent() {
 		[ "$silent" = 0 ] && silent=$now
 		if [ "$c" = 1 ] && [ $((now - silent)) -ge $SILENT_S ] && [ "$now" -ge "$next" ] && dhcp_eth; then
 			next=$((now + DHCP_AGAIN_S))
-			gateway_answers
-			[ $? = 1 ] && dhcp_again "hub silent $((now - silent)) s, no gateway"
+			# a station's fresh note: it reaches the camera past the dead router, so nothing is touched
+			if ! maybe_armed; then
+				gateway_answers
+				[ $? = 1 ] && dhcp_again "hub silent $((now - silent)) s, no gateway"
+			fi
 		fi
 	fi
 	echo "$c $silent $next" >"$LINK"
@@ -748,29 +800,35 @@ status() {
 	echo "handshake=$(handshake_age)"
 	wg show "$DEV" transfer 2>/dev/null | awk -v k="$(hub_key)" '$1 == k { print "rx=" $2; print "tx=" $3; exit }'
 	echo "peers=$(peers | grep -c .)"
+	echo "flash_free_kb=$(flash_free_kb "$R/etc")"
 	echo "pass=$([ -s "$PASS" ] && echo set || echo none)"
 }
 
 case "$1" in
 pubkey) wg pubkey <"$KEY" ;;
 set)
-	mkdir -p "$R/etc/uhyliant"
+	mkdir -p "$R/etc/uhyliant" "$RUN"
 	chmod 700 "$R/etc/uhyliant"
-	cat >"$CONF.new"
-	if ! check "$CONF.new"; then
-		rm -f "$CONF.new"
+	(umask 077 && cat >"$RUN/uhwg.set")
+	if ! check "$RUN/uhwg.set"; then
+		rm -f "$RUN/uhwg.set"
 		echo "bad config" >&2
 		exit 2
 	fi
-	chmod 600 "$CONF.new"
-	mv "$CONF.new" "$CONF"
+	not_armed || { rm -f "$RUN/uhwg.set"; exit 3; }
+	keep "$CONF" 600 <"$RUN/uhwg.set"
+	r=$?
+	rm -f "$RUN/uhwg.set"
+	[ $r = 0 ] || { no_room wg.conf; exit 4; }
 	;;
 up) up ;;
 down)
+	: >"$DOWN"
 	ip link del dev "$DEV" 2>/dev/null
 	true
 	;;
 restart)
+	not_armed || exit 3
 	if [ -x "$R/etc/init.d/S42uhwg" ]; then "$R/etc/init.d/S42uhwg" restart; else
 		ip link del dev "$DEV" 2>/dev/null
 		up
@@ -778,7 +836,7 @@ restart)
 	;;
 clear)
 	# «Втрачено» (camera_lost.py): the camera forgets every station and its cloud pass too
-	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX" "$KICK" "$PEERS" "$PASS" "$PEER_STATE" "$REMOVED_STATE"
+	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX" "$KICK" "$PEERS" "$PASS" "$PEER_STATE" "$REMOVED_STATE" "$PEER_RX"
 	ip link del dev "$DEV" 2>/dev/null
 	true
 	;;
@@ -800,7 +858,10 @@ token)
 	case "$2" in
 	set) token_set ;;
 	hash) token_hash ;;
-	clear) rm -f "$PASS" "$REMOVED_STATE" ;;
+	clear)
+		not_armed || exit 3
+		rm -f "$PASS" "$REMOVED_STATE"
+		;;
 	*) echo "usage: uhwg token set|hash|clear" >&2 && exit 1 ;;
 	esac
 	;;

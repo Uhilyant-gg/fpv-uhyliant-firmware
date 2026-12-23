@@ -53,7 +53,25 @@ REQUIRED = [
     "usr/bin/uhssh",
     "etc/init.d/S51uhssh",
     "etc/init.d/S97uhagent",
+    "etc/init.d/S38uhmac",
+    "usr/bin/uhmac",
+    "etc/init.d/S41uhnetwatch",
+    "usr/bin/uhnetwatch",
+    "etc/init.d/S50dropbear",
+    "etc/init.d/S96uhwbwatch",
+    "usr/bin/uhwbwatch",
+    "etc/init.d/S98uhkeep",
+    "usr/bin/uhkeep",
+    "usr/bin/uhtime",
+    "usr/share/uhyliant/uh.sh",
 ]
+# What must also be executable (everything else in REQUIRED is read, not run).
+PROGRAMS = ("usr/bin/", "etc/init.d/", "usr/share/udhcpc/default.script")
+# Nothing that runs at boot or at a new address may ask the internet for the time and wait (audit 2.1.48, W2): uhtime
+# does it in the background.
+BOOT_SCRIPTS = ["usr/share/udhcpc/default.script", "usr/share/udhcpc/default.script.d/*", "etc/init.d/*",
+                "etc/network/*/*", "etc/rc.local"]
+ASKS_TIME = re.compile(r"\b(?:ntpd|ntpdate|rdate|sntp|chronyd)\b")
 # Waybeam keys every image must set again after an update (S01uhforget, waybeam-image.conf), and the ones it must
 # leave to the station (set live).
 IMAGE_KEYS = [
@@ -122,6 +140,20 @@ def check_image_conf(target: Path, waybeam: dict) -> list[str]:
     return errors
 
 
+def check_boot(target: Path) -> list[str]:
+    errors = []
+    for pattern in BOOT_SCRIPTS:
+        for path in sorted(target.glob(pattern)):
+            if not path.is_file():
+                continue
+            code = [x for x in path.read_text(errors="replace").splitlines() if not x.lstrip().startswith("#")]
+            if any(ASKS_TIME.search(line) for line in code):
+                errors.append(f"{path.relative_to(target).as_posix()} asks for internet time: the boot must not wait (uhtime)")
+    if '>>"$LOG_PATH"' not in (target / "etc/init.d/S95waybeam").read_text():
+        errors.append("S95waybeam must append to waybeam.log: uhwbwatch cuts it while it is written")
+    return errors
+
+
 def agent_check(binary: bytes, md5: str | None) -> list[str]:
     """The image's agent is the station's own build, byte for byte (owner 2026-12-15; drone check 2.1.24): its md5 is
     AGENT_MD5 of openipc.lock (tools/sync_agent.py). Hardened by the station's build: a static PIE (ET_DYN) with the
@@ -178,6 +210,9 @@ def check(
         for rel in REQUIRED:
             if not (target / rel).exists():
                 errors.append(f"missing {rel}")
+            elif rel.startswith(PROGRAMS) and not (target / rel).stat().st_mode & 0o111:
+                errors.append(f"not executable: {rel}")
+        errors += check_boot(target)
         for rel in FORBIDDEN:
             if (target / rel).exists():
                 errors.append(f"must not be in the image: {rel}")
