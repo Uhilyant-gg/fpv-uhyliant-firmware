@@ -581,10 +581,18 @@ update() {
 	if [ "$GOOD_SLOT" != "$SLOT" ]; then
 		set_good "$SLOT" "$SLOT=$(version)" || die write "the good copy's record does not stick; nothing else was written"
 	fi
+	u_held=0
+	in_slot "$u_to" && u_held=1
 	if [ -n "$TRY_SLOT" ]; then
-		clear_tries || die write "the tries do not clear; nothing else was written"
+		# An erase cut halfway can give the used tries back and leave the record: the loader would start a refused
+		# image again. So that copy stops being one that starts before its tries are cleared.
+		if [ $u_held = 0 ]; then
+			ones $BLOCK >"$WORK/blank"
+			put_sure "$WORK/blank" "$(kernel_at "$u_to")" || die write "the other copy cannot be written; the camera stays as it was"
+		fi
+		clear_tries || die write "the tries do not clear; the camera stays as it was"
 	fi
-	if in_slot "$u_to"; then
+	if [ $u_held = 1 ]; then
 		log "copy $u_to already holds this image: not written again"
 	else
 		write_slot "$u_to" || die write "the other copy does not read back as the image; the camera stays as it was"

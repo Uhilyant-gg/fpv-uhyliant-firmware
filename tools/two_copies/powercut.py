@@ -21,10 +21,8 @@ from .camera import (
     WAYBEAM,
     A_KERNEL,
     A_ROOTFS,
-    B_KERNEL,
     B_ROOTFS,
     BLOCK,
-    CHIP,
     COPY,
     ENV,
     GOOD,
@@ -266,6 +264,7 @@ def cut_everywhere(bench: Bench, scenarios: list[Scenario], told=lambda words: N
             step = steps[-1]
             if scenario.files:
                 step.blocks += 1
+                last = n
             elif n != last:
                 step.seconds += ERASE_S if data is None else PROGRAM_S * len(data) / BLOCK
                 step.blocks += data is None or len(data) < BLOCK
@@ -274,6 +273,46 @@ def cut_everywhere(bench: Bench, scenarios: list[Scenario], told=lambda words: N
             end = ends[job, digest]
             step.ends[end] = step.ends.get(end, 0) + 1
     return steps
+
+
+# What may be wrong with a camera after a cut, and the only places where it is accepted (scenario, region, words; ""
+# = any). All of them are in the design's list of risks; anything else fails the run.
+BAD = (
+    "не стартує",
+    "НЕСКІНЧЕННО",
+    "другий старт",
+    "ЧУЖА ВЕРСІЯ",
+    "НАЛАШТУВАННЯ ВТРАЧЕНО",
+    "НАЛАШТУВАННЯ ЛИШЕ В ПАМ’ЯТІ",
+    "ВІДЕО НЕ СТАРТУЄ",
+    "ЗАВАНТАЖУВАЧ БЕЗ АДРЕСИ КАМЕРИ",
+)
+KNOWN = (
+    # The loader's settings are one block: 0.2 s, once in a camera's life for each.
+    ("Запитання завантажувачу", "налаштування завантажувача", "ЗАВАНТАЖУВАЧ БЕЗ АДРЕСИ КАМЕРИ"),
+    ("Перехід на дві копії", "налаштування завантажувача", "ЗАВАНТАЖУВАЧ БЕЗ АДРЕСИ КАМЕРИ"),
+    # The packed settings go over the first block of the old settings part: 0.2 s, once.
+    ("Перехід на дві копії", "система A", "НАЛАШТУВАННЯ ВТРАЧЕНО"),
+    # OpenIPC's /init erases the settings part and then writes them back from memory, as after every update until now.
+    ("До однієї копії: перший старт: налаштування на місце", "", "НАЛАШТУВАННЯ ВТРАЧЕНО"),
+    # The stock firmware lies over both copies.
+    ("Стандартна прошивка (sysupgrade)", "", "не стартує"),
+    # S01uhforget rewrites waybeam.json in place (audit W1, repaired apart from this): remove the line with that repair.
+    ("", "файли налаштувань", "ВІДЕО НЕ СТАРТУЄ"),
+)
+
+
+def unexpected(steps: list[Step]) -> list[str]:
+    out = []
+    for step in steps:
+        for end, count in step.ends.items():
+            for word in BAD:
+                if word in end and not any(
+                    scenario in ("", step.scenario) and where in ("", step.region) and word == words
+                    for scenario, where, words in KNOWN
+                ):
+                    out.append(f"{step.scenario}, {step.region}: {end} ({count})")
+    return out
 
 
 def table(steps: list[Step]) -> str:
@@ -361,6 +400,11 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
     start("Повернення на справну копію", third)
     expect(camera.image == third and camera.status()["state"] == "failed", "the way back")
     camera.station = True
+    # A new image over the refused one, whose tries are all used.
+    chip = camera.chip.read_bytes()
+    tool("Оновлення після невдалого", "install", packages[second.version], versions=[third, second], end="reboot")
+    camera.chip.write_bytes(chip)
+    expect(camera.run_up() and camera.image == third, "the chip put back")
     # The loader's settings lost: its own defaults start copy A, whose guard puts them back.
     chip = camera.chip.read_bytes()
     camera.write(ENV, bytes(BLOCK))

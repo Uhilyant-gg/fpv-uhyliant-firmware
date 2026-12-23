@@ -51,7 +51,7 @@ class TwoCopies(unittest.TestCase):
         home = Path(SANDBOX)
         cls.old = Image.make("2.1.48", knows=False)
         cls.first, cls.second = Image.make("2.1.49"), Image.make("2.1.50")
-        images = [cls.old, cls.first, cls.second]
+        images = [cls.old, cls.first, cls.second, Image.make("2.1.51")]
         loader = Loader(home / "u-boot", cls.where / "starts")
         cls.bench = Bench(loader, home / "busybox/busybox", *build(cls.where), images, cls.where)
         cls.packages = {i.version: i.package(cls.where / f"{i.version}.tgz") for i in images}
@@ -261,6 +261,31 @@ class TwoCopies(unittest.TestCase):
         self.assertLessEqual(len(erased), 9)
         self.assertEqual(camera.events(), [])
 
+    def test_a_cut_while_old_tries_are_cleared_never_starts_the_refused_copy(self):
+        """After a failed trial its three marks are used. An erase of uh_tries cut halfway gives the marks back and leaves
+        the record: the loader tries that copy again, so by then it must not be a copy that starts."""
+        camera = self.camera(self.pending, up=False)
+        camera.station = False
+        self.assertEqual(camera.run_up(6), ["up:2.1.49"] * 3 + ["up:2.1.50"])
+        self.assertEqual(camera.status()["state"], "failed")
+        camera.station = True
+        chip = bytearray(camera.chip.read_bytes())
+        camera.operations()
+        camera.tool("install", self.packages["2.1.51"])
+        self.assertIn("done=reboot", camera.said)
+        cut = None
+        for at, data in camera.operations():
+            if at == TRIES and data is None and cut is None:
+                cut = bytes(chip[:TRIES]) + b"\xff" * (BLOCK // 2) + bytes(chip[TRIES + BLOCK // 2 :])
+            block = at // BLOCK * BLOCK
+            if data is None:
+                chip[block : block + BLOCK] = b"\xff" * BLOCK
+            else:
+                chip[at : at + len(data)] = data
+        self.assertIsNotNone(cut, "the old tries are cleared")
+        camera = self.camera(cut, up=False)
+        self.assertEqual(camera.run_up()[-1], "up:2.1.50")
+
     # ---- an older station
 
     def test_an_older_station_s_sysupgrade(self):
@@ -296,7 +321,7 @@ class Neighbours(unittest.TestCase):
         overlay = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
         for name in ("uhguard", "uhnetwatch", "uhwbwatch"):
             text = (overlay / name).read_text()
-            self.assertIn("uhupgrade.lock/pid", text, name)
+            self.assertIn("/tmp/uhupgrade.lock}/pid", text, name)
             self.assertGreaterEqual(text.count("updating"), 2, f"{name}: defined and asked")
 
     def test_the_tool_parses(self):
