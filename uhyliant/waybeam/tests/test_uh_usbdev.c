@@ -447,8 +447,50 @@ static void test_y16(void)
 	assert(hi > lo);
 }
 
+/* Pictures of a device giving `src` a second, each up to `jitter` ms early or late: how many a second are taken. */
+static double paced(double src, uint32_t want, int jitter)
+{
+	UhUsbPace p = {0, 0, 0};
+	uint32_t taken = 0, seed = 7;
+	for (int i = 0; i < (int)(src * 60); i++) {
+		seed = seed * 1103515245u + 12345u;
+		int off = jitter ? (int)((seed >> 16) % (2000u * (uint32_t)jitter)) - 1000 * jitter : 0;
+		taken += (uint32_t)uh_usb_pace(&p, (uint64_t)(1000000 + i * 1e6 / src + off), want);
+	}
+	return taken / 60.0;
+}
+
+/* Bench 2.1.48 bug 3: 25 allowed gave 13 pictures, 17 gave 9,5. A picture a few ms early was refused and the next one
+ * came a whole source picture later. */
+static void test_pace(void)
+{
+	static const double SRC[] = {50, 30, 25, 9};
+	static const uint32_t WANT[] = {25, 17, 13, 10, 5};
+	for (int s = 0; s < 4; s++)
+		for (int w = 0; w < 5; w++)
+			for (int j = 0; j <= 6; j += 2) {
+				double should = WANT[w] < SRC[s] ? WANT[w] : SRC[s], got = paced(SRC[s], WANT[w], j);
+				if (got < should * 0.96 || got > should * 1.05)
+					printf("src %.0f want %u jitter %d: %.1f\n", SRC[s], WANT[w], j, got);
+				assert(got >= should * 0.96 && got <= should * 1.05);
+			}
+	/* a silence is not made up for with a burst, a clock set back does not stop the pictures */
+	UhUsbPace p = {0, 0, 0};
+	uint64_t t = 1000000;
+	int n = 0;
+	for (int i = 0; i < 50; i++, t += 20000)
+		(void)uh_usb_pace(&p, t, 10);
+	t += 5000000;
+	for (int i = 0; i < 50; i++, t += 20000)
+		n += uh_usb_pace(&p, t, 10);
+	assert(n >= 10 && n <= 11);
+	assert(uh_usb_pace(&p, 5, 10));
+	assert(uh_usb_pace(&p, 6, 0)); /* no limit */
+}
+
 int main(void)
 {
+	test_pace();
 	test_grabber();
 	test_capture_cards();
 	test_pick();

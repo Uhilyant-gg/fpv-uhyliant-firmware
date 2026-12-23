@@ -922,8 +922,9 @@ void uh_mjpeg_gov_look(UhMjpegGov *g, const UhMjpegLook *l)
 		double now = l->busy - 100.0 * l->cpu_ms / l->ms;
 		if (now < 0)
 			now = 0;
-		/* a full core counts as it is, one peak below that only by half */
-		g->others = g->others < 0 || l->busy >= 97 ? now : (g->others + now) / 2;
+		/* a core full for two looks counts as it is, one peak only by half */
+		g->others = g->others < 0 || (l->busy >= 97 && g->full) ? now : (g->others + now) / 2;
+		g->full = l->busy >= 97;
 	}
 	if (g->ms > 0 && g->others >= 0)
 		carry = (UH_MJPEG_BUSY_MAX - g->others) * 10.0 / g->ms;
@@ -931,12 +932,13 @@ void uh_mjpeg_gov_look(UhMjpegGov *g, const UhMjpegLook *l)
 	by_heat = HEAT_FPS[g->heat] < l->want;
 	cap = by_heat ? HEAT_FPS[g->heat] : l->want;
 	target = carry <= 0 ? 0 : (carry < cap ? (uint32_t)carry : cap);
-	if (target < UH_MJPEG_FPS_MIN && target < l->want)
-		target = 0;
+	g->over = target < UH_MJPEG_FPS_MIN && target < l->want ? g->over + 1 : 0;
+	if (g->over) /* the least while it may pass, then a pause; the heat's pause at once; out of a pause only with room */
+		target = g->over > UH_MJPEG_OVER_S || !cap || !g->fps ? 0 : (cap < UH_MJPEG_FPS_MIN ? cap : UH_MJPEG_FPS_MIN);
 	g->why = target >= l->want ? UH_MJPEG_FREE : (target < cap ? UH_MJPEG_CPU : UH_MJPEG_HEAT);
 	if (target <= g->fps) {
 		if (target < g->fps && target < cap)
-			g->wait = 5; /* it was too much: not again at the first quiet second */
+			g->wait = 3; /* it was too much: not again at the first quiet second */
 		g->fps = target;
 		g->good = 0;
 		return;
@@ -945,7 +947,7 @@ void uh_mjpeg_gov_look(UhMjpegGov *g, const UhMjpegLook *l)
 		g->good = 0; /* out of a pause only with some room to spare */
 		return;
 	}
-	if (++g->good < (g->fps ? g->wait : 10))
+	if (++g->good < (g->fps ? g->wait : UH_MJPEG_BACK_S))
 		return;
 	g->good = 0;
 	if (g->wait > 1)

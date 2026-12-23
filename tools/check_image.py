@@ -45,6 +45,7 @@ REQUIRED = [
     "usr/share/uhyliant/meet-ca.pem",
     "usr/bin/curl",
     "etc/init.d/S60uhuvc",
+    "usr/bin/uhusb",
     "usr/bin/uhlastlog",
     "usr/bin/uhplanned",
     "etc/init.d/S03uhlastboot",

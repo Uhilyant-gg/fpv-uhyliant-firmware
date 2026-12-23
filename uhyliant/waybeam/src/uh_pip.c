@@ -44,6 +44,9 @@
 #ifndef UH_PIP_CONF /* (the host test keeps its own) */
 #define UH_PIP_CONF "/etc/uhpip.conf"
 #endif
+#ifndef UH_PIP_USB_STATE
+#define UH_PIP_USB_STATE "/tmp/uhusb" /* uhusb: a device is plugged in and the kernel cannot reach it */
+#endif
 #define UH_PIP_SCAN_MS 2000     /* look for a USB camera this often */
 #define UH_PIP_BUFS 3
 #define UH_PIP_SILENT_US 5000000u /* a started device without a picture for this long is started again… */
@@ -326,6 +329,19 @@ static void usb_ids(int n, uint16_t *vid, uint16_t *pid)
 			*out[i] = (uint16_t)v;
 		fclose(f);
 	}
+}
+
+/* Something is plugged in and does not answer the kernel at all (no /dev/video; uhusb starts the port again). */
+static int usb_stuck(void)
+{
+	char line[32] = "";
+	FILE *f = fopen(UH_PIP_USB_STATE, "r");
+	if (!f)
+		return 0;
+	if (!fgets(line, sizeof(line), f))
+		line[0] = '\0';
+	fclose(f);
+	return !strncmp(line, "state=stuck", 11) || !strncmp(line, "state=waiting", 13);
 }
 
 /* The device with this "vvvv:pppp" is plugged in (from sysfs: nothing is asked of any device). */
@@ -660,6 +676,7 @@ static void *worker(void *arg)
 	uint64_t last_pic = 0;       /* its last picture, or when it was started */
 	uint64_t patience = UH_PIP_SILENT_US;
 	uint64_t refused_at = 0;     /* a format not taken is asked for again then */
+	int stuck = 0;               /* no device, and one that does not answer the kernel (usb_stuck) */
 	(void)arg;
 	memset(&mj, 0, sizeof(mj));
 
@@ -713,6 +730,7 @@ static void *worker(void *arg)
 				refused_at = 0;
 			}
 			chosen_there = set.dev[0] && usb_there(set.dev);
+			stuck = u.fd < 0 && usb_stuck();
 		}
 
 		/* the own stream's quality: the station's preset, the agent's link level, the device's own size */
@@ -792,7 +810,7 @@ static void *worker(void *arg)
 			if (mj.dec || mj.niced)
 				mjpg_stop(&mj);
 			set_error(silent || u.refused ? "usb-stream"
-				: (u.fd < 0 ? "no-usb" : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
+				: (u.fd < 0 ? (stuck ? "usb-stuck" : "no-usb") : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
 			usleep(200000);
 			continue;
 		}
