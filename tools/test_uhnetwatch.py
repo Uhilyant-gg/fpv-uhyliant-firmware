@@ -11,6 +11,7 @@ from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
 
+os.environ["UH_LIB"] = str(Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/share/uhyliant/uh.sh")
 # Stand-ins: each records its call in $UHT/calls and answers from files under $UHT.
 STANDINS = {
     "fw_printenv": '[ "$1" = -n ] && shift\nf="$UHT/env/$1"\n[ -f "$f" ] || exit 1\ncat "$f"\n',
@@ -26,7 +27,7 @@ STANDINS = {
     "reboot": 'echo "reboot $*" >>"$UHT/calls"\n',
     "sleep": "exit 0\n",
     "sync": "exit 0\n",
-    "logread": 'echo "the last log line"\n',
+    "logread": 'echo "the last log line from 203.0.113.77"\n',
 }
 
 
@@ -148,7 +149,45 @@ class UhnetwatchTest(Base):
         self.assertIn("dead=120", last)
         self.assertIn("restarts=1", last)
         self.assertEqual((self.root / "etc/netwatch.count").read_text().strip(), "1")
-        self.assertIn("the last log line", (self.root / "etc/lastlog.txt").read_text())
+        log = (self.root / "etc/lastlog.txt").read_text()
+        self.assertIn("the last log line", log)
+        self.assertNotIn("203.0.113", log, "no address on the flash")
+
+    def test_the_agents_numbers_are_kept_beside_the_log(self):
+        (self.root / "run/uhtape").write_text("up=900 temp=612\n")
+        self.ticks(24)
+        self.assertIn("# tape\nup=900 temp=612", (self.root / "etc/lastlog.txt").read_text())
+
+    def test_a_silent_router_with_frames_arriving_is_a_live_network(self):
+        """Audit 2.1.48 W3: PC and camera on one switch, the router off: the video worked and the camera restarted."""
+        for i in range(60):
+            self.set_link(rx=100 + i)
+            self.ticks(1)
+        self.assertFalse(self.restarted())
+        self.assertNotIn("ip link set eth0 down", self.calls())
+
+    def fresh(self, name, armed):
+        (self.root / "run" / name).write_text(f"at=990\narmed={armed}\nstation=x\n")
+
+    def test_no_bounce_and_no_restart_on_any_fresh_note_armed_or_unknown(self):
+        for name in ("uh_station", "uh_station.0a1b2c3d"):
+            for armed in ("1", "u"):
+                self.fresh("uh_station.ffff0000", 0)
+                self.fresh(name, armed)
+                self.ticks(26)
+                self.assertFalse(self.restarted(), (name, armed))
+                self.assertNotIn("ip link set eth0 down", self.calls(), (name, armed))
+                for old in (self.root / "run").iterdir():
+                    old.unlink()
+
+    def test_unknown_waits_15_min_after_the_last_word(self):
+        """The network dead, the last word «unknown» long ago: maybe in the air, so not in 2 min; but a camera that
+        nobody reads the arm state of must come back some day."""
+        (self.root / "run/uh_station").write_text("at=800\narmed=u\nstation=x\n")
+        self.ticks(120)  # 10 min
+        self.assertFalse(self.restarted())
+        self.ticks(61)
+        self.assertTrue(self.restarted())
 
     def test_restarts_in_a_row_wait_longer(self):
         (self.root / "etc/netwatch.count").write_text("1\n")

@@ -1,0 +1,11 @@
+#!/bin/sh
+# FPV Uhyliant: our own watchers are started again when they die (uhkeep).
+case "$1" in
+start) start-stop-daemon -S -b -q -x /usr/bin/uhkeep ;;
+stop) killall uhkeep 2>/dev/null ;;
+restart | reload) ;;
+*)
+	echo "Usage: $0 {start|stop}"
+	exit 1
+	;;
+esac

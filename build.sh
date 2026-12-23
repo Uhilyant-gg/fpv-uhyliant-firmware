@@ -71,6 +71,15 @@ cat "$ROOT/uhyliant/waybeam-pip.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 cp "$ROOT/uhyliant/waybeam-ipv6.patch" "$SRC/general/package/waybeam/uhyliant/"
 cat "$ROOT/uhyliant/waybeam-ipv6.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 
+# OpenIPC's packages «HEAD»: our pinned commits instead.
+pin() {
+	grep -q "^$2_VERSION = HEAD\$" "$SRC/general/package/$1/$1.mk"
+	sed -i "s/^$2_VERSION = HEAD\$/$2_VERSION = $3/" "$SRC/general/package/$1/$1.mk"
+}
+pin ipctool IPCTOOL "$IPCTOOL_COMMIT"
+pin sigmastar-osdrv-sensors SIGMASTAR_OSDRV_SENSORS "$SENSORS_COMMIT"
+pin yaml-cli YAML_CLI "$YAML_CLI_COMMIT"
+
 # 4. Build. Reproducible: fixed timestamps for every file in the image.
 export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)
 export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)
@@ -83,6 +92,15 @@ export BUILD_ID="uhyliant-$GIT_HASH"
 TAG=$(git -C "$ROOT" tag --points-at HEAD 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
 RELEASE=${TAG#v}
 export UHYLIANT_VERSION=${UHYLIANT_VERSION:-${RELEASE:-0.0.0-dev-$GIT_HASH}}
+# Every source is the listed one before anything is compiled (tools/check_downloads.py). A release is compiled anew,
+# not taken from the compiler cache that other branches' runs fill.
+if [ "$BOARD" = ssc30kq_uhyliant ]; then
+	python3 "$ROOT/tools/check_downloads.py" prune "$DL" "$ROOT/downloads.sha256"
+	say "sources"
+	(cd "$SRC" && make BOARD="$BOARD" br-source)
+	python3 "$ROOT/tools/check_downloads.py" check "$DL" "$ROOT/downloads.sha256"
+fi
+[ -z "$RELEASE" ] || export CCACHE_DISABLE=1
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran

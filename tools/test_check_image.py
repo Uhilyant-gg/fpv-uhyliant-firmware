@@ -34,10 +34,12 @@ class CheckImage(unittest.TestCase):
             path = self.target / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x")
+            path.chmod(0o755)
         (self.target / "etc/shadow").write_text("root:*:19477::::::\n")
         (self.target / "etc/init.d/S50dropbear").write_text(
             'DAEMON_ARGS="-R -k -K 300 -s -g"\nlisten=$(/usr/bin/uhssh args)\n'
         )
+        (self.target / "etc/init.d/S95waybeam").write_text('"$DAEMON_PATH" >>"$LOG_PATH" 2>&1 &\n')
         (self.target / "usr/bin/uhagent").write_bytes(HARDENED_AGENT)
         (self.target / "etc/waybeam.json").write_text(
             json.dumps(
@@ -79,6 +81,44 @@ class CheckImage(unittest.TestCase):
         info, errors = self.check()
         self.assertEqual(errors, [])
         self.assertEqual(info["kernel_size"], 64 + 1000)
+
+    def test_every_script_of_ours_is_required(self):
+        """Audit 2.1.48 W17: an image without the network or the video watcher passed."""
+        overlay = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
+        ours = [p.relative_to(overlay).as_posix() for p in overlay.rglob("*") if p.is_file()]
+        ours = [p for p in ours if p.startswith(("etc/init.d/", "usr/bin/", "usr/share/udhcpc/")) or p.endswith(".sh")]
+        self.assertGreater(len(ours), 25)
+        self.assertEqual([p for p in ours if p not in check_image.REQUIRED], [])
+
+    @unittest.skipIf(sys.platform == "win32", "file modes")
+    def test_a_program_that_cannot_be_executed(self):
+        for rel in ("usr/bin/uhnetwatch", "etc/init.d/S96uhwbwatch", "usr/share/udhcpc/default.script.d/uhwg"):
+            (self.target / rel).chmod(0o644)
+            _, errors = self.check()
+            self.assertIn(f"not executable: {rel}", errors)
+            (self.target / rel).chmod(0o755)
+
+    def test_nothing_in_the_boot_waits_for_internet_time(self):
+        """Audit 2.1.48 W2: up to 10 s at every boot without internet, everything after the network waited."""
+        for rel, line in (
+            ("usr/share/udhcpc/default.script", "\t\ttimeout -k 2 10 ntpd -q -N -n"),
+            ("usr/share/udhcpc/default.script.d/uhwg", "ntpd -q"),
+            ("etc/init.d/S42uhwg", "busybox ntpd -q -n -p 192.0.2.1"),
+            ("etc/init.d/S99other", "rdate -s time.example.org"),
+            ("etc/network/if-up.d/time", "/usr/sbin/ntpdate pool"),
+        ):
+            path = self.target / rel
+            was = path.read_text() if path.exists() else None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\n# ntpd in a comment is fine\n{line}\n")
+            _, errors = self.check()
+            self.assertTrue(any("internet time" in e and rel in e for e in errors), (rel, errors))
+            path.write_text("#!/bin/sh\n# ntpd in a comment is fine\n") if was is None else path.write_text(was)
+        self.assertEqual(self.check()[1], [])
+
+    def test_the_video_services_log_can_be_cut_short(self):
+        (self.target / "etc/init.d/S95waybeam").write_text('"$DAEMON_PATH" > "$LOG_PATH" 2>&1 &\n')
+        self.assertTrue(any("waybeam.log" in e for e in self.check()[1]))
 
     def test_version_is_ours(self):
         (self.out / "os-release").write_text(

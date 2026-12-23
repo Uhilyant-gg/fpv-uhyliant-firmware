@@ -23,12 +23,18 @@
 # hand), nothing during sysupgrade.
 # Power-on → first frame (audit 2026-12-15): the uptime at which the encoder first delivered frames is noted once per
 # boot in /tmp/uhboot («firstframe=<s>»; the agent tells the station in its line «uh_boot»).
+# When nothing of this helps (audit 2.1.48, W4: 33 starts in 5 min and so on for ever): no video for PLAN_S seconds, and a
+# station says now that the drone is on the ground (uh.sh, the notes; never on «armed», «unknown» or no word) = ONE
+# restart of the camera with its reason noted (uhplanned video), then none for an hour of running, whatever happens.
+# Waybeam's log is in RAM and grows only so far (LOG_MAX; S95waybeam appends, so it can be emptied while it is written).
 # State: /tmp/uhwbwatch.state (restarts=, last= uptime of the last start, down= seconds gone now, frozen= seconds the
 # running encoder gave no frames now, frozen_restarts= restarts for that).
 #
 #   uhwbwatch          watch (S96uhwbwatch)
 #   uhwbwatch tick     one look (tests)
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 RUN=${UHWB_RUN:-/tmp}
+DIR=${UHWB_DIR:-/etc/uhyliant}
 INIT=${UHWB_INIT:-/etc/init.d/S95waybeam}
 LOG=${UHWB_LOG:-/tmp/waybeam.log}
 STEP=${UHWB_STEP:-1}
@@ -40,11 +46,16 @@ FROZEN_AGE_S=${UHWB_FROZEN_AGE_S:-25}
 FROZEN_LONG_S=${UHWB_FROZEN_LONG_S:-120}
 STAY_S=30
 WAITS="1 2 5 10"
+PLAN_S=180
+PLAN_AGAIN_S=3600
+LOG_MAX=262144
+LOG_KEEP=65536
 
 STATE=$RUN/uhwbwatch.state
 WORK=$RUN/uhwbwatch.work
 OFF=$RUN/uhwbwatch.off
 BOOTNOTE=$RUN/uhboot
+PLANNED=$DIR/video.restart # there = this camera was restarted for its video less than an hour of running ago
 
 say() { logger -t uhwbwatch "$*"; }
 
@@ -73,8 +84,33 @@ pid_key() {
 	pidof waybeam waybeam-resp waybeam-wd 2>/dev/null | tr ' ' ','
 }
 
-updating() {
-	pidof sysupgrade >/dev/null 2>&1
+last_lines() {
+	# what Waybeam said last, into the system log
+	cat "$LOG.old" "$LOG" 2>/dev/null | tail -n 8 | while IFS= read -r line; do say "waybeam.log: $line"; done
+}
+
+short_log() {
+	size=$(wc -c 2>/dev/null <"$LOG")
+	[ "${size:-0}" -gt $LOG_MAX ] || return 0
+	tail -c $LOG_KEEP "$LOG" >"$LOG.old"
+	: >"$LOG"
+}
+
+# $1 = seconds without video. 0 = the camera restarts now.
+restart_camera() {
+	[ "$now" -lt $PLAN_AGAIN_S ] && [ -e "$PLANNED" ] && return 1
+	armed_now "$RUN/uh_station" "$now"
+	[ "$ARMED" = 0 ] || return 1
+	# noted first: when that cannot be saved there is no restart, else it could go on for ever
+	mkdir -p "$DIR"
+	echo "no video for $1 s" | keep "$PLANNED" || return 1
+	say "no video for $1 s, the starts do not help: restarting the camera"
+	last_lines
+	uhplanned video "the video service did not start for $1 s"
+	reboot
+	# a process stuck in the kernel can hold the ordinary way up
+	sh -c 'sleep 90; reboot -f' </dev/null >/dev/null 2>&1 &
+	return 0
 }
 
 # The wait after attempt number $1 (1 = the first).
@@ -89,12 +125,15 @@ wait_after() {
 }
 
 tick() {
-	seen=0 down=0 wait=0 tries=0 up=0 restarts=0 last=0 pids="" age=0 fz=0 fzt=0 fzr=0 flow=0
+	seen=0 down=0 wait=0 tries=0 up=0 restarts=0 last=0 pids="" age=0 fz=0 fzt=0 fzr=0 flow=0 well=0 gone=0 looks=0
 	[ -f "$WORK" ] && . "$WORK" 2>/dev/null
 	seen=$(num "$seen") down=$(num "$down") wait=$(num "$wait") tries=$(num "$tries")
 	up=$(num "$up") restarts=$(num "$restarts") last=$(num "$last")
 	age=$(num "$age") fz=$(num "$fz") fzt=$(num "$fzt") fzr=$(num "$fzr") flow=$(num "$flow")
+	well=$(num "$well") looks=$(num "$looks")
+	[ "$gone" = 0 ] || return 0 # the camera is restarting
 	now=$(uptime_s)
+	fine=0
 	if alive; then
 		[ $down -gt 0 ] && [ $tries -gt 0 ] && say "the video service runs again (was gone ${down} s)"
 		seen=1 down=0 wait=0
@@ -108,16 +147,17 @@ tick() {
 			age=$((age + STEP))
 		fi
 		if [ -f "$OFF" ] || updating; then
-			fz=0
+			fz=0 fine=1
 		else
 			fps10=$(venc_fps10)
 			if [ -z "$fps10" ]; then
 				fz=0
+				[ $up -ge $STAY_S ] && fine=1
 			elif [ "$fps10" -gt 0 ]; then
 				[ -f "$BOOTNOTE" ] || { printf 'firstframe=%s\n' "$now" >"$BOOTNOTE.new" && mv "$BOOTNOTE.new" "$BOOTNOTE"; }
 				fz=0
 				flow=$((flow + STEP))
-				[ $flow -ge 10 ] && fzt=0
+				[ $flow -ge 10 ] && fzt=0 fine=1
 			elif [ $age -ge $FROZEN_AGE_S ]; then
 				flow=0
 				fz=$((fz + STEP))
@@ -126,30 +166,39 @@ tick() {
 				if [ $fz -ge $limit ]; then
 					fzt=$((fzt + 1)) fzr=$((fzr + 1)) restarts=$((restarts + 1)) last=$now
 					say "the video service runs but gives no frames (${fz} s): restarting it, attempt $fzt"
-					tail -n 8 "$LOG" 2>/dev/null | while IFS= read -r line; do say "waybeam.log: $line"; done
+					last_lines
 					"$INIT" restart >/dev/null 2>&1
 					fz=0 age=0 pids=""
 				fi
 			fi
 		fi
 	elif [ -f "$OFF" ] || updating || { [ $seen = 0 ] && [ "$now" -lt "$GRACE_S" ]; }; then
-		down=0 wait=0 up=0 fz=0 age=0 pids=""
+		down=0 wait=0 up=0 fz=0 age=0 pids="" fine=1
 	else
-		down=$((down + STEP)) up=0 fz=0 age=0 pids=""
+		down=$((down + STEP)) up=0 fz=0 age=0 pids="" flow=0
 		if [ $down -ge $DOWN_S ]; then
 			[ $wait -gt 0 ] && wait=$((wait - STEP))
 			if [ $wait -le 0 ]; then
 				tries=$((tries + 1)) restarts=$((restarts + 1)) last=$now
 				say "the video service is gone (${down} s): starting it again, attempt $tries"
 				# what Waybeam said last (a start overwrites the file)
-				tail -n 8 "$LOG" 2>/dev/null | while IFS= read -r line; do say "waybeam.log: $line"; done
+				last_lines
 				"$INIT" start >/dev/null 2>&1
 				wait=$(wait_after "$tries")
 			fi
 		fi
 	fi
-	printf 'seen=%s\ndown=%s\nwait=%s\ntries=%s\nup=%s\nrestarts=%s\nlast=%s\npids="%s"\nage=%s\nfz=%s\nfzt=%s\nfzr=%s\nflow=%s\n' \
-		"$seen" "$down" "$wait" "$tries" "$up" "$restarts" "$last" "$pids" "$age" "$fz" "$fzt" "$fzr" "$flow" >"$WORK"
+	if [ $fine = 1 ] || [ $well = 0 ]; then
+		well=$now
+		[ "$now" -ge $PLAN_AGAIN_S ] && [ -e "$PLANNED" ] && rm -f "$PLANNED"
+	elif [ $((now - well)) -ge $PLAN_S ]; then
+		restart_camera $((now - well)) && gone=1
+	fi
+	looks=$((looks + 1))
+	[ $((looks % 60)) = 0 ] && short_log
+	printf 'seen=%s\ndown=%s\nwait=%s\ntries=%s\nup=%s\nrestarts=%s\nlast=%s\npids="%s"\nage=%s\nfz=%s\nfzt=%s\nfzr=%s\nflow=%s\nwell=%s\ngone=%s\nlooks=%s\n' \
+		"$seen" "$down" "$wait" "$tries" "$up" "$restarts" "$last" "$pids" "$age" "$fz" "$fzt" "$fzr" "$flow" \
+		"$well" "$gone" "$looks" >"$WORK"
 	printf 'restarts=%s\nlast=%s\ndown=%s\nfrozen=%s\nfrozen_restarts=%s\n' "$restarts" "$last" "$down" "$fz" "$fzr" >"$STATE.new" && mv "$STATE.new" "$STATE"
 }
 

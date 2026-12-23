@@ -1,0 +1,71 @@
+#!/bin/sh
+# FPV Uhyliant: our own watchers are started again when they die (audit 2.1.48, W12: the network, video, tunnel and SSH
+# watchers, the guard, the log keeper and SSH itself were started once at boot, and nobody looked after them).
+# Every STEP seconds: gone at two looks in a row (one may be somebody's restart of it) = started, only the watcher
+# itself: the tunnel, the video and the network are never touched here. uhguard looks after this one the same way.
+# Nothing during a firmware update or while /tmp/uhkeep.off is there (a person at work).
+#
+#   uhkeep          watch (S98uhkeep)
+#   uhkeep tick     one look (tests)
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
+RUN=${UHKP_RUN:-/tmp}
+PIDS=${UHKP_PIDS:-/var/run}
+PROC=${UHKP_PROC:-/proc}
+DROPBEAR=${UHKP_DROPBEAR:-/etc/init.d/S50dropbear}
+STEP=${UHKP_STEP:-10}
+
+named() { pidof "$1" >/dev/null 2>&1; }
+
+by_pid() {
+	# $1 = pid file, $2 = what its command line must hold (a pid can have gone to another program)
+	pid=''
+	[ -f "$PIDS/$1.pid" ] && read -r pid <"$PIDS/$1.pid"
+	[ -n "$pid" ] && tr '\0' ' ' 2>/dev/null <"$PROC/$pid/cmdline" | grep -q "$2"
+}
+
+start() {
+	case "$1" in
+	uhwg-watch) start-stop-daemon -S -b -q -m -p "$PIDS/uhwg-watch.pid" -x /bin/sh -- /usr/bin/uhwg watch ;;
+	uhssh) start-stop-daemon -S -b -q -m -p "$PIDS/uhssh.pid" -x /bin/sh -- /usr/bin/uhssh watch ;;
+	dropbear) "$DROPBEAR" start >/dev/null 2>&1 ;;
+	*) start-stop-daemon -S -b -q -x "/usr/bin/$1" ;;
+	esac
+}
+
+look() {
+	# $1 = the name, the rest = the check
+	name=$1
+	shift
+	if "$@"; then
+		[ -e "$RUN/uhkeep.$name" ] && rm -f "$RUN/uhkeep.$name"
+	elif [ -e "$RUN/uhkeep.$name" ]; then
+		rm -f "$RUN/uhkeep.$name"
+		logger -t uhkeep "$name is gone: started again"
+		start "$name"
+	else
+		: >"$RUN/uhkeep.$name"
+	fi
+}
+
+tick() {
+	if [ -e "$RUN/uhkeep.off" ] || updating; then return 0; fi
+	for watcher in uhnetwatch uhguard uhwbwatch uhlastlog; do look $watcher named $watcher; done
+	look uhwg-watch by_pid uhwg-watch 'uhwg watch'
+	look uhssh by_pid uhssh 'uhssh watch'
+	look dropbear by_pid dropbear dropbear
+	return 0
+}
+
+case "$1" in
+tick) tick ;;
+"" | watch)
+	while :; do
+		sleep "$STEP"
+		tick
+	done
+	;;
+*)
+	echo "Usage: $0 [watch|tick]" >&2
+	exit 2
+	;;
+esac
