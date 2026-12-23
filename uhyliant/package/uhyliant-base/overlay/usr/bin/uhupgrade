@@ -489,20 +489,26 @@ copy_open() { # copy_open SECTOR OUT: the environment out of the copy; 1 when th
 
 # ---------------------------------------------------------------- a package
 
+untar() { # untar PACKAGE TAR-WORDS: the camera's tar cannot unpack gzip by itself (no «z»)
+	t_file=$1
+	shift
+	gunzip -c <"$t_file" 2>/dev/null | tar "$@" 2>/dev/null
+}
+
 # stage PACKAGE: $WORK/image (whole blocks), K_LEN, R_FROM (block), R_LEN, NEW (version). Nothing on the chip changes.
 stage() {
 	say unpack 0
 	[ -s "$1" ] || die package "no package at $1"
-	tar -tzf "$1" >"$WORK/names" 2>/dev/null || die package "the package is damaged"
+	untar "$1" -tf - >"$WORK/names" || die package "the package is damaged"
 	s_names=$(sed 's#^\./##' "$WORK/names")
 	s_image=$(echo "$s_names" | grep -E '^firmware\.bin\.[a-z0-9]+$' | head -n 1)
 	[ -n "$s_image" ] || die package "no firmware.bin in the package"
 	echo "$s_names" | grep -qx uhupgrade || die old-image "this firmware knows no second copy; nothing was written"
-	s_need=$(tar -xzOf "$1" "$s_image" 2>/dev/null | wc -c)
+	s_need=$(untar "$1" -xOf - "$s_image" | wc -c)
 	s_room=$(df -k "$TMP" | awk 'END { print $(NF - 2) }')
 	[ "$s_room" -gt $((s_need / 1024 + 1024)) ] || die room "no room in memory for the image; nothing was written"
-	tar -xzOf "$1" "$s_image" >"$WORK/image" 2>/dev/null || die package "the package does not unpack"
-	s_md5=$(tar -xzOf "$1" "$s_image.md5sum" 2>/dev/null | cut -d' ' -f1)
+	untar "$1" -xOf - "$s_image" >"$WORK/image" || die package "the package does not unpack"
+	s_md5=$(untar "$1" -xOf - "$s_image.md5sum" | cut -d' ' -f1)
 	[ -n "$s_md5" ] && [ "$(md5sum <"$WORK/image" | cut -d' ' -f1)" = "$s_md5" ] ||
 		die package "the image differs from its checksum; nothing was written"
 	[ "$(head -c 4 "$WORK/image" | hex)" = 27051956 ] || die package "no kernel at the start of the image"
@@ -517,7 +523,7 @@ stage() {
 	pad "$WORK/image"
 	R_LEN=$(($(size_of "$WORK/image") - R_FROM * BLOCK))
 	[ "$R_LEN" -le $ROOTFS_SIZE ] || die too-big "the root file system does not fit a copy; nothing was written"
-	NEW=$(tar -xzOf "$1" uhversion 2>/dev/null | tr -cd 'A-Za-z0-9._-' | head -c 40)
+	NEW=$(untar "$1" -xOf - uhversion | tr -cd 'A-Za-z0-9._-' | head -c 40)
 	K_SUM=$(head -c $((R_FROM * BLOCK)) "$WORK/image" | sha256sum | cut -d' ' -f1)
 	R_SUM=$(tail -c +$((R_FROM * BLOCK + 1)) "$WORK/image" | sha256sum | cut -d' ' -f1)
 }
@@ -934,7 +940,7 @@ as_sysupgrade() {
 		echo "Two copies of the firmware: use uhupgrade. Nothing was written."
 		exit 1
 	fi
-	if tar -tzf "$y_file" 2>/dev/null | grep -q 'uImage\.'; then
+	if untar "$y_file" -tf - | grep -q 'uImage\.'; then
 		echo "Two copies of the firmware: back to one first. After the restart, start the stock firmware again."
 		leave
 	else

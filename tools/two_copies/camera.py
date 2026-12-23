@@ -251,6 +251,8 @@ STANDINS = {
     "mount": 'case "$*" in\n*remount,ro*) [ ! -f "$UHC/busy" ] && sed -i "s/ jffs2 rw/ jffs2 ro/" "$UHU_ROOT/proc/mounts" ;;\n'
     '*remount,rw*) sed -i "s/ jffs2 ro/ jffs2 rw/" "$UHU_ROOT/proc/mounts" ;;\nesac\n',
     "chroot": 'shift 2\nexec "$UHC_BUSYBOX" sh "$@"\n',
+    # The camera's busybox is built without «z» in its tar (seen on E3822A, 2026-12-23): gunzip does that part.
+    "tar": 'case "$1" in *z*) echo "tar: invalid option -- z" >&2; exit 1 ;; esac\nexec "$UHC_BUSYBOX" tar "$@"\n',
 }
 
 
