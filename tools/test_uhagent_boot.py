@@ -65,6 +65,29 @@ class UhagentBootTest(unittest.TestCase):
     def lines(self, name):
         return (self.root / name).read_text().splitlines()
 
+    def test_no_agent_before_the_door_is_open(self):
+        """Direct tunnels: a camera that keeps stations asks its cloud who has to go first (uhwg, the door). The start
+        waits beside the boot and comes by itself; a missing uhwg is never «closed»."""
+        uhwg = self.root / "bin" / "uhwg"
+        uhwg.write_text(
+            '#!/bin/sh\ncase "$1" in\ndoor-closed) [ -e "$UHT/closed" ] ;;\n'
+            'door-wait) echo "wait $2" >>"$UHT/calls"; rm -f "$UHT/closed" ;;\nesac\n',
+            newline="\n",
+        )
+        uhwg.chmod(0o755)
+        os.environ["UHAGENT_UHWG"] = str(uhwg)
+        self.addCleanup(os.environ.pop, "UHAGENT_UHWG", None)
+        self.boot()
+        (self.root / "closed").write_text("")
+        self.run_it("start")
+        for _ in range(50):
+            if "ssd" in self.calls():
+                break
+            time.sleep(0.1)
+        calls = self.calls()
+        self.assertLess(calls.index("wait 30"), calls.index("ssd"), "only after the door")
+        self.assertEqual(calls.count("ssd"), 1)
+
     def test_no_boot_file_starts_nothing(self):
         self.run_it("start")
         self.assertNotIn("ssd", self.calls())

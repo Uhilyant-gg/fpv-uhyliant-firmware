@@ -3,6 +3,8 @@
 # next address when the current one gets no handshake, and watches the cable (a new network: DHCP again).
 case "$1" in
 start)
+	# once a boot: a camera that keeps stations asks its cloud who has to go before it admits anybody (uhwg, the door)
+	/usr/bin/uhwg boot
 	/usr/bin/uhwg up
 	start-stop-daemon -S -b -q -m -p /var/run/uhwg-watch.pid -x /bin/sh -- /usr/bin/uhwg watch
 	;;

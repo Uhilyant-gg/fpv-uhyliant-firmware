@@ -2,6 +2,9 @@
 # FPV Uhyliant: the keys that may log in over SSH (no passwords exist on this camera).
 #   uhkeys add "<public key line>"     a station's key (kept in /etc/uhyliant/station_keys)
 #   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment)
+#   uhkeys hangup                      the SSH sessions that are open now are closed (uhwg, after a station was taken
+#                                      out of the camera's group: dropbear does not say whose session is whose, so
+#                                      every one goes; the listener stays and the others log in again)
 #   uhkeys list                        what may log in now
 #   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
@@ -55,7 +58,15 @@ remove)
 	grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
 	apply empty
 	;;
+hangup)
+	main=$(cat "$R/var/run/dropbear.pid" 2>/dev/null)
+	[ -n "$main" ] || exit 0 # which one is the listener is not known: nobody is touched
+	for p in $(${UH_PIDOF:-pidof} dropbear 2>/dev/null); do
+		[ "$p" = "$main" ] || ${UH_KILL:-kill} "$p" 2>/dev/null
+	done
+	logger -t uhkeys "the open sessions closed"
+	;;
 list) cat "$AUTH" 2>/dev/null ;;
 apply) apply ;;
-*) echo "usage: uhkeys add|remove|list|apply" >&2; exit 1 ;;
+*) echo "usage: uhkeys add|remove|hangup|list|apply" >&2; exit 1 ;;
 esac
