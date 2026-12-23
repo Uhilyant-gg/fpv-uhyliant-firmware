@@ -304,6 +304,45 @@ class TwoCopies(unittest.TestCase):
         camera = self.camera(cut, up=False)
         self.assertEqual(camera.run_up()[-1], "up:2.1.50")
 
+    # ---- back to one copy
+
+    def test_the_judge_writes_nothing_while_the_camera_goes_back_to_one_copy(self):
+        """E3822A, 2026-12-23: `leave` was asked for 60 s after the start and ended; until the camera was down the judge of
+        that start took the cleared record of the good copy for one that a power cut had cleared, and wrote it again. The
+        next start had one copy's settings of the loader and a record of two: it kept off the flash, without its keys."""
+        camera = self.camera(self.two)
+        camera.tool("leave")
+        self.assertIn("done=one-copy", camera.said)
+        self.assertEqual(camera.events(), ["reboot"])
+        camera.operations()
+        (camera.root / "proc/uptime").write_text("64.00 1\n")
+        camera.tool("judge")
+        self.assertEqual(camera.operations(), [], "nothing is written any more")
+        self.assertEqual(camera.power_on(), "up")
+        self.assertEqual(camera.status()["layout"], "one")
+        self.assertEqual(camera.settings().get("etc/uhyliant/wg.key"), KEPT["etc/uhyliant/wg.key"])
+
+    def test_one_copy_with_an_old_record_of_two_takes_its_settings(self):
+        """The same camera one start later, or a change to two copies cut while uh_copy was written."""
+        camera = self.camera(self.two)
+        good = camera.read(GOOD, BLOCK)
+        camera.tool("leave")
+        camera.write(GOOD, good)
+        self.assertEqual(camera.power_on(), "up")
+        self.assertEqual(camera.settings().get("etc/uhyliant/wg.key"), KEPT["etc/uhyliant/wg.key"])
+
+    def test_two_copies_without_both_of_the_loader_s_settings_are_left_alone(self):
+        """The loader saves its built-in settings when it finds none. They ask for one copy, but nobody meant it: a mounted
+        settings part would format copy B and the settings away."""
+        chip = bytearray(self.two)
+        for at in (ENV, COPY):
+            chip[at : at + BLOCK] = b"\xff" * BLOCK
+        camera = self.camera(bytes(chip), up=False)
+        self.assertEqual(camera.power_on(), "up")
+        self.assertNotIn("etc/uhyliant/wg.key", camera.settings())
+        self.assertEqual(camera.operations(), [])
+        self.assertEqual(camera.read(ENV + BLOCK, len(chip) - ENV - BLOCK), bytes(chip[ENV + BLOCK :]))
+
     # ---- an older station
 
     def test_an_older_station_s_sysupgrade(self):

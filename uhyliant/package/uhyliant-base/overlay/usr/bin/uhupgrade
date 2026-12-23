@@ -367,6 +367,10 @@ env_ok() {
 		[ -z "$(tail -c +5 "$1" | tr -cd '\n' | hex)" ]
 }
 
+# The loader's settings want one copy, and we wrote them (the question, or `leave`). A loader that lost its settings saves
+# its built-in ones: whole too, but without uh_was.
+one_copy_env() { env_ok "$1" && [ "$(env_get "$1" uh_ab)" != 1 ] && [ -n "$(env_get "$1" uh_was)" ]; }
+
 env_lines() { tail -c +5 "$1" | tr '\000' '\n' | sed '/^$/,$d'; }
 
 env_get() { env_lines "$1" | sed -n "s/^$2=//p" | head -n 1; }
@@ -774,7 +778,8 @@ leave() {
 	env_ok "$WORK/env.now" || die env "the loader's settings cannot be read; nothing was written"
 	l_was=$(env_get "$WORK/env.now" uh_was)
 	[ -n "$l_was" ] || die env "the loader's first settings are not known; nothing was written"
-	{ env_lines "$WORK/env.now" | not_ours && echo "bootcmd=$l_was"; } | env_make "$WORK/env.new" ||
+	# uh_was stays: the next start's guard sees by it that one copy is meant.
+	{ env_lines "$WORK/env.now" | not_ours && echo "uh_was=$l_was" && echo "bootcmd=$l_was"; } | env_make "$WORK/env.new" ||
 		die env "the loader's old settings cannot be made; nothing was written"
 	blob_make "$(settings_mount)" "$WORK/blob" || die settings "the settings cannot be copied; nothing was written"
 	ones $BLOCK >"$WORK/blank"
@@ -847,6 +852,10 @@ judge() {
 	armed && return 1
 	[ "$j_up" -ge $CONFIRM_AFTER ] || return 1
 	if [ -z "$GOOD_SLOT" ]; then
+		# Cleared by `leave`, which has ended while the camera still goes down: the loader's settings know one copy.
+		# A record written now would keep the next start off its settings (E3822A, 2026-12-23).
+		read_at $ENV $BLOCK >"$WORK/env.now"
+		! one_copy_env "$WORK/env.now" || return 0
 		# The power went while the record was written.
 		ZONES="$GOOD-$CHIP"
 		set_good "$SLOT" "$SLOT=$(version)"
@@ -910,6 +919,13 @@ guard_repair() {
 	if ! copy_open "$WORK/copy.now" "$WORK/env.new"; then
 		read_at $GOOD $BLOCK >"$WORK/good.now" || return 0
 		[ -n "$(record_in "$WORK/good.now" good)" ] || return 0
+		# One copy on purpose: a change to two copies that was cut before its end, or a way back that is done. The
+		# settings lie where one copy looks for them, and the record means nothing.
+		read_at $ENV $BLOCK >"$WORK/env.now" || return 1
+		if one_copy_env "$WORK/env.now"; then
+			echo "uhupgrade: one copy; an old record of two is passed over"
+			return 0
+		fi
 		echo "uhupgrade: two copies without the loader's settings: the flash is left alone"
 		return 1
 	fi

@@ -427,6 +427,11 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
     start("До однієї копії: перший старт", third)
     expect(camera.run_up() and camera.status()["layout"] == "one", "one copy")
     chip = camera.chip.read_bytes()
+    # Two copies again: here the old firmware has a guard of its own, which must not take a half-made change for two copies.
+    camera.tool("install", packages[first.version])
+    expect(camera.run_up() and "uhprobe=ok" in camera.args and camera.image == third, "the loader's answer again")
+    tool("Знову дві копії", "install", packages[first.version], versions=[third, first], end="reboot")
+    camera.chip.write_bytes(chip)
     writes = []
     for n in range(0, len(stock.firmware), BLOCK):
         writes += [(A_KERNEL + n, None), (A_KERNEL + n, stock.firmware[n : n + BLOCK])]
