@@ -71,6 +71,9 @@ cat "$ROOT/uhyliant/waybeam-pip.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 cp "$ROOT/uhyliant/waybeam-ipv6.patch" "$SRC/general/package/waybeam/uhyliant/"
 cat "$ROOT/uhyliant/waybeam-ipv6.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 
+# The encoder driver's rate window (bench 2.1.48: the bitrate collapsed): 1 s, not 25 s (uhyliant/waybeam/mhal_vbv.py).
+case "$BOARD" in *uhyliant*) python3 "$ROOT/uhyliant/waybeam/mhal_vbv.py" "$SRC/general/package/sigmastar-osdrv-infinity6e/files/kmod/mhal.ko" ;; esac
+
 # 4. Build. Reproducible: fixed timestamps for every file in the image.
 export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)
 export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)
@@ -85,6 +88,11 @@ RELEASE=${TAG#v}
 export UHYLIANT_VERSION=${UHYLIANT_VERSION:-${RELEASE:-0.0.0-dev-$GIT_HASH}}
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
+case "$BOARD" in *uhyliant*)
+	for ko in "$SRC"/output/target/lib/modules/*/sigmastar/mhal.ko; do
+		python3 "$ROOT/uhyliant/waybeam/mhal_vbv.py" --check "$ko" # an old one from an earlier build: make sigmastar-osdrv-infinity6e-dirclean
+	done ;;
+esac
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
 # to the end, so a missing line stops here.
 case "$BOARD" in *uhyliant*)
