@@ -42,6 +42,7 @@ static int fake_access(const char *path, int mode);
 #define setpriority(a, b, c) 0
 #define UH_PIP_CONF "/tmp/uhpip-swap-test.conf"
 #define UH_PIP_USB_STATE "/tmp/uhpip-swap-test.usb"
+#define UH_PIP_DEAD_NOTE "/tmp/uhpip-swap-test.dead"
 #include "../src/uh_pip.c"
 #undef open
 #undef close
@@ -128,6 +129,10 @@ typedef struct {
 	int quiet_first;     /* the first start gives nothing for good: only a new start helps */
 	int gone_at_buffers; /* pulled out while its buffers are asked for */
 	int broken;          /* its pictures are no pictures */
+	int fragile;         /* bench 2.1.49, the owner's thermal camera: once its stream is stopped it answers nothing… */
+	int dead;            /* …like this, until its power is cut (pulled and plugged) */
+	unsigned stops, taken; /* streams stopped; pictures handed out */
+	int owner;           /* the open file that started the stream (g_fd[].same): its last handle closed = stopped */
 	unsigned asked;      /* how many times its format was asked for */
 	/* now */
 	int node;            /* /dev/videoN, -1 = not plugged in */
@@ -143,7 +148,9 @@ static struct {
 	Dev *dev;
 	unsigned gen;
 	int used;
+	int same; /* handles of one open file share this number */
 } g_fd[64];
+static int g_opens;
 static struct {
 	void *p;
 	size_t len;
@@ -159,6 +166,8 @@ static void plug(Dev *d, int node)
 	d->streaming = 0;
 	d->queued = 0;
 	d->starts = 0;
+	d->dead = 0;
+	d->stops = d->taken = 0;
 	g_node[node] = d;
 }
 
@@ -189,6 +198,7 @@ static int fake_open(const char *path, int flags)
 			g_fd[i].used = 1;
 			g_fd[i].dev = g_node[n];
 			g_fd[i].gen = g_node[n]->gen;
+			g_fd[i].same = ++g_opens;
 			return i;
 		}
 	CHECK(0, "files left open");
@@ -211,13 +221,89 @@ static Dev *dev_of(int fd)
 	return g_fd[fd].dev->node >= 0 && g_fd[fd].dev->gen == g_fd[fd].gen ? g_fd[fd].dev : NULL;
 }
 
+static void stopped(Dev *d)
+{
+	if (!d->streaming)
+		return;
+	d->streaming = 0;
+	d->stops++;
+	if (d->fragile)
+		d->dead = 1;
+}
+
+/* Other handles of the same open file (the keeper's, the worker's): the stream lives while one is left. */
+static int others_of(int fd)
+{
+	int n = 0;
+	for (int i = 3; i < 64; i++)
+		n += i != fd && g_fd[i].used && g_fd[i].same == g_fd[fd].same;
+	return n;
+}
+
 static int fake_close(int fd)
 {
 	Dev *d = dev_of(fd);
-	if (d && d->streaming)
+	if (d && d->streaming && g_fd[fd].same == d->owner && !others_of(fd)) {
 		CHECK(0, "closed while it streams");
+		stopped(d);
+	}
 	g_fd[fd].used = 0;
 	return 0;
+}
+
+/* ── uhuvchold: a second handle of the started device's file, outside the worker ───────────────────────────── */
+static struct {
+	int fd;
+	char key[UH_USBKEEP_KEY_MAX];
+} K = {.fd = -1};
+static int g_no_keeper;
+
+static int fake_dup(int fd)
+{
+	for (int i = 3; i < 64; i++)
+		if (!g_fd[i].used) {
+			g_fd[i] = g_fd[fd];
+			return i;
+		}
+	return -1;
+}
+
+static void keeper_lets_go(void)
+{
+	if (K.fd >= 0) {
+		Dev *d = dev_of(K.fd);
+		if (d && g_fd[K.fd].same == d->owner && !others_of(K.fd))
+			stopped(d);
+		g_fd[K.fd].used = 0;
+	}
+	K.fd = -1;
+}
+
+int uh_usbkeep_give(int fd, const char *key)
+{
+	if (g_no_keeper)
+		return -1;
+	keeper_lets_go();
+	K.fd = fake_dup(fd);
+	snprintf(K.key, sizeof(K.key), "%s", key);
+	return 0;
+}
+
+int uh_usbkeep_take(char *key, size_t size)
+{
+	if (K.fd < 0)
+		return -1;
+	if (!dev_of(K.fd)) { /* pulled out meanwhile: the keeper let it go by itself */
+		keeper_lets_go();
+		return -1;
+	}
+	snprintf(key, size, "%s", K.key);
+	return fake_dup(K.fd);
+}
+
+void uh_usbkeep_drop(void)
+{
+	keeper_lets_go();
 }
 
 static FILE *text(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -243,7 +329,7 @@ static FILE *fake_fopen(const char *path, const char *mode)
 			: NULL;
 	if (!strcmp(path, "/proc/stat")) /* the rest of the camera takes 40 % */
 		return text("cpu  %llu 0 0 %llu 0 0 0 0\n", (unsigned long long)(T / MS * 4 / 10), (unsigned long long)(T / MS * 6 / 10));
-	if (!strcmp(path, UH_PIP_USB_STATE))
+	if (!strcmp(path, UH_PIP_USB_STATE) || !strcmp(path, UH_PIP_DEAD_NOTE))
 		return (fopen)(path, mode);
 	return strstr(path, "TEMP_R") ? text("Temperature 60\n") : NULL;
 }
@@ -315,13 +401,23 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			}
 		return fail(EINVAL);
 	}
+	case VIDIOC_G_FMT: {
+		struct v4l2_format *f = arg;
+		f->fmt.pix.width = d->w;
+		f->fmt.pix.height = d->h;
+		f->fmt.pix.pixelformat = d->fourcc;
+		f->fmt.pix.bytesperline = d->fourcc == V4L2_PIX_FMT_MJPEG ? 0 : d->w * 2;
+		return 0;
+	}
 	case VIDIOC_S_FMT: {
 		struct v4l2_format *f = arg;
 		d->asked++;
-		if (T - d->since < d->fmt_after)
-			return fail(EIO); /* it is still starting: its answers do not come */
 		if (d->streaming)
 			return fail(EBUSY);
+		if (d->dead)
+			return fail(EPROTO); /* -71 */
+		if (T - d->since < d->fmt_after)
+			return fail(EIO); /* it is still starting: its answers do not come */
 		d->w = f->fmt.pix.width;
 		d->h = f->fmt.pix.height;
 		f->fmt.pix.bytesperline = d->fourcc == V4L2_PIX_FMT_MJPEG ? 0 : d->w * 2;
@@ -337,6 +433,9 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 		return 0;
 	}
 	case VIDIOC_REQBUFS:
+		if (d->streaming)
+			return fail(EBUSY);
+		d->owner = g_fd[fd].same;
 		d->queued = 0;
 		return 0;
 	case VIDIOC_QUERYBUF: {
@@ -351,10 +450,14 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 		return 0;
 	}
 	case VIDIOC_QBUF:
+		if (g_fd[fd].same != d->owner)
+			return fail(EBUSY); /* another open file has the stream */
+		if (!d->queued && d->streaming && d->next < T)
+			d->next = T + SEC / d->fps; /* with no buffer its pictures went nowhere: the next one is a new one */
 		d->queued |= 1u << ((struct v4l2_buffer *)arg)->index;
 		return 0;
 	case VIDIOC_STREAMON:
-		if (T - d->since < d->start_after)
+		if (d->dead || T - d->since < d->start_after)
 			return fail(EIO);
 		d->streaming = 1;
 		d->starts++;
@@ -365,14 +468,19 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			d->next = UINT64_MAX;
 		return 0;
 	case VIDIOC_STREAMOFF:
-		d->streaming = 0;
+		if (g_fd[fd].same != d->owner)
+			return fail(EBUSY);
+		stopped(d);
 		return 0;
 	case VIDIOC_DQBUF: {
 		struct v4l2_buffer *b = arg;
+		if (g_fd[fd].same != d->owner)
+			return fail(EBUSY);
 		if (!d->streaming || T < d->next || !d->queued)
 			return fail(EAGAIN);
 		b->index = (uint32_t)__builtin_ctz(d->queued);
 		d->queued &= ~(1u << b->index);
+		d->taken++;
 		b->bytesused = d->fourcc == V4L2_PIX_FMT_MJPEG && !d->broken ? (uint32_t)g_jpg_len : (uint32_t)buf_size(d);
 		b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 		b->timestamp.tv_sec = (time_t)(T / SEC);
@@ -604,16 +712,21 @@ static void port_stuck(void) { port_says("state=stuck\ntries=1\n"); }
 static void port_ok(void) { port_says("state=ok\ntries=1\n"); }
 static void stuck_told(void) { CHECK(!E.open && says("\"error\":\"usb-stuck\""), "%s", g_json); }
 
+static int g_goes_on; /* the video service only restarts after this run: the devices, the keeper and the clock stay */
+static int g_went_on;
+
 static void run(const char *name, const Event *ev, int n)
 {
 	g_name = name;
 	g_events = ev;
 	g_nevents = n;
 	g_next = 0;
-	T = 100 * (uint64_t)SEC;
+	if (!g_went_on) {
+		T = 100 * (uint64_t)SEC;
+		memset(g_node, 0, sizeof(g_node));
+	}
 	g_calls = 0;
 	memset(&E, 0, sizeof(E));
-	memset(g_node, 0, sizeof(g_node));
 	memset(&g_st, 0, sizeof(g_st));
 	g_attached = 0;
 	uh_pip_defaults(&g_st.set);
@@ -621,13 +734,26 @@ static void run(const char *name, const Event *ev, int n)
 	(void)worker(NULL);
 	for (int i = 0; i < 32; i++)
 		CHECK(!g_map[i].p, "memory left mapped");
+	g_went_on = g_goes_on;
+	g_goes_on = 0;
+	if (g_went_on) {
+		for (int i = 0; i < 64; i++)
+			CHECK(!g_fd[i].used || i == K.fd, "a file left open");
+		return;
+	}
+	if (K.fd >= 0) { /* the keeper's own handle: the camera goes off with it */
+		g_fd[K.fd].used = 0;
+		K.fd = -1;
+	}
 	for (int i = 0; i < 64; i++)
 		CHECK(!g_fd[i].used, "a file left open");
 	memset(g_map, 0, sizeof(g_map));
 	memset(g_fd, 0, sizeof(g_fd));
+	g_no_keeper = 0;
 	card = CARD;
 	core = CORE;
 	other = WEBCAM;
+	(void)remove(UH_PIP_DEAD_NOTE);
 }
 
 #define AT(s) (100 * (uint64_t)SEC + (uint64_t)((s) * SEC))
@@ -669,6 +795,107 @@ static void card_at_rest(void)
 }
 static void card_again(void) { shows(&card, 100); }
 static void core_again(void) { shows(&core, 100); }
+
+/* ── A started device is never stopped (bench 2.1.49) ───────────────────────────────────────────────────────── */
+static unsigned g_taken_then;
+static uint64_t g_asked_at;
+static void stream_off(void) { ask("stream=0"); g_taken_then = core.taken + card.taken; look(); }
+static void asked_again(void) { g_asked_at = T; stream_on(); }
+static void let_go_again(void) { g_asked_at = T; let_go(); }
+static void hold_it(void) { hold(); g_taken_then = core.taken + card.taken; look(); }
+static void goes_on(void) { g_goes_on = 1; g_run = 0; }
+/* Nobody watched for s seconds: the device stayed started and next to none of its pictures were copied. */
+static void rested(const Dev *d, double s)
+{
+	unsigned copied = d->taken - g_taken_then;
+	CHECK(d->streaming && !d->stops && !d->dead, "%s: stopped %u times while nobody watched", d->card, d->stops);
+	CHECK(!E.open && E.pictures <= 1, "sent while nobody watches (%u)", E.pictures);
+	CHECK(copied <= (unsigned)s + 4 && copied >= (unsigned)s / 2, "%s: %u pictures copied in %.0f s of rest", d->card,
+		copied, s);
+	printf("  %-40s %-16s %u of %.0f pictures copied at rest\n", g_name, d->card, copied, s * d->fps);
+}
+static void core_rested(void) { rested(&core, 120); }
+static void card_rested(void) { rested(&card, 120); }
+/* …and its picture is back within a second of being asked for, with no new start. */
+static void back_at_once(const Dev *d)
+{
+	CHECK(E.pictures && E.first - g_asked_at <= SEC, "%s: back after %.1f s", d->card,
+		E.pictures ? (E.first - g_asked_at) / 1e6 : -1.0);
+	CHECK(d->starts == 1 && !d->stops && !d->dead, "%s: started %u times, stopped %u", d->card, d->starts, d->stops);
+	shows(d, 1000);
+}
+static void core_back(void) { back_at_once(&core); }
+static void card_back(void) { back_at_once(&card); }
+static void core_kept(void)
+{
+	CHECK(core.streaming && !core.stops && K.fd >= 0, "the video service went and the stream with it");
+}
+/* the stream was kept for a picture that is not the one wanted now: it is not taken as it is */
+static void card_started_anew(void)
+{
+	CHECK(card.stops == 1 && card.starts == 2, "stopped %u times, started %u", card.stops, card.starts);
+	shows(&card, 1000);
+}
+static void no_keeper(void) { g_no_keeper = 1; }
+static void core_as_before(void)
+{
+	/* no keeper: nobody watching still stops nothing; only the end of the video service does, as it always did */
+	CHECK(core.streaming && !core.stops, "stopped %u times", core.stops);
+	shows(&core, 1000);
+}
+static int note_says(const char *text)
+{
+	char line[40] = "";
+	FILE *f = (fopen)(UH_PIP_DEAD_NOTE, "r");
+	if (f) {
+		if (!fgets(line, sizeof(line), f))
+			line[0] = '\0';
+		fclose(f);
+	}
+	return text ? !strcmp(line, text) : !f;
+}
+static void core_dies(void) { core.dead = 1; core.streaming = 0; }
+static void dead_told(void)
+{
+	CHECK(note_says("id=32c9:2004\n"), "uhusb is not told");
+	not_answering();
+	CHECK(E.opens <= 2, "the encoder opened %d times for a dead device", E.opens);
+}
+static void dead_stuck_told(void) { CHECK(says("\"present\":true") && says("\"error\":\"usb-stuck\""), "%s", g_json); }
+/* uhusb tried all that reaches a device over the wires (bench 2.1.49: the thermal camera has its own power, our plug
+ * cannot restart it) and gave up: the station is told the true remedy, and the device is left in peace. */
+static unsigned g_asked_then;
+static void port_gave_up(void) { port_says("state=power\ntries=3\n"); }
+static void power_told(void)
+{
+	CHECK(says("\"error\":\"usb-power\""), "%s", g_json);
+	g_asked_then = core.asked;
+}
+static void left_in_peace(void)
+{
+	CHECK(says("\"error\":\"usb-power\""), "%s", g_json);
+	CHECK(core.asked - g_asked_then <= 4, "a given-up device was asked %u times in 3 minutes", core.asked - g_asked_then);
+	CHECK(E.opens <= 2, "the encoder opened %d times for a dead device", E.opens);
+}
+/* in flight (owner 2026-12-23): uhusb resets the device's own port; the station is told calmly, and after the first
+ * tries the device is asked once a minute only */
+static void port_air(void) { port_says("state=air\natries=1\n"); }
+static void port_later(void) { port_says("state=later\natries=3\n"); }
+static void air_told(void) { CHECK(says("\"error\":\"usb-air\""), "%s", g_json); }
+static void later_told(void)
+{
+	CHECK(says("\"error\":\"usb-later\""), "%s", g_json);
+	g_asked_then = core.asked;
+}
+static void later_in_peace(void)
+{
+	CHECK(says("\"error\":\"usb-later\""), "%s", g_json);
+	CHECK(core.asked - g_asked_then <= 4, "asked %u times in 3 minutes of flight", core.asked - g_asked_then);
+	CHECK(E.opens <= 2, "the encoder opened %d times for a dead device", E.opens);
+}
+static void core_wakes(void) { core.dead = 0; }
+static void note_gone(void) { CHECK(note_says(NULL), "the note outlived the trouble"); }
+static void core_power(void) { pull(&core); plug(&core, 0); look(); }
 
 int main(void)
 {
@@ -730,6 +957,53 @@ int main(void)
 		{AT(4), encoder_said_no}, {AT(5), card_out}, {AT(6), core_in}, {AT(10), core_shows}, {AT(11), end});
 	RUN("a camera that does not answer after a restart", {AT(0), port_stuck}, {AT(0), stream_on}, {AT(5), stuck_told},
 		{AT(6), port_ok}, {AT(6), core_in}, {AT(10), core_shows}, {AT(11), core_out}, {AT(16), none_there}, {AT(17), end});
+	/* bench 2.1.49: the thermal camera that never wakes from a stop */
+	core.fragile = 1;
+	RUN("the window closed and opened", {AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows}, {AT(5), stream_off},
+		{AT(125), core_rested}, {AT(125), asked_again}, {AT(127), core_back}, {AT(128), end});
+	core.fragile = 1;
+	RUN("held by the station and let go", {AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows}, {AT(5), hold_it},
+		{AT(125), core_rested}, {AT(125), let_go_again}, {AT(127), core_back}, {AT(128), end});
+	RUN("a card at rest too", {AT(0), card_in}, {AT(0), stream_on}, {AT(4), card_shows}, {AT(5), stream_off},
+		{AT(125), card_rested}, {AT(125), asked_again}, {AT(127), card_back}, {AT(128), card_out}, {AT(131), none_there},
+		{AT(132), end});
+	RUN("pulled out at rest", {AT(0), card_in}, {AT(0), stream_on}, {AT(4), card_shows}, {AT(5), stream_off},
+		{AT(20), card_out}, {AT(23), none_there}, {AT(24), core_in}, {AT(24), stream_on}, {AT(28), core_shows}, {AT(29), end});
+	core.fragile = 1;
+	RUN("the video service restarts: before", {AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows}, {AT(5), goes_on});
+	RUN("the video service restarts: after", {AT(5), core_kept}, {AT(6), asked_again}, {AT(8), core_back}, {AT(9), goes_on});
+	RUN("…and again, with nobody watching", {AT(9), core_kept}, {AT(60), core_kept}, {AT(61), asked_again},
+		{AT(63), core_back}, {AT(64), end});
+	RUN("swapped while the video service was away: before", {AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows},
+		{AT(5), goes_on});
+	pull(&core);
+	plug(&card, 0);
+	RUN("swapped while the video service was away: after", {AT(6), stream_on}, {AT(10), card_shows}, {AT(11), end});
+	RUN("another rate is wanted after the restart: before", {AT(0), card_in}, {AT(0), stream_on}, {AT(4), card_shows},
+		{AT(5), goes_on});
+	for (int i = 0; i < 4; i++)
+		if (card.size[i][2])
+			card.size[i][2] = card.size[i][2] == 25 ? 30 : 25;
+	RUN("another rate is wanted after the restart: the kept stream is not taken, the device is started anew",
+		{AT(6), stream_on}, {AT(12), card_started_anew}, {AT(13), end});
+	RUN("no keeper: as before", {AT(0), no_keeper}, {AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows},
+		{AT(5), stream_off}, {AT(60), asked_again}, {AT(62), core_as_before}, {AT(63), end});
+	core.fragile = 1;
+	RUN("it died all the same: told, and back after its power was cut", {AT(0), core_in}, {AT(0), stream_on},
+		{AT(4), core_shows}, {AT(5), core_dies}, {AT(40), dead_told}, {AT(41), port_stuck}, {AT(46), dead_stuck_told},
+		{AT(50), port_ok}, {AT(50), core_power}, {AT(54), core_shows}, {AT(54), note_gone}, {AT(55), end});
+	core.fragile = 1;
+	RUN("nothing woke it: «only its own power helps», asked no more; back when it was powered anew",
+		{AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows}, {AT(5), core_dies}, {AT(40), dead_told},
+		{AT(41), port_stuck}, {AT(46), dead_stuck_told}, {AT(50), port_gave_up}, {AT(60), power_told},
+		{AT(240), left_in_peace}, {AT(241), port_ok}, {AT(241), core_power}, {AT(246), core_shows},
+		{AT(246), note_gone}, {AT(247), end});
+	core.fragile = 1;
+	RUN("deaf in flight: told calmly, asked seldom, back by itself when a reset of its port woke it",
+		{AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows}, {AT(5), core_dies}, {AT(40), dead_told},
+		{AT(41), port_air}, {AT(46), air_told}, {AT(50), port_later}, {AT(60), later_told},
+		{AT(240), later_in_peace}, {AT(241), core_wakes}, {AT(310), core_shows}, {AT(310), note_gone},
+		{AT(310), port_ok}, {AT(311), end});
 	core.broken = 1;
 	RUN("broken pictures, another MJPG camera", {AT(0), core_in}, {AT(0), stream_on}, {AT(12), broken_told},
 		{AT(13), core_out}, {AT(13), other_in_0}, {AT(17), other_shows}, {AT(18), end});

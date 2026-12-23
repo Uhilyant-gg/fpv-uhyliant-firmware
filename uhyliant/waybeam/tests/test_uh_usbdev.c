@@ -488,9 +488,53 @@ static void test_pace(void)
 	assert(uh_usb_pace(&p, 6, 0)); /* no limit */
 }
 
+/* bench 2.1.49: 747 new bitrates in 43 min, each one a whole picture. Only a real step is told to the encoder. */
+static void test_rate_step(void)
+{
+	const uint64_t gap = 5000000, long_ago = 60000000;
+	assert(!uh_usb_rate_step(400, 400, long_ago, gap));
+	/* fewer pictures (25 -> 22 of 25): 454 instead of 400, the stream is only a little thinner: left alone */
+	assert(!uh_usb_rate_step(400, 454, long_ago, gap));
+	assert(!uh_usb_rate_step(400, 499, long_ago, gap));
+	assert(uh_usb_rate_step(400, 500, long_ago, gap)); /* a quarter: told… */
+	assert(!uh_usb_rate_step(400, 800, gap - 1, gap)); /* …but not twice within the gap */
+	assert(uh_usb_rate_step(400, 800, gap, gap));
+	/* more pictures again: the stream would be over what the link was promised: from a tenth, at once */
+	assert(!uh_usb_rate_step(800, 730, 0, gap));
+	assert(uh_usb_rate_step(800, 720, 0, gap));
+	assert(uh_usb_rate_step(800, 400, 0, gap));
+	assert(uh_usb_rate_step(0, 400, 0, gap)); /* nothing set yet */
+	{
+		/* a number of pictures that wobbles by one or two (22…25 of 25, by the second): the stream is at most an
+		 * eighth thinner than it may be, and the encoder is left in peace; 2.1.49 told it every change */
+		uint32_t have = 400, told = 0, told_old = 0, old_have = 400;
+		uint64_t at = 0, old_at = 0;
+		unsigned seed = 3;
+		for (uint64_t t = 0; t < 2580; t++) {
+			uint32_t fps, need;
+			seed = seed * 1103515245u + 12345u;
+			fps = 22 + (seed >> 16) % 4;
+			need = 400 * 25 / fps;
+			if (uh_usb_rate_step(have, need, (t - at) * 1000000, gap)) {
+				have = need;
+				at = t;
+				told++;
+			}
+			if (need != old_have && (need < old_have || (t - old_at) * 1000000 >= gap)) { /* 2.1.49 */
+				old_have = need;
+				old_at = t;
+				told_old++;
+			}
+		}
+		printf("pictures wobbling 22-25 a second: %u new bitrates in 43 min (2.1.49: %u)\n", told, told_old);
+		assert(told == 0 && told_old > 300);
+	}
+}
+
 int main(void)
 {
 	test_pace();
+	test_rate_step();
 	test_grabber();
 	test_capture_cards();
 	test_pick();

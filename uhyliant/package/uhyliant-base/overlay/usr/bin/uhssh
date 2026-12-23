@@ -9,47 +9,89 @@
 # to these addresses. A new address (DHCP, the tunnel coming up) restarts only the listener: open SSH sessions stay.
 #   uhssh args     dropbear's -p arguments for now
 #   uhssh watch    every UHSSH_EVERY s: the addresses changed -> the listener is started again with the new ones
+# Few processes (2026-12-23, bench 2.1.49: 9 started at every look of watch): a look starts one, `ip`; its lines are
+# taken apart by the shell itself.
 # Escape hatch for a bench with a UART: /etc/uhyliant/ssh_everywhere (a file) = listen on all addresses as before.
 EVERYWHERE=${UHSSH_EVERYWHERE:-/etc/uhyliant/ssh_everywhere}
 EVERY=${UHSSH_EVERY:-3}
 RESTART=${UHSSH_RESTART:-/etc/init.d/S50dropbear restart}
 PORT=22
 
-# The addresses, one per line (at most 9 + the loopback: dropbear takes 10 listeners).
-addrs() {
-	echo 127.0.0.1
-	ip -o -4 addr show 2>/dev/null | awk '
-	{
-		dev = $2; sub(/:$/, "", dev); sub(/@.*/, "", dev)
-		ad = ""
-		for (i = 3; i < NF; i++) if ($i == "inet") { ad = $(i + 1); break }
-		sub(/\/.*/, "", ad)
-		if (ad == "" || ad !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
-		split(ad, o, ".")
-		if (dev ~ /^wg/) { print ad; next }
-		if (dev !~ /^eth[0-9]+$/) next
-		if (o[1] == 10 || (o[1] == 172 && o[2] >= 16 && o[2] <= 31) || (o[1] == 192 && o[2] == 168) ||
-		    (o[1] == 169 && o[2] == 254) || (o[1] == 100 && o[2] >= 64 && o[2] <= 127)) print ad
-	}' | awk '!seen[$0]++' | head -n 9
+# ip's lines ($1) -> OUT: dropbear's arguments for the addresses in them (at most 9 + the loopback: dropbear takes 10
+# listeners), each once.
+listen() {
+	local IFS lines line dev ad n seen nl
+	nl='
+'
+	lines=$1
+	OUT="-p 127.0.0.1:$PORT"
+	n=0 seen=" "
+	set -f
+	IFS=$nl
+	for line in $lines; do
+		IFS=" 	$nl"
+		set -- $line
+		[ $# -ge 2 ] || continue
+		dev=${2%:}
+		dev=${dev%%@*}
+		shift 2
+		ad=
+		while [ $# -ge 2 ]; do
+			[ "$1" = inet ] && { ad=${2%%/*}; break; }
+			shift
+		done
+		case "$ad" in '' | *[!0-9.]* | .* | *. | *..*) continue ;; esac
+		IFS=.
+		set -- $ad
+		[ $# = 4 ] || continue
+		case "$dev" in
+		wg*) ;;
+		eth*)
+			case "${dev#eth}" in '' | *[!0-9]*) continue ;; esac
+			# the station's LAN: 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10
+			[ "$1" -eq 10 ] || { [ "$1" -eq 172 ] && [ "$2" -ge 16 ] && [ "$2" -le 31 ]; } ||
+				{ [ "$1" -eq 192 ] && [ "$2" -eq 168 ]; } || { [ "$1" -eq 169 ] && [ "$2" -eq 254 ]; } ||
+				{ [ "$1" -eq 100 ] && [ "$2" -ge 64 ] && [ "$2" -le 127 ]; } || continue
+			;;
+		*) continue ;;
+		esac
+		case "$seen" in *" $ad "*) continue ;; esac
+		seen="$seen$ad "
+		n=$((n + 1))
+		[ $n -le 9 ] || break
+		[ "$ad" = 127.0.0.1 ] || OUT="$OUT -p $ad:$PORT"
+	done
+	set +f
 }
 
+# -> OUT: dropbear's -p arguments for now (one process: ip)
 args() {
 	if [ -e "$EVERYWHERE" ]; then
-		echo "-p $PORT"
+		OUT="-p $PORT"
 		return
 	fi
-	out=""
-	for a in 127.0.0.1 $(addrs | grep -v '^127\.0\.0\.1$'); do out="$out -p $a:$PORT"; done
-	echo "${out# }"
+	listen "$(ip -o -4 addr show 2>/dev/null)"
 }
 
 case "$1" in
-args) args ;;
+args)
+	args
+	echo "$OUT"
+	;;
 watch)
-	last=$(args)
+	args
+	last=$OUT
+	n_looks=0
 	while :; do
-		sleep "$EVERY"
-		now=$(args)
+		# UHSSH_LOOKS (tests): this many looks without the wait, then the end
+		if [ -n "$UHSSH_LOOKS" ]; then
+			[ $n_looks -lt "$UHSSH_LOOKS" ] || break
+			n_looks=$((n_looks + 1))
+		else
+			sleep "$EVERY"
+		fi
+		args
+		now=$OUT
 		if [ "$now" != "$last" ]; then
 			logger -t uhssh "listen addresses changed: $(echo "$now" | wc -w | awk '{print $1 / 2}') now" 2>/dev/null
 			$RESTART >/dev/null 2>&1

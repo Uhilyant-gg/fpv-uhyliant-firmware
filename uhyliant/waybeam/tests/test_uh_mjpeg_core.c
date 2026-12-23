@@ -346,10 +346,10 @@ static void test_gov(void)
 	CHECK(g.fps == UH_MJPEG_FPS_START, "a careful start");
 	fly(&g, 20, 9, 45, 70, 25); /* room for all: 45 + 22 % */
 	CHECK(g.fps == 25 && g.why == UH_MJPEG_FREE, "all 25: %u", g.fps);
-	fly(&g, 2, 9, 70, 70, 25); /* the main video needs more, for longer than one second: fewer pictures… */
-	CHECK(g.fps < 25 && g.why == UH_MJPEG_CPU, "two seconds later: %u", g.fps);
-	fly(&g, 6, 9, 70, 70, 25); /* …15 % left = 16 */
-	CHECK(g.fps >= 14 && g.fps <= 17 && g.why == UH_MJPEG_CPU, "fewer pictures: %u", g.fps);
+	fly(&g, 2, 9, 70, 70, 25); /* the main video needs more: two seconds of it move nothing (bench 2.1.49)… */
+	CHECK(g.fps == 25 && g.why == UH_MJPEG_FREE, "two seconds later: %u", g.fps);
+	fly(&g, 40, 9, 70, 70, 25); /* …for longer: fewer pictures, 15 % left = 16 */
+	CHECK(g.fps >= 14 && g.fps <= 19 && g.why == UH_MJPEG_CPU, "fewer pictures: %u", g.fps);
 	/* bench 2.1.48 bug 3: one busy second (96 %) stopped the thermal camera for 15 s, three times in ten minutes */
 	fly(&g, 1, 9, 96, 70, 25);
 	CHECK(g.fps >= UH_MJPEG_FPS_MIN, "one busy second is no pause: %u", g.fps);
@@ -363,9 +363,11 @@ static void test_gov(void)
 	CHECK(g.fps == 0, "not back at the first quiet second");
 	fly(&g, 7, 9, 60, 70, 25);
 	CHECK(g.fps >= UH_MJPEG_FPS_MIN, "back in seconds: %u", g.fps);
-	fly(&g, 60, 9, 60, 70, 25);
+	fly(&g, 20, 9, 60, 70, 25);
+	CHECK(g.fps >= 8 && g.fps < 25, "back step by step: %u", g.fps);
+	fly(&g, 100, 9, 60, 70, 25); /* (slower than it fell: the rate that filled the core is neared with care) */
 	CHECK(g.fps == 25, "back by itself: %u", g.fps);
-	fly(&g, 2, 9, 96, 70, 25); /* a full core: the main video gets all but the least at once */
+	fly(&g, 3, 9, 96, 70, 25); /* a full core: the main video gets all but the least within three seconds */
 	CHECK(g.fps == UH_MJPEG_FPS_MIN, "a full core: %u", g.fps);
 	fly(&g, UH_MJPEG_OVER_S, 9, 96, 70, 25);
 	CHECK(g.fps == 0, "a core full for long: %u", g.fps);
@@ -386,6 +388,36 @@ static void test_gov(void)
 		fly(&g, 1, 20, 62, 70, 25);
 		CHECK(g.fps == prev, "swings: %u after %u", g.fps, prev);
 	}
+	/* bench 2.1.49: the camera's service programs load the core in bursts, 68-80 % by the second, 8,5 ms a picture:
+	 * the old guard moved the rate (and the encoder's bitrate with it) every 3,5 s. Now: it settles and stays */
+	uh_mjpeg_gov_start(&g);
+	{
+		unsigned seed = 7, changes = 0;
+		uint32_t lo = 100, hi = 0;
+		for (int i = 0; i < 2580; i++) {
+			seed = seed * 1103515245u + 12345u;
+			prev = g.fps;
+			fly(&g, 1, 8.5, 68 + (int)((seed >> 16) % 13), 70, 25);
+			if (i >= 30) {
+				changes += g.fps != prev;
+				lo = g.fps < lo ? g.fps : lo;
+				hi = g.fps > hi ? g.fps : hi;
+			}
+		}
+		printf("bursts 68-80 %%: %u changes in 43 min, %u-%u fps\n", changes, lo, hi);
+		CHECK(changes <= 20, "the rate moved %u times in 43 min (747 on the bench)", changes);
+		CHECK(lo >= 9 && hi <= 17, "%u-%u fps", lo, hi);
+	}
+	/* a slow drift is followed: 60 -> 76 % over a minute, and back */
+	uh_mjpeg_gov_start(&g);
+	fly(&g, 30, 8.5, 60, 70, 25);
+	CHECK(g.fps == 25, "room for all: %u", g.fps);
+	for (int i = 0; i <= 16; i++)
+		fly(&g, 4, 8.5, 60 + i, 70, 25);
+	fly(&g, 30, 8.5, 76, 70, 25);
+	CHECK(g.fps >= 9 && g.fps <= 12 && g.why == UH_MJPEG_CPU, "followed down: %u", g.fps);
+	fly(&g, 60, 8.5, 60, 70, 25);
+	CHECK(g.fps == 25 && g.why == UH_MJPEG_FREE, "and up again: %u", g.fps);
 	/* heat: fewer, then a pause, back a few degrees lower */
 	uh_mjpeg_gov_start(&g);
 	fly(&g, 20, 6, 40, 85, 25);

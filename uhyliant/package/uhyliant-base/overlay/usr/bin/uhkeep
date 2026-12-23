@@ -4,6 +4,9 @@
 # Every STEP seconds: gone at two looks in a row (one may be somebody's restart of it) = started, only the watcher
 # itself: the tunnel, the video and the network are never touched here. uhguard looks after this one the same way.
 # Nothing during a firmware update or while /tmp/uhkeep.off is there (a person at work).
+# Few processes (2026-12-23, bench 2.1.49: 11 started at every look): while all of them live a look starts none. A
+# watcher's pid, once pidof found it, and the command lines are read from /proc by the shell itself; a firmware update
+# is asked about only when there is something to do. A «no» is always asked the old way (pidof, tr and grep).
 #
 #   uhkeep          watch (S98uhkeep)
 #   uhkeep tick     one look (tests)
@@ -14,13 +17,30 @@ PROC=${UHKP_PROC:-/proc}
 DROPBEAR=${UHKP_DROPBEAR:-/etc/init.d/S50dropbear}
 STEP=${UHKP_STEP:-10}
 
-named() { pidof "$1" >/dev/null 2>&1; }
+named() {
+	# the pids pidof found at an earlier look (kept while `watch` runs): one still there under the name = it lives
+	local p c list r
+	eval "list=\$pid_$1"
+	for p in $list; do
+		c=
+		read -r c 2>/dev/null <"$PROC/$p/comm"
+		[ "$c" = "$1" ] && return 0
+	done
+	list=$(pidof "$1" 2>/dev/null)
+	r=$?
+	eval "pid_$1=\$list"
+	return $r
+}
 
 by_pid() {
-	# $1 = pid file, $2 = what its command line must hold (a pid can have gone to another program)
-	pid=''
+	# $1 = pid file, $2 = what its command line must hold (a pid can have gone to another program), $3 = the same as
+	# the shell's own read gives it: without the zero bytes between the words
+	pid='' line=''
 	[ -f "$PIDS/$1.pid" ] && read -r pid <"$PIDS/$1.pid"
-	[ -n "$pid" ] && tr '\0' ' ' 2>/dev/null <"$PROC/$pid/cmdline" | grep -q "$2"
+	[ -n "$pid" ] || return 1
+	[ -r "$PROC/$pid/cmdline" ] && read -r line 2>/dev/null <"$PROC/$pid/cmdline"
+	case "$line" in *"$3"*) return 0 ;; esac
+	tr '\0' ' ' 2>/dev/null <"$PROC/$pid/cmdline" | grep -q "$2"
 }
 
 start() {
@@ -32,35 +52,56 @@ start() {
 	esac
 }
 
+sure() {
+	# 1 = a firmware update. Asked once a look, and only when there is something to do: before the first thing done
+	[ $asked = 1 ] && return 0
+	updating && return 1
+	asked=1
+}
+
 look() {
-	# $1 = the name, the rest = the check
+	# $1 = the name, the rest = the check. 1 = a firmware update: nothing is done in this look
 	name=$1
 	shift
 	if "$@"; then
-		[ -e "$RUN/uhkeep.$name" ] && rm -f "$RUN/uhkeep.$name"
-	elif [ -e "$RUN/uhkeep.$name" ]; then
+		[ -e "$RUN/uhkeep.$name" ] || return 0
+		sure || return 1
 		rm -f "$RUN/uhkeep.$name"
-		logger -t uhkeep "$name is gone: started again"
-		start "$name"
 	else
-		: >"$RUN/uhkeep.$name"
+		sure || return 1
+		if [ -e "$RUN/uhkeep.$name" ]; then
+			rm -f "$RUN/uhkeep.$name"
+			logger -t uhkeep "$name is gone: started again"
+			start "$name"
+		else
+			: >"$RUN/uhkeep.$name"
+		fi
 	fi
+	return 0
 }
 
 tick() {
-	if [ -e "$RUN/uhkeep.off" ] || updating; then return 0; fi
-	for watcher in uhnetwatch uhguard uhwbwatch uhlastlog; do look $watcher named $watcher; done
-	look uhwg-watch by_pid uhwg-watch 'uhwg watch'
-	look uhssh by_pid uhssh 'uhssh watch'
-	look dropbear by_pid dropbear dropbear
+	[ -e "$RUN/uhkeep.off" ] && return 0
+	asked=0
+	for watcher in uhnetwatch uhguard uhwbwatch uhlastlog; do look $watcher named $watcher || return 0; done
+	look uhwg-watch by_pid uhwg-watch 'uhwg watch' uhwgwatch || return 0
+	look uhssh by_pid uhssh 'uhssh watch' uhsshwatch || return 0
+	look dropbear by_pid dropbear dropbear dropbear
 	return 0
 }
 
 case "$1" in
 tick) tick ;;
 "" | watch)
+	n_looks=0
 	while :; do
-		sleep "$STEP"
+		# UHKP_LOOKS (tests): this many looks without the wait, then the end
+		if [ -n "$UHKP_LOOKS" ]; then
+			[ $n_looks -lt "$UHKP_LOOKS" ] || break
+			n_looks=$((n_looks + 1))
+		else
+			sleep "$STEP"
+		fi
 		tick
 	done
 	;;

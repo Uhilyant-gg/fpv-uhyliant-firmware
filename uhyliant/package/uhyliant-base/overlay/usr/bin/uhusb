@@ -8,14 +8,50 @@
 # Only when the kernel gave up on a device, nothing else is on the bus, and the station says «not armed» now: this
 # restarts a driver of the running system. In flight: only noted (state=waiting), done after disarming.
 #
+# A second kind (bench 2.1.49): the device stays on the bus and what it answers is no answer (-71) — the owner's thermal
+# camera after its stream was stopped once. Waybeam says so in /tmp/uhpip.dead (its uh_pip.c; it never stops a started
+# device any more, uh_usbkeep.h, so this is for what still goes wrong). After DEAD_LOOKS looks of it, and only «not
+# armed», what can reach it is tried, at most DEAD_TRIES times:
+#   1. its own port is reset (uhuvchold reset: the data lines of this device only, nothing else on the bus is touched);
+#   2. its port's power is cut, where that can do anything: the hub has a switch for it (asked of the hub itself, never
+#      assumed; this board's own port has none) AND the device does not say it has its own power (bmAttributes). The
+#      owner's thermal camera is fed by its own BEC: the plug's power is not what keeps it alive. A device may say it
+#      wrong, so a cut that did not bring it back is «the power is not ours» and is not tried again;
+#   3. the controller is started again as above (the data side of the whole bus).
+# In flight too (owner 2026-12-23: «якщо пропаде в польоті, то потрібно відновлювати теж»), and so that the main video
+# and the controls can never pay for it. Armed, or the arm state not known: only what touches that one device, its own
+# port's reset (step 1; Waybeam opens it anew by itself): at once, 10 s later, 30 s later (state=air), then once a
+# minute (state=later). A try is put off while the camera's processor or its chip's heat is over the limits of camera
+# 2's own load guard (uh_mjpeg_core.h). The controller's restart and the power cut are NOT done armed: the controller
+# is the vendor's code and what its restart costs the main video was never measured. ARMED_CONTROLLER below is the
+# one switch for it, off. After the landing the ground's tries begin at once.
+#
+# On the ground it gives up for good after them (state=power: Waybeam tells the station that only the device's own power, off and on,
+# helps, and stops asking the device): nothing more is done until the device is on the bus anew.
+#
 #   uhusb          watch (S60uhuvc)
 #   uhusb tick     one look (tests)
-#   uhusb off      the bus let go before a restart (S60uhuvc stop): the camera is told to stop, then the bus is quiet
+#   uhusb off      before a restart (S60uhuvc stop): the bus just goes quiet. Nothing is said to the device (2.1.49 told
+#                  it to stop first, and that is what the thermal camera never woke from); uhuvchold still holds its
+#                  stream at that moment, so the driver has nothing to say to it either
 SYS=${UHU_SYS:-/sys}
 HCD=${UHU_HCD:-soc:Sstar-ehci-1}
 NOTE=${UHU_NOTE:-/tmp/uh_station}
 UPTIME=${UHU_UPTIME:-/proc/uptime}
-STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|ok tries=N: Waybeam's /api/v1/pip tells the station
+STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|air|later|power|ok tries=N: Waybeam's /api/v1/pip tells the station
+DEAD=${UHU_DEAD:-/tmp/uhpip.dead} # Waybeam: «id=vvvv:pppp» is on the bus and answers nothing
+HOLD=${UHU_HOLD:-uhuvchold}
+DEAD_LOOKS=6 # × LOOK_S: a device that is only slow to start is left alone
+DEAD_TRIES=3 # then only its own power helps: said once, nothing more is tried
+# THE SWITCH: 1 = the USB controller may be started again while armed (the third try in the air, and for a device the
+# kernel cannot reach at all). 0 until a bench measured what it costs the main video and the controls (frames lost,
+# dmesg, the controls' answers while it restarts). The port's power is never cut armed, whatever stands here.
+ARMED_CONTROLLER=${UHU_ARMED_CONTROLLER:-0}
+BUSY_MAX=85 # %, UH_MJPEG_BUSY_MAX: the whole core
+WARM_C=86   # UH_MJPEG_WARM_C: the first heat level of the load guard
+STAT=${UHU_STAT:-/proc/stat}
+TEMP=${UHU_TEMP:-/sys/class/mstar/msys/TEMP_R} # «Temperature 71»
+GOOD_LOOKS=24 # × LOOK_S on the bus with no complaint: the tries of the last trouble are forgotten
 DRIVER=$SYS/bus/platform/drivers/Sstar-ehci-1
 SLEEP=${UHU_SLEEP:-sleep} # tests: busybox has its own sleep built in
 LOOK_S=5
@@ -42,12 +78,198 @@ port_on() {
 	echo "$HCD" >"$DRIVER/bind"
 }
 
+# → DEVP: the deaf device's folder in sysfs: the very one Waybeam named, and only if it is a video device. Never
+# «whatever else is on the bus»: with a hub there may be a network adapter beside it, and a reset of that one in
+# flight would cost the link. 1 = it is not there (it left the bus, or the note names nothing): nothing is done.
+deaf_dev() {
+	local want= line v p c i
+	DEVP=
+	[ -f "$DEAD" ] && read -r line <"$DEAD" 2>/dev/null
+	case "$line" in id=?*:?*) want=${line#id=} ;; *) return 1 ;; esac
+	for d in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*/idVendor; do
+		[ -f "$d" ] || continue
+		d=${d%/idVendor}
+		v= p=
+		read -r v <"$d/idVendor" 2>/dev/null
+		[ -f "$d/idProduct" ] && read -r p <"$d/idProduct" 2>/dev/null
+		[ "$v:$p" = "$want" ] || continue
+		for i in "$d"/*:*/bInterfaceClass; do
+			c=
+			[ -f "$i" ] && read -r c <"$i" 2>/dev/null
+			if [ "$c" = 0e ] || [ "$c" = 0E ]; then # a video interface
+				DEVP=$d
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+# 0 = the device says it has its own power (bit 6 of its configuration's bmAttributes: «c0», «e0»)
+self_powered() {
+	local a=
+	[ -f "$DEVP/bmAttributes" ] && read -r a <"$DEVP/bmAttributes" 2>/dev/null
+	case "$a" in [c-fC-F4-7]?) return 0 ;; esac
+	return 1
+}
+
+# The power of the port the device hangs on, off and on. 0 = the hub says it was off.
+repower() {
+	local name=${DEVP##*/} parent port bus= hub=
+	case "$name" in
+	*.*) parent=${name%.*} port=${name##*.} ;;
+	*) parent=usb${name%%-*} port=${name#*-} ;;
+	esac
+	read -r bus <"$DEVP/busnum" 2>/dev/null
+	read -r hub <"$SYS/bus/usb/devices/$parent/devnum" 2>/dev/null
+	is_num "$bus" && is_num "$hub" && is_num "$port" || return 1
+	"$HOLD" power "$bus" "$hub" "$port" 3 >/dev/null 2>&1
+}
+
+dead_save() {
+	printf 'state=%s\ntries=%s\nwait=%s\ndlooks=%s\npower=%s\ndev=%s\natries=%s\nawait=%s\ngave=%s\n' \
+		"$state" "$tries" "$wait" "$dlooks" "$power" "$dev" "$atries" "$await" "$gave" >"$STATE"
+}
+
+# The controller off for $1 seconds and on again. On the ground only (the switch apart) — and the drone may be armed
+# in the middle of it: looked at every second, and then the controller is back at once. It is never left off.
+restart_port() {
+	local n=$1
+	port_off
+	while [ "$n" -gt 0 ]; do
+		$SLEEP 1
+		n=$((n - 1))
+		[ "$2" = armed ] || not_armed || break
+	done
+	port_on
+}
+
+# → CPU_T, CPU_I: the processor's time, all of it and idle (as Waybeam counts it)
+cpu_read() {
+	local n u ni sy id io irq sirq st rest
+	CPU_T=0 CPU_I=0
+	[ -r "$STAT" ] && read -r n u ni sy id io irq sirq st rest <"$STAT" || return 1
+	is_num "$u" && is_num "$id" || return 1
+	CPU_I=$((id + ${io:-0}))
+	CPU_T=$((u + ${ni:-0} + sy + CPU_I + ${irq:-0} + ${sirq:-0} + ${st:-0}))
+}
+
+# 0 = the camera has room for a try now: its processor (one second of it) and its chip's heat are under the limits of
+# camera 2's load guard. What cannot be read is not «room».
+load_ok() {
+	local t0 i0 dt line t
+	cpu_read || return 1
+	t0=$CPU_T i0=$CPU_I
+	$SLEEP 1
+	cpu_read || return 1
+	dt=$((CPU_T - t0))
+	[ $dt -gt 0 ] || return 1
+	[ $((100 - (CPU_I - i0) * 100 / dt)) -le $BUSY_MAX ] || return 1
+	line=
+	[ -r "$TEMP" ] && read -r line <"$TEMP" 2>/dev/null
+	t=${line##*[!0-9]}
+	[ -n "$t" ] && [ "$t" -lt $WARM_C ]
+}
+
+# Deaf while armed (or the arm state is not known): only this device's own port. $1 = its bus, $2 = its number.
+air_tick() {
+	case "$state" in
+	air | later) ;;
+	# given up on the ground, and now armed: the calm word and the once-a-minute try, not «cut its power» in flight
+	power) state=later atries=3 await=0 ;;
+	*) state=air atries=0 await=0 ;;
+	esac
+	[ "$await" -gt 0 ] && await=$((await - 1))
+	# no room now: the try waits for the next look, the main video comes first
+	if [ "$await" = 0 ] && is_num "$1" && is_num "$2" && load_ok; then
+		atries=$((atries + 1))
+		case "$atries" in 1) await=2 ;; 2) await=6 ;; *) await=12 state=later ;; esac
+		dead_save
+		if [ "$ARMED_CONTROLLER" = 1 ] && [ "$atries" = 3 ]; then
+			logger -t uhusb "USB camera answers nothing in flight: USB port started again after 3 s ($atries)"
+			restart_port 3 armed
+		elif "$HOLD" reset "$1" "$2" >/dev/null 2>&1; then
+			[ "$atries" -le 3 ] && logger -t uhusb "USB camera answers nothing in flight: its port was reset ($atries)"
+		else
+			[ "$atries" -le 3 ] && logger -t uhusb "USB camera answers nothing in flight: its port's reset was refused ($atries)"
+		fi
+	fi
+	dead_save
+}
+
+# On the bus and deaf (Waybeam's note).
+dead_tick() {
+	local bus= num=
+	read -r bus <"$DEVP/busnum" 2>/dev/null
+	read -r num <"$DEVP/devnum" 2>/dev/null
+	# A device whose power was cut and given back is a new one on the bus: Waybeam asks it again, armed or not
+	if [ "$gave" = 1 ] && [ -n "$dev" ] && [ -n "$num" ] && [ "$num" != "$dev" ]; then
+		logger -t uhusb "USB camera is on the bus anew: asked again"
+		rm -f "$DEAD"
+		printf 'state=ok\ntries=0\n' >"$STATE"
+		return 0
+	fi
+	if ! not_armed; then
+		air_tick "$bus" "$num"
+		return 0
+	fi
+	[ "$state" = power ] && return 0 # given up
+	case "$state" in air | later)
+		# landed, and it is as deaf as it was: the ground's tries at once. The ones made before the flight count: a
+		# station whose word goes to and fro does not get three more each time
+		[ "$gave" = 1 ] || logger -t uhusb "USB camera still answers nothing after the landing: the ground's tries begin"
+		state=stuck dlooks=$DEAD_LOOKS wait=0 atries=0 await=0
+		;;
+	esac
+	dlooks=$((dlooks + 1))
+	[ "$wait" -gt 0 ] && wait=$((wait - 1))
+	if [ "$dlooks" -ge $DEAD_LOOKS ]; then
+		state=stuck
+		if [ "$wait" = 0 ] && [ "$tries" -ge $DEAD_TRIES ]; then
+			state=power dev=$num
+			[ "$gave" = 1 ] || logger -t uhusb "USB camera answers nothing after $tries tries: only its own power, off and on, helps now"
+			gave=1
+		elif [ "$wait" = 0 ]; then
+			tries=$((tries + 1))
+			wait=6
+			[ "$power" = tried ] && power=no # it was cut and the device is as deaf as before: the power is not ours
+			dead_save
+			if [ "$tries" = 1 ] && is_num "$bus" && is_num "$num" && "$HOLD" reset "$bus" "$num" >/dev/null 2>&1; then
+				logger -t uhusb "USB camera answers nothing: its port was reset ($tries)"
+			elif [ "$power" != no ] && ! self_powered && repower; then
+				power=tried
+				logger -t uhusb "USB camera answers nothing: its port's power was cut for 3 s ($tries)"
+			else
+				if self_powered; then why="it has its own power"; else why="no power switch on its port"; fi
+				power=no
+				case "$tries" in 1 | 2) quiet=3 ;; *) quiet=10 ;; esac
+				logger -t uhusb "USB camera answers nothing, $why: USB port started again after $quiet s ($tries)"
+				restart_port "$quiet"
+			fi
+		fi
+	fi
+	dead_save
+}
+
 tick() {
-	state= tries=0 looks=0 last= wait=0
+	state= tries=0 looks=0 last= wait=0 dlooks=0 power= dev= good=0 atries=0 await=0 gave=
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
+	if on_bus && [ -f "$DEAD" ]; then
+		# (the named device not on the bus just now, another one is: nothing is done to anything)
+		deaf_dev && dead_tick
+		return 0
+	fi
 	if on_bus; then
 		[ "$tries" -gt 0 ] && [ "$state" != ok ] && logger -t uhusb "USB camera back after $tries"
-		[ -n "$state" ] && [ "$state" != ok ] && printf 'state=ok\ntries=%s\n' "$tries" >"$STATE"
+		if [ -n "$state" ] && [ "$state" != ok ]; then
+			printf 'state=ok\ntries=%s\npower=%s\ngood=0\ngave=%s\ndev=%s\n' "$tries" "$power" "$gave" "$dev" >"$STATE"
+		elif [ "$tries" -gt 0 ]; then
+			# it may be deaf again in a moment (Waybeam needs some answers to say so): the tries of this trouble are
+			# kept until it stood GOOD_LOOKS without a complaint
+			good=$((good + 1))
+			[ "$good" -ge $GOOD_LOOKS ] && tries=0 power= gave=
+			printf 'state=ok\ntries=%s\npower=%s\ngood=%s\ngave=%s\ndev=%s\n' "$tries" "$power" "$good" "$gave" "$dev" >"$STATE"
+		fi
 		return 0
 	fi
 	# what the kernel said last about a device (its own hub is 1d6b)
@@ -68,18 +290,16 @@ tick() {
 	if [ "$number" = "$last" ] && [ "$number" != busy ]; then looks=$((looks + 1)); else looks=0; fi
 	[ "$wait" -gt 0 ] && wait=$((wait - 1))
 	state=stuck
-	if ! not_armed; then
+	if ! not_armed && [ "$ARMED_CONTROLLER" != 1 ]; then
 		state=waiting
-	elif [ "$looks" -ge 1 ] && [ "$wait" = 0 ]; then
+	elif [ "$looks" -ge 1 ] && [ "$wait" = 0 ] && { not_armed || load_ok; }; then
 		case "$tries" in 0) quiet=3 ;; 1) quiet=10 ;; 2) quiet=30 ;; *) quiet=60 ;; esac
 		tries=$((tries + 1)) looks=0
 		[ "$tries" -ge 4 ] && wait=12       # then once in some minutes
 		[ "$tries" -ge 8 ] && wait=60
 		printf 'state=stuck\ntries=%s\nlast=%s\nwait=%s\n' "$tries" "$number" "$wait" >"$STATE"
 		logger -t uhusb "USB camera does not answer: USB port started again after $quiet s ($tries)"
-		port_off
-		$SLEEP "$quiet"
-		port_on
+		if not_armed; then restart_port "$quiet"; else restart_port 3 armed; fi
 	fi
 	printf 'state=%s\ntries=%s\nlooks=%s\nlast=%s\nwait=%s\n' "$state" "$tries" "$looks" "$number" "$wait" >"$STATE"
 }
@@ -87,9 +307,6 @@ tick() {
 case "$1" in
 tick) tick ;;
 off)
-	for a in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*/authorized; do
-		[ -f "$a" ] && echo 0 >"$a"
-	done
 	port_off
 	exit 0
 	;;

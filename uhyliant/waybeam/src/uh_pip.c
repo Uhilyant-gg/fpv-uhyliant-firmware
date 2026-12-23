@@ -16,12 +16,20 @@
  * «оприділяти автоматично»): the one pulled out is let go at once with everything known of it, the next one is found
  * within UH_PIP_SCAN_MS and starts from nothing. A device that is there and gives no picture (still starting, or stuck)
  * is «usb-stream» and is tried again by itself. tests/test_uh_pip_swap.c plays all of it.
+ *
+ * A started device is never stopped while it is plugged in (bench 2.1.49: the owner's thermal camera does not survive
+ * a stop: after the window of camera 2 was closed, after any restart of the video service or of the camera, it
+ * answered nothing until its power was cut). Nobody watching = its pictures are not copied (usb_idle) and it stays
+ * started; this process ending = the stream stays with uhuvchold and the next process takes it as it is
+ * (uh_usbkeep.h). The same for every device: none is stopped only because nobody looks. Stopped still: a device that
+ * gives no picture at all (the only cure there is), and one the station swaps for another.
  */
 #include "uh_mjpeg_core.h"
 #include "uh_pip.h"
 #include "uh_pip_core.h"
 #include "uh_thermal.h"
 #include "uh_usbdev.h"
+#include "uh_usbkeep.h"
 #include "uh_usbctl.h"
 
 #include "star6e.h"
@@ -54,6 +62,12 @@
 #define UH_PIP_REFUSED_TIMES 8 /* a format not taken is asked for again every UH_PIP_SCAN_MS this many times… */
 #define UH_PIP_REFUSED_US 10000000u /* …and then only this often: it is not starting, it does not answer */
 #define UH_PIP_STREAM_RETRY_US 30000000u /* the own stream's encoder could not start: tried again after this */
+#define UH_PIP_IDLE_LOOK_US 1000000u /* nobody watches: one picture of the started device is let through this often */
+#define UH_PIP_GIVEN_UP_US 60000000ull /* uhusb gave up on a device: it is asked this seldom (no CPU spent on it) */
+#define UH_PIP_DEAD_TIMES 3 /* answers that are no answers (-71 and the like) in a row: told to uhusb… */
+#ifndef UH_PIP_DEAD_NOTE
+#define UH_PIP_DEAD_NOTE "/tmp/uhpip.dead" /* …here: «id=vvvv:pppp»; gone with the device or its first picture */
+#endif
 
 /* ── USB camera (V4L2) ──────────────────────────────────────────────────────────────────────────────────────── */
 typedef struct {
@@ -61,13 +75,19 @@ typedef struct {
 	char path[16];
 	uint32_t fourcc;      /* chosen format, 0 = none the own stream takes */
 	uint32_t w, h, stride, fps;
+	uint32_t ask_w, ask_h, ask_fps; /* the picture asked of the device (it may give another): usb_key */
 	uint32_t image_h;     /* a thermal core's picture rows (its temperature rows under them are not sent) */
 	int kind;             /* UH_USB_GRABBER / THERMAL / CAMERA */
 	int crop_bands;       /* an analogue grabber: its black bands are cut off */
 	int half;             /* MJPG too big for the CPU: decoded at half its size, always */
 	char id[10];          /* "vvvv:pppp" */
 	int refused;          /* it has a format we take and did not set it: still starting, tried again */
+	int err;              /* …and how it refused (errno) */
 	int streaming;
+	int kept;             /* uhuvchold has a handle of this file: the stream outlives this process */
+	int idle;             /* started, nobody watches: its buffers are held back, the driver copies nothing */
+	unsigned held;        /* …a bit for each buffer held back */
+	uint64_t idle_look;   /* …when one was last let through */
 	void *mem[UH_PIP_BUFS];
 	size_t len[UH_PIP_BUFS];
 	int nbufs;
@@ -294,16 +314,23 @@ static void usb_unmap(Usb *u)
 	u->nbufs = 0;
 }
 
-static void usb_close(Usb *u)
+/* keep: this process ends and the device is fine: its stream stays with uhuvchold, not a word goes to the device.
+ * Else it is stopped for good (pulled out, not answering, swapped). */
+static void usb_close(Usb *u, int keep)
 {
 	if (u->fd < 0)
 		return;
 	uh_usbctl_detach(); /* camera 2's picture settings: no more ioctls on this fd */
-	if (u->streaming) {
-		enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-		(void)xioctl(u->fd, VIDIOC_STREAMOFF, &t);
-		u->streaming = 0;
+	if (!(keep && u->streaming && u->kept)) {
+		if (u->streaming) {
+			enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+			(void)xioctl(u->fd, VIDIOC_STREAMOFF, &t);
+		}
+		if (u->kept)
+			uh_usbkeep_drop();
 	}
+	u->streaming = u->kept = u->idle = 0;
+	u->held = 0;
 	usb_unmap(u);
 	close(u->fd);
 	u->fd = -1;
@@ -331,7 +358,10 @@ static void usb_ids(int n, uint16_t *vid, uint16_t *pid)
 	}
 }
 
-/* Something is plugged in and does not answer the kernel at all (no /dev/video; uhusb starts the port again). */
+/* Something is plugged in and does not answer (no /dev/video, or -71 to all we ask): 1 = uhusb is at it or waits for
+ * «not armed», 2 = uhusb tried all that reaches a device over the wires and gave up: only the device's own power, off
+ * and on, helps (one with its own supply, like the owner's thermal camera on its BEC, is not restarted by our plug);
+ * armed: 3 = uhusb resets the device's own port now and then, 4 = it did that a few times and goes on once a minute. */
 static int usb_stuck(void)
 {
 	char line[32] = "";
@@ -341,6 +371,12 @@ static int usb_stuck(void)
 	if (!fgets(line, sizeof(line), f))
 		line[0] = '\0';
 	fclose(f);
+	if (!strncmp(line, "state=power", 11))
+		return 2;
+	if (!strncmp(line, "state=air", 9))
+		return 3;
+	if (!strncmp(line, "state=later", 11))
+		return 4;
 	return !strncmp(line, "state=stuck", 11) || !strncmp(line, "state=waiting", 13);
 }
 
@@ -522,9 +558,105 @@ static uint32_t usb_want_fps(uint32_t chosen)
 	return v >= 1 && v <= 60 ? v : (chosen ? chosen : 30);
 }
 
+/* The device's format as the driver has it now is one the own stream takes: noted in u. */
+static int usb_format_taken(Usb *u, const UhUsbChoice *c, const struct v4l2_format *fmt)
+{
+	uint32_t bpp = c->fourcc == V4L2_PIX_FMT_NV12 || c->fourcc == V4L2_PIX_FMT_GREY ? 1 : 2;
+	if (fmt->fmt.pix.pixelformat != c->fourcc || fmt->fmt.pix.width < 64 || fmt->fmt.pix.height < 48 ||
+	    (c->fourcc == V4L2_PIX_FMT_MJPEG &&
+	     (fmt->fmt.pix.width > UH_MJPEG_MAX_W || fmt->fmt.pix.height > UH_MJPEG_MAX_H)))
+		return 0;
+	u->fourcc = c->fourcc;
+	u->refused = 0;
+	u->w = fmt->fmt.pix.width;
+	u->h = fmt->fmt.pix.height;
+	u->image_h = c->image_h && c->image_h <= u->h ? c->image_h : u->h;
+	u->half = c->fourcc == V4L2_PIX_FMT_MJPEG && u->w * u->h > UH_USB_MJPG_FULL_PX;
+	u->stride = fmt->fmt.pix.bytesperline ? fmt->fmt.pix.bytesperline : u->w * bpp;
+	return 1;
+}
+
+static uint32_t usb_fps_now(int fd)
+{
+	struct v4l2_streamparm parm;
+	memset(&parm, 0, sizeof(parm));
+	parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	if (xioctl(fd, VIDIOC_G_PARM, &parm) == 0 && parm.parm.capture.timeperframe.numerator)
+		return parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
+	return 0;
+}
+
+/* What a kept stream is, for the process that takes it over: the device, the picture the driver gave, and the
+ * picture that was asked for (the next process takes the stream only if it would ask for the same). */
+static void usb_key(const Usb *u, int node, char *key, size_t size)
+{
+	snprintf(key, size, "id=%s node=%d fourcc=%u w=%u h=%u bufs=%d ask=%ux%u@%u", u->id[0] ? u->id : "-", node,
+		(unsigned)u->fourcc, (unsigned)u->w, (unsigned)u->h, u->nbufs, (unsigned)u->ask_w, (unsigned)u->ask_h,
+		(unsigned)u->ask_fps);
+}
+
+/* The stream the last video service left with uhuvchold (kfd, key): taken as it is when it is this device (node n,
+ * id) with the picture chosen for it (c): its buffers mapped, all of them given back to the driver. Nothing is asked
+ * of the device itself. 1 = u streams. */
+static int usb_adopt(Usb *u, int kfd, const char *key, int n, const UhUsbChoice *c)
+{
+	char id[sizeof(u->id)] = "";
+	int node = -1, bufs = 0;
+	unsigned fourcc = 0, w = 0, h = 0, aw = 0, ah = 0, afps = 0;
+	struct v4l2_format fmt;
+
+	if (sscanf(key, "id=%9s node=%d fourcc=%u w=%u h=%u bufs=%d ask=%ux%u@%u", id, &node, &fourcc, &w, &h, &bufs, &aw,
+		    &ah, &afps) != 9)
+		return 0;
+	if (node != n || strcmp(id, u->id[0] ? u->id : "-") || !c->supported || fourcc != c->fourcc || bufs < 2 ||
+	    bufs > UH_PIP_BUFS)
+		return 0;
+	if (aw != c->w || ah != c->h || afps != usb_want_fps(c->fps))
+		return 0; /* another size or rate is wanted now than the one it was started for */
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	if (xioctl(kfd, VIDIOC_G_FMT, &fmt) != 0 || fmt.fmt.pix.width != w || fmt.fmt.pix.height != h ||
+	    !usb_format_taken(u, c, &fmt))
+		return 0;
+	for (int i = 0; i < bufs; i++) {
+		struct v4l2_buffer b;
+		void *mem;
+		memset(&b, 0, sizeof(b));
+		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		b.memory = V4L2_MEMORY_MMAP;
+		b.index = (uint32_t)i;
+		if (xioctl(kfd, VIDIOC_QUERYBUF, &b) < 0 ||
+		    (mem = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, kfd, b.m.offset)) == MAP_FAILED) {
+			usb_unmap(u);
+			u->fourcc = 0;
+			return 0;
+		}
+		u->len[i] = b.length;
+		u->mem[i] = mem;
+	}
+	u->nbufs = bufs;
+	for (int i = 0; i < bufs; i++) { /* the ones the last process held, or took and never gave back */
+		struct v4l2_buffer b;
+		memset(&b, 0, sizeof(b));
+		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		b.memory = V4L2_MEMORY_MMAP;
+		b.index = (uint32_t)i;
+		(void)xioctl(kfd, VIDIOC_QBUF, &b); /* (one in the driver's hands already says so: fine) */
+	}
+	u->ask_w = aw;
+	u->ask_h = ah;
+	u->ask_fps = afps;
+	u->fd = kfd;
+	u->streaming = u->kept = 1;
+	u->idle = 0;
+	u->held = 0;
+	return 1;
+}
+
 /* Look for the USB video devices; open the one used and set its format and size (not streaming yet). again: the device
- * used last gave nothing: if it is still that one, the log and its picture settings have it already. */
-static int usb_find(Usb *u, const char *want_id, int again)
+ * used last gave nothing: if it is still that one, the log and its picture settings have it already. kfd, key: the
+ * stream the last video service left started (-1 = none): taken over if it is this device, else stopped here. */
+static int usb_find(Usb *u, const char *want_id, int again, int kfd, const char *key)
 {
 	UhUsbChoice c;
 	UhUsbInfo in;
@@ -533,55 +665,66 @@ static int usb_find(Usb *u, const char *want_id, int again)
 	uint32_t fps = 0;
 	char was[sizeof(u->id)];
 	int n = usb_scan(want_id, &c, &in);
+	int adopted = 0;
 
+	memcpy(was, u->id, sizeof(was));
+	u->id[0] = '\0';
+	if (n >= 0 && in.vid)
+		snprintf(u->id, sizeof(u->id), "%04x:%04x", in.vid, in.pid);
+	u->fourcc = 0;
+	u->w = u->h = u->stride = u->image_h = 0;
+	u->half = 0;
+	u->err = 0;
+	if (kfd >= 0) {
+		adopted = n >= 0 && usb_adopt(u, kfd, key, n, &c);
+		if (!adopted) { /* another device, another picture, or gone: that stream is nobody's now */
+			enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+			fprintf(stderr, "[uh_pip] the stream kept from the last start (%s) is not the device now: let go\n", key);
+			(void)xioctl(kfd, VIDIOC_STREAMOFF, &t);
+			close(kfd);
+			uh_usbkeep_drop();
+		}
+	}
 	if (n < 0) {
 		usb_publish(NULL, NULL, 0, 0);
 		return -1;
 	}
 	snprintf(u->path, sizeof(u->path), "/dev/video%d", n);
-	u->fd = open(u->path, O_RDWR | O_NONBLOCK);
+	if (!adopted)
+		u->fd = open(u->path, O_RDWR | O_NONBLOCK);
 	if (u->fd < 0) {
 		usb_publish(NULL, NULL, 0, 0);
 		return -1;
 	}
-	u->fourcc = 0;
-	u->w = u->h = u->stride = u->image_h = 0;
 	u->kind = c.kind;
 	u->crop_bands = c.crop_bands;
-	u->half = 0;
-	u->refused = c.supported; /* until its format is set */
-	memcpy(was, u->id, sizeof(was));
-	u->id[0] = '\0';
-	if (in.vid)
-		snprintf(u->id, sizeof(u->id), "%04x:%04x", in.vid, in.pid);
 	again = again && !strcmp(was, u->id);
-	if (c.supported) {
+	if (adopted) {
+		fps = usb_fps_now(u->fd);
+		fprintf(stderr, "[uh_pip] %s kept started over the restart of the video: taken as it is\n", u->id);
+	} else if (c.supported) {
+		u->refused = 1; /* until its format is set */
 		memset(&fmt, 0, sizeof(fmt));
 		fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 		fmt.fmt.pix.width = c.w;
 		fmt.fmt.pix.height = c.h;
 		fmt.fmt.pix.pixelformat = c.fourcc;
 		fmt.fmt.pix.field = V4L2_FIELD_ANY;
-		if (xioctl(u->fd, VIDIOC_S_FMT, &fmt) == 0 && fmt.fmt.pix.pixelformat == c.fourcc &&
-		    fmt.fmt.pix.width >= 64 && fmt.fmt.pix.height >= 48 &&
-		    (c.fourcc != V4L2_PIX_FMT_MJPEG ||
-		     (fmt.fmt.pix.width <= UH_MJPEG_MAX_W && fmt.fmt.pix.height <= UH_MJPEG_MAX_H))) {
-			uint32_t bpp = c.fourcc == V4L2_PIX_FMT_NV12 || c.fourcc == V4L2_PIX_FMT_GREY ? 1 : 2;
-			u->fourcc = c.fourcc;
-			u->refused = 0;
-			u->w = fmt.fmt.pix.width;
-			u->h = fmt.fmt.pix.height;
-			u->image_h = c.image_h && c.image_h <= u->h ? c.image_h : u->h;
-			u->half = c.fourcc == V4L2_PIX_FMT_MJPEG && u->w * u->h > UH_USB_MJPG_FULL_PX;
-			u->stride = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : u->w * bpp;
+		u->ask_w = c.w;
+		u->ask_h = c.h;
+		u->ask_fps = usb_want_fps(c.fps);
+		if (xioctl(u->fd, VIDIOC_S_FMT, &fmt) != 0) {
+			u->err = errno;
+		} else if (usb_format_taken(u, &c, &fmt)) {
 			memset(&parm, 0, sizeof(parm));
 			parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			parm.parm.capture.timeperframe.numerator = 1;
-			parm.parm.capture.timeperframe.denominator = usb_want_fps(c.fps);
+			parm.parm.capture.timeperframe.denominator = u->ask_fps;
 			(void)xioctl(u->fd, VIDIOC_S_PARM, &parm);
-			if (xioctl(u->fd, VIDIOC_G_PARM, &parm) == 0 && parm.parm.capture.timeperframe.numerator)
-				fps = parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
+			fps = usb_fps_now(u->fd);
 		}
+	} else {
+		u->refused = 0;
 	}
 	u->fps = fps;
 	if (u->fourcc || !again) /* (each reading of a device that does not answer holds the station's question about it) */
@@ -638,11 +781,88 @@ static int usb_start(Usb *u)
 	if (xioctl(u->fd, VIDIOC_STREAMON, &t) < 0)
 		return -1;
 	u->streaming = 1;
+	u->idle = 0;
+	u->held = 0;
+	if (!u->kept) { /* from now on its stream outlives this process (uh_usbkeep.h) */
+		char key[UH_USBKEEP_KEY_MAX];
+		int node = -1;
+		(void)sscanf(u->path, "/dev/video%d", &node);
+		usb_key(u, node, key, sizeof(key));
+		u->kept = uh_usbkeep_give(u->fd, key) == 0;
+		if (!u->kept)
+			fprintf(stderr, "[uh_pip] uhuvchold does not answer: %s will be stopped with the video service\n", u->id);
+	}
 	uh_usbctl_reapply(); /* some devices reset their controls with the stream */
 	return 0;
 }
 
-/* Stop streaming but keep the device open (the station still sees it plugged in). */
+/* Nobody watches (the window closed, the station holds it, the encoder cannot start): the device stays started. Its
+ * buffers are taken and held back, so the driver has nowhere to copy the pictures to and drops them at no cost; one
+ * buffer is let through every UH_PIP_IDLE_LOOK_US. */
+static void usb_idle(Usb *u, uint64_t now)
+{
+	struct v4l2_buffer b;
+	for (;;) {
+		memset(&b, 0, sizeof(b));
+		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		b.memory = V4L2_MEMORY_MMAP;
+		if (xioctl(u->fd, VIDIOC_DQBUF, &b) < 0)
+			break;
+		if (b.index < (uint32_t)u->nbufs)
+			u->held |= 1u << b.index;
+	}
+	if (!u->idle) {
+		u->idle = 1;
+		u->idle_look = now;
+	} else if (u->held && now - u->idle_look >= UH_PIP_IDLE_LOOK_US) {
+		memset(&b, 0, sizeof(b));
+		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		b.memory = V4L2_MEMORY_MMAP;
+		b.index = (uint32_t)__builtin_ctz(u->held);
+		if (xioctl(u->fd, VIDIOC_QBUF, &b) == 0)
+			u->held &= ~(1u << b.index);
+		u->idle_look = now;
+	}
+}
+
+/* Somebody watches again: every buffer back to the driver. */
+static void usb_wake(Usb *u)
+{
+	for (int i = 0; i < u->nbufs; i++) {
+		struct v4l2_buffer b;
+		if (!(u->held & (1u << i)))
+			continue;
+		memset(&b, 0, sizeof(b));
+		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		b.memory = V4L2_MEMORY_MMAP;
+		b.index = (uint32_t)i;
+		(void)xioctl(u->fd, VIDIOC_QBUF, &b);
+	}
+	u->held = 0;
+	u->idle = 0;
+}
+
+/* -71 and its kin: the device is on the bus and what it answers is no answer (errno of a V4L2 call). */
+static int usb_no_answer(int e)
+{
+	return e == EPROTO || e == EIO || e == ETIMEDOUT || e == EPIPE || e == EILSEQ;
+}
+
+static void dead_note(const char *id)
+{
+	if (id) {
+		FILE *f = fopen(UH_PIP_DEAD_NOTE, "w");
+		if (f) {
+			fprintf(f, "id=%s\n", id);
+			fclose(f);
+		}
+	} else {
+		(void)remove(UH_PIP_DEAD_NOTE);
+	}
+}
+
+/* Stop streaming but keep the device open (the station still sees it plugged in): only for a device that is started
+ * and gives no picture at all. */
 static void usb_stop(Usb *u)
 {
 	struct v4l2_requestbuffers req;
@@ -656,7 +876,8 @@ static void usb_stop(Usb *u)
 	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	req.memory = V4L2_MEMORY_MMAP;
 	(void)xioctl(u->fd, VIDIOC_REQBUFS, &req);
-	u->streaming = 0;
+	u->streaming = u->idle = 0;
+	u->held = 0;
 }
 
 /* ── Worker ─────────────────────────────────────────────────────────────────────────────────────────────────── */
@@ -677,8 +898,12 @@ static void *worker(void *arg)
 	uint64_t patience = UH_PIP_SILENT_US;
 	uint64_t refused_at = 0;     /* a format not taken is asked for again then */
 	int stuck = 0;               /* no device, and one that does not answer the kernel (usb_stuck) */
+	int dead = 0;                /* answers that are no answers, in a row; UH_PIP_DEAD_TIMES = told to uhusb */
+	int kept_asked = 0;          /* uhuvchold was asked for the stream the last video service left */
+	uint64_t given_up = 0;       /* uhusb gave up on the device (usb_stuck 2): not asked again before then */
 	(void)arg;
 	memset(&mj, 0, sizeof(mj));
+	dead_note(NULL); /* the last video service's word about a device is not this one's */
 
 	while (g_run) {
 		UhPipSettings set;
@@ -696,7 +921,7 @@ static void *worker(void *arg)
 		} else if (u.fd >= 0 && now >= next_scan) {
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
 			int there = set.dev[0] && strcmp(u.id, set.dev) && usb_there(set.dev);
-			if (!u.streaming && !usb_alive(&u)) {
+			if ((!u.streaming || u.idle) && !usb_alive(&u)) {
 				fprintf(stderr, "[uh_pip] USB camera gone\n");
 				let_go = 1;
 				silent = 0;
@@ -710,27 +935,48 @@ static void *worker(void *arg)
 					refused_at = now + UH_PIP_REFUSED_US;
 			}
 			chosen_there = there;
+			if (silent || u.refused)
+				stuck = usb_stuck(); /* uhusb is at it, or gave up on it meanwhile: only its power helps */
 		}
 		if (let_go) {
 			if (uh_thermal_is_open())
 				uh_thermal_close();
-			usb_close(&u);
+			usb_close(&u, 0);
 			next_scan = 0;
 			stream_retry = 0; /* the encoder's refusal was of this device's picture */
 			set_stream_error("");
 			mjpg_stop(&mj); /* its broken pictures, its budget: not the next one's */
 		}
-		if (u.fd < 0 && now >= next_scan) {
+		int word = u.fd < 0 && now >= next_scan && now < given_up && !strcmp(used_for, set.dev) ? usb_stuck() : 0;
+		if (word == 2 || word == 4) {
+			/* given up, or only once a minute by now: the device is left in peace (uhusb sees it come anew and takes
+			 * its word back at once) */
+			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
+			stuck = word;
+		} else if (u.fd < 0 && now >= next_scan) {
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
 			snprintf(used_for, sizeof(used_for), "%s", set.dev);
-			char was[sizeof(u.id)];
+			char was[sizeof(u.id)], key[UH_USBKEEP_KEY_MAX] = "";
+			int kfd = -1;
+			if (!kept_asked) { /* once: what the last video service left started */
+				kept_asked = 1;
+				kfd = uh_usbkeep_take(key, sizeof(key));
+			}
 			memcpy(was, u.id, sizeof(was));
-			if (usb_find(&u, set.dev, silent) != 0 || strcmp(was, u.id)) {
+			if (usb_find(&u, set.dev, silent, kfd, key) != 0 || strcmp(was, u.id)) {
 				silent = 0; /* another device: nothing of the last one is told of it */
 				refused_at = 0;
+				if (dead >= UH_PIP_DEAD_TIMES)
+					dead_note(NULL);
+				dead = 0;
 			}
 			chosen_there = set.dev[0] && usb_there(set.dev);
-			stuck = u.fd < 0 && usb_stuck();
+			stuck = (u.fd < 0 || silent || u.refused) ? usb_stuck() : 0;
+			given_up = stuck == 2 || stuck == 4 ? now + UH_PIP_GIVEN_UP_US : 0;
+			if (u.fd >= 0 && u.refused && usb_no_answer(u.err) && ++dead == UH_PIP_DEAD_TIMES) {
+				fprintf(stderr, "[uh_pip] %s is on the bus and does not answer (%s)\n", u.id, strerror(u.err));
+				dead_note(u.id);
+			}
 		}
 
 		/* the own stream's quality: the station's preset, the agent's link level, the device's own size */
@@ -758,7 +1004,7 @@ static void *worker(void *arg)
 		/* only as its own stream, only while the station asks for it; held (the station is not flying): nothing
 		 * read, encoded or sent, the device stays chosen */
 		want = set.stream && !set.hold && u.fd >= 0 && u.fourcc;
-		int started = want && !u.streaming;
+		int started = want && (!u.streaming || u.idle);
 		if (uh_thermal_is_open() && (q.w != enc_w || q.h != enc_h))
 			uh_thermal_close(); /* another preset's picture size: the encoder opens again */
 		if (!want || now < stream_retry) {
@@ -771,11 +1017,16 @@ static void *worker(void *arg)
 		} else if (!u.streaming && usb_start(&u) != 0) {
 			/* before the encoder: a device that does not start must not open and close it every 2 s. Found again in
 			 * UH_PIP_SCAN_MS; until then the station keeps it as «there, no picture» */
+			int e = errno;
 			if (!silent)
-				fprintf(stderr, "[uh_pip] USB camera does not stream: %s\n", strerror(errno));
+				fprintf(stderr, "[uh_pip] USB camera does not stream: %s\n", strerror(e));
 			silent = 1;
+			if (usb_no_answer(e) && ++dead == UH_PIP_DEAD_TIMES) {
+				fprintf(stderr, "[uh_pip] %s is on the bus and does not answer (%s)\n", u.id, strerror(e));
+				dead_note(u.id);
+			}
 			uh_thermal_close();
-			usb_close(&u);
+			usb_close(&u, 0);
 			mjpg_stop(&mj);
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
 			want = 0;
@@ -805,15 +1056,20 @@ static void *worker(void *arg)
 		}
 		set_stream_on(stream_on);
 		if (!stream_on) {
-			/* nothing to send: the USB camera is not read (no CPU, no heat), the device stays open */
-			usb_stop(&u);
+			/* nothing to send: no picture is copied or decoded (no CPU, no heat). A started device stays started */
+			if (u.fd >= 0 && u.streaming)
+				usb_idle(&u, now);
 			if (mj.dec || mj.niced)
 				mjpg_stop(&mj);
-			set_error(silent || u.refused ? "usb-stream"
-				: (u.fd < 0 ? (stuck ? "usb-stuck" : "no-usb") : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
+			static const char *const DEAF[5] = {"", "usb-stuck", "usb-power", "usb-air", "usb-later"};
+			const char *deaf = DEAF[stuck > 0 && stuck < 5 ? stuck : 1];
+			set_error(silent || u.refused ? (stuck ? deaf : "usb-stream")
+				: (u.fd < 0 ? (stuck ? deaf : "no-usb") : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
 			usleep(200000);
 			continue;
 		}
+		if (u.idle)
+			usb_wake(&u);
 
 		if (mjpg && !mj.dec && mjpg_start(&mj) != 0) {
 			set_error("memory");
@@ -857,7 +1113,7 @@ static void *worker(void *arg)
 					continue;
 				fprintf(stderr, "[uh_pip] USB camera: %s\n", strerror(errno));
 				uh_thermal_close();
-				usb_close(&u);
+				usb_close(&u, 0);
 				usb_publish(NULL, NULL, 0, 0);
 				set_stream_on(0);
 				mjpg_stop(&mj);
@@ -868,6 +1124,9 @@ static void *worker(void *arg)
 			}
 			now = last_pic = now_us();
 			silent = 0;
+			if (dead >= UH_PIP_DEAD_TIMES)
+				dead_note(NULL);
+			dead = 0;
 			patience = UH_PIP_SILENT_US;
 			src_count++;
 			/* decoding may take longer than a picture's time: always the newest one, the older go back unread */
@@ -936,7 +1195,7 @@ static void *worker(void *arg)
 		}
 	}
 	uh_thermal_close();
-	usb_close(&u);
+	usb_close(&u, 1); /* a started device stays started: the next video service takes it as it is */
 	mjpg_stop(&mj);
 	set_stream_on(0);
 	return NULL;
