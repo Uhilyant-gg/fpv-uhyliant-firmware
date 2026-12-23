@@ -359,7 +359,8 @@ static void usb_ids(int n, uint16_t *vid, uint16_t *pid)
 
 /* Something is plugged in and does not answer (no /dev/video, or -71 to all we ask): 1 = uhusb is at it or waits for
  * «not armed», 2 = uhusb tried all that reaches a device over the wires and gave up: only the device's own power, off
- * and on, helps (one with its own supply, like the owner's thermal camera on its BEC, is not restarted by our plug). */
+ * and on, helps (one with its own supply, like the owner's thermal camera on its BEC, is not restarted by our plug);
+ * armed: 3 = uhusb resets the device's own port now and then, 4 = it did that a few times and goes on once a minute. */
 static int usb_stuck(void)
 {
 	char line[32] = "";
@@ -371,6 +372,10 @@ static int usb_stuck(void)
 	fclose(f);
 	if (!strncmp(line, "state=power", 11))
 		return 2;
+	if (!strncmp(line, "state=air", 9))
+		return 3;
+	if (!strncmp(line, "state=later", 11))
+		return 4;
 	return !strncmp(line, "state=stuck", 11) || !strncmp(line, "state=waiting", 13);
 }
 
@@ -930,10 +935,12 @@ static void *worker(void *arg)
 			set_stream_error("");
 			mjpg_stop(&mj); /* its broken pictures, its budget: not the next one's */
 		}
-		if (u.fd < 0 && now >= next_scan && now < given_up && !strcmp(used_for, set.dev) && usb_stuck() == 2) {
-			/* given up: the device is left in peace (uhusb sees it come anew and takes its word back at once) */
+		int word = u.fd < 0 && now >= next_scan && now < given_up && !strcmp(used_for, set.dev) ? usb_stuck() : 0;
+		if (word == 2 || word == 4) {
+			/* given up, or only once a minute by now: the device is left in peace (uhusb sees it come anew and takes
+			 * its word back at once) */
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
-			stuck = 2;
+			stuck = word;
 		} else if (u.fd < 0 && now >= next_scan) {
 			next_scan = now + (uint64_t)UH_PIP_SCAN_MS * 1000u;
 			snprintf(used_for, sizeof(used_for), "%s", set.dev);
@@ -953,7 +960,7 @@ static void *worker(void *arg)
 			}
 			chosen_there = set.dev[0] && usb_there(set.dev);
 			stuck = (u.fd < 0 || silent || u.refused) ? usb_stuck() : 0;
-			given_up = stuck == 2 ? now + UH_PIP_GIVEN_UP_US : 0;
+			given_up = stuck == 2 || stuck == 4 ? now + UH_PIP_GIVEN_UP_US : 0;
 			if (u.fd >= 0 && u.refused && usb_no_answer(u.err) && ++dead == UH_PIP_DEAD_TIMES) {
 				fprintf(stderr, "[uh_pip] %s is on the bus and does not answer (%s)\n", u.id, strerror(u.err));
 				dead_note(u.id);
@@ -1042,7 +1049,8 @@ static void *worker(void *arg)
 				usb_idle(&u, now);
 			if (mj.dec || mj.niced)
 				mjpg_stop(&mj);
-			const char *deaf = stuck == 2 ? "usb-power" : "usb-stuck";
+			static const char *const DEAF[5] = {"", "usb-stuck", "usb-power", "usb-air", "usb-later"};
+			const char *deaf = DEAF[stuck > 0 && stuck < 5 ? stuck : 1];
 			set_error(silent || u.refused ? (stuck ? deaf : "usb-stream")
 				: (u.fd < 0 ? (stuck ? deaf : "no-usb") : (!u.fourcc ? "format" : (want ? "encoder" : ""))));
 			usleep(200000);

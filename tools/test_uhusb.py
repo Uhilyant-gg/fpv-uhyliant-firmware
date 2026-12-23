@@ -28,7 +28,10 @@ class Usb(unittest.TestCase):
         (self.root / "bin").mkdir()
         for name, text in {
             "logger": 'echo "logger $*" >>"$UHT/calls"\n',
-            "uhu-sleep": 'echo "sleep $*" >>"$UHT/calls"\n',
+            # a second passes: the processor's counters move on (load_ok reads them before and after)
+            "uhu-sleep": 'echo "sleep $*" >>"$UHT/calls"\n[ "$1" = 1 ] && [ -f "$UHT/stat" ] && {\n'
+            'read -r b i <"$UHT/stat.step"; read -r n u ni s id rest <"$UHT/stat"\n'
+            'echo "cpu $((u + b)) 0 $s $((id + i)) 0 0 0 0" >"$UHT/stat"; }\nexit 0\n',
             "modprobe": 'echo "modprobe $*" >>"$UHT/calls"\n',
             "killall": 'echo "killall $*" >>"$UHT/calls"\n',
             "start-stop-daemon": 'echo "start $*" >>"$UHT/calls"\n',
@@ -50,6 +53,17 @@ class Usb(unittest.TestCase):
         self.bound(True)
         self.kernel(FAILED.format(n=5))
         self.station(armed=0)
+        self.load(busy=40, temp=70)
+
+    def load(self, busy, temp):
+        """The camera's processor over the next second, %, and its chip's heat."""
+        (self.root / "stat").write_text("cpu  1000 0 1000 8000 0 0 0 0 0 0\n")
+        (self.root / "stat.step").write_text(f"{busy} {100 - busy}\n")
+        (self.root / "temp").write_text(f"Temperature {temp}\n")
+
+    def sh_calls(self):
+        """What was done, without the one-second looks at the load."""
+        return "".join(line + "\n" for line in self.calls().splitlines() if line != "sleep 1")
 
     # Windows cannot name a folder with «:»; the script takes the controller's name from the environment there.
     def bound(self, yes):
@@ -78,9 +92,11 @@ class Usb(unittest.TestCase):
         else:
             shutil.rmtree(path)
 
-    def run_sh(self, script, *args):
+    def run_sh(self, script, *args, **more):
         env = dict(
             os.environ,
+            UHU_STAT=(self.root / "stat").as_posix(),
+            UHU_TEMP=(self.root / "temp").as_posix(),
             UHT=self.root.as_posix(),
             PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
             UHU_SYS=(self.root / "sys").as_posix(),
@@ -91,13 +107,14 @@ class Usb(unittest.TestCase):
             UHU_SLEEP="uhu-sleep",
             UHU_DEAD=(self.root / "uhpip.dead").as_posix(),
             UH_LIB=(OVERLAY / "usr/share/uhyliant/uh.sh").as_posix(),
+            **more,
         )
         done = subprocess.run(["sh", script.as_posix(), *args], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
 
-    def tick(self, times=1):
+    def tick(self, times=1, **more):
         for _ in range(times):
-            self.run_sh(UHUSB, "tick")
+            self.run_sh(UHUSB, "tick", **more)
 
     def calls(self):
         path = self.root / "calls"
@@ -315,20 +332,108 @@ class Usb(unittest.TestCase):
         self.tick(30)
         self.assertIn("tries=0", self.state())
 
-    def test_a_deaf_camera_is_never_touched_while_armed_or_not_known(self):
+    # --- deaf in flight (owner 2026-12-23: «якщо пропаде в польоті, то потрібно відновлювати теж») --------------------
+    def air_resets(self):
+        return self.calls().count("uhuvchold reset")
+
+    def test_armed_only_the_devices_own_port_is_reset_with_growing_pauses(self):
         self.deaf()
-        for word in ("1", "u"):
+        (self.root / "switch").write_text("")  # even where the hub could cut the power
+        for word in ("1", "u"):  # armed, and the arm state not known
             self.station(armed=word)
-            self.tick(8)
-            self.assertNotIn("uhuvchold", self.calls())
-            self.assertFalse((self.driver / "unbind").exists())
-            self.assertTrue(self.state().startswith("state=waiting"), self.state())
-        (self.root / "uh_station").unlink()  # no station at all: not known either
-        self.tick(3)
-        self.assertNotIn("uhuvchold", self.calls())
-        self.station(armed=0)
         self.tick(1)
-        self.assertIn("uhuvchold power", self.calls())
+        self.assertEqual(self.air_resets(), 1)  # at once: Waybeam asked it three times already
+        self.assertTrue(self.state().startswith("state=air"))
+        self.tick(1)
+        self.assertEqual(self.air_resets(), 1)
+        self.tick(1)
+        self.assertEqual(self.air_resets(), 2)  # 10 s later
+        self.tick(5)
+        self.assertEqual(self.air_resets(), 2)
+        self.tick(1)
+        self.assertEqual(self.air_resets(), 3)  # 30 s later
+        self.assertTrue(self.state().startswith("state=later"), self.state())  # the station: «після посадки»
+        self.tick(11)
+        self.assertEqual(self.air_resets(), 3)
+        self.tick(1)
+        self.assertEqual(self.air_resets(), 4)  # then once a minute
+        self.tick(60)
+        self.assertEqual(self.air_resets(), 9)
+        calls = self.calls()
+        self.assertNotIn("uhuvchold power", calls)  # never the power
+        self.assertFalse((self.driver / "unbind").exists())  # never the controller: the switch is off
+        self.assertEqual(calls.count("logger"), 3)  # the log is not filled for an hour of flight
+
+    def test_no_station_at_all_is_flight_too(self):
+        self.deaf()
+        (self.root / "uh_station").unlink()
+        self.tick(10)
+        self.assertGreaterEqual(self.air_resets(), 3)
+        self.assertNotIn("uhuvchold power", self.calls())
+        self.assertFalse((self.driver / "unbind").exists())
+
+    def test_armed_a_try_waits_while_the_processor_or_the_chip_is_over_the_load_guards_limits(self):
+        self.deaf()
+        self.station(armed=1)
+        self.load(busy=95, temp=70)
+        self.tick(4)
+        self.assertEqual(self.air_resets(), 0)
+        self.assertEqual(self.sh_calls(), "")
+        self.load(busy=40, temp=90)
+        self.tick(4)
+        self.assertEqual(self.air_resets(), 0)
+        (self.root / "stat").unlink()  # cannot be read: that is not «room»
+        self.tick(2)
+        self.assertEqual(self.air_resets(), 0)
+        self.load(busy=84, temp=85)
+        self.tick(1)
+        self.assertEqual(self.air_resets(), 1)  # the first look with room
+
+    def test_the_switch_on_lets_the_controller_be_started_again_armed_once(self):
+        self.deaf()
+        (self.root / "switch").write_text("")
+        self.station(armed=1)
+        self.tick(9, UHU_ARMED_CONTROLLER="1")
+        self.assertEqual(self.air_resets(), 2)
+        self.assertEqual(self.resets(), 1)  # the third try
+        self.assertTrue((self.driver / "unbind").exists())
+        self.tick(30, UHU_ARMED_CONTROLLER="1")
+        self.assertEqual(self.resets(), 1)  # once
+        self.assertNotIn("uhuvchold power", self.calls())  # the power: never armed, whatever the switch
+
+    def test_a_camera_the_kernel_cannot_reach_is_left_alone_armed_unless_the_switch_is_on(self):
+        self.station(armed=1)
+        self.tick(6)
+        self.assertEqual(self.resets(), 0)
+        self.assertTrue(self.state().startswith("state=waiting"))
+        self.tick(3, UHU_ARMED_CONTROLLER="1")
+        self.assertGreaterEqual(self.resets(), 1)
+
+    def test_after_the_landing_the_grounds_tries_begin_at_once(self):
+        self.deaf(own_power=True)
+        self.station(armed=1)
+        self.tick(12)
+        self.assertTrue(self.state().startswith("state=later"))
+        self.assertFalse((self.driver / "unbind").exists())
+        air = self.air_resets()
+        self.station(armed=0)
+        self.tick(1)  # the first look on the ground
+        calls = self.calls()
+        self.assertIn("after the landing", calls)
+        self.assertEqual(self.air_resets(), air + 1)  # the ground's first try: the reset (refused by this device)…
+        self.assertEqual(self.resets(), 1)  # …so the controller, which the air never touched
+        self.tick(6 * 3)
+        self.assertTrue(self.state().startswith("state=power"), self.state())  # and the ground's end
+
+    def test_a_reset_that_woke_it_in_flight_ends_the_trouble(self):
+        self.deaf()
+        (self.root / "resets").write_text("")
+        self.station(armed=1)
+        self.tick(1)
+        self.assertIn("in flight: its port was reset (1)", self.calls())
+        (self.root / "uhpip.dead").unlink()  # its picture came
+        self.tick(1)
+        self.assertTrue(self.state().startswith("state=ok"))
 
     def test_a_camera_that_is_only_slow_is_left_alone(self):
         self.deaf()

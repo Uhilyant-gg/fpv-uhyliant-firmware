@@ -18,7 +18,15 @@
 #      owner's thermal camera is fed by its own BEC: the plug's power is not what keeps it alive. A device may say it
 #      wrong, so a cut that did not bring it back is «the power is not ours» and is not tried again;
 #   3. the controller is started again as above (the data side of the whole bus).
-# Then it gives up for good (state=power: Waybeam tells the station that only the device's own power, off and on,
+# In flight too (owner 2026-12-23: «якщо пропаде в польоті, то потрібно відновлювати теж»), and so that the main video
+# and the controls can never pay for it. Armed, or the arm state not known: only what touches that one device, its own
+# port's reset (step 1; Waybeam opens it anew by itself): at once, 10 s later, 30 s later (state=air), then once a
+# minute (state=later). A try is put off while the camera's processor or its chip's heat is over the limits of camera
+# 2's own load guard (uh_mjpeg_core.h). The controller's restart and the power cut are NOT done armed: the controller
+# is the vendor's code and what its restart costs the main video was never measured. ARMED_CONTROLLER below is the
+# one switch for it, off. After the landing the ground's tries begin at once.
+#
+# On the ground it gives up for good after them (state=power: Waybeam tells the station that only the device's own power, off and on,
 # helps, and stops asking the device): nothing more is done until the device is on the bus anew.
 #
 #   uhusb          watch (S60uhuvc)
@@ -30,11 +38,19 @@ SYS=${UHU_SYS:-/sys}
 HCD=${UHU_HCD:-soc:Sstar-ehci-1}
 NOTE=${UHU_NOTE:-/tmp/uh_station}
 UPTIME=${UHU_UPTIME:-/proc/uptime}
-STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|power|ok tries=N: Waybeam's /api/v1/pip tells the station
+STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|air|later|power|ok tries=N: Waybeam's /api/v1/pip tells the station
 DEAD=${UHU_DEAD:-/tmp/uhpip.dead} # Waybeam: «id=vvvv:pppp» is on the bus and answers nothing
 HOLD=${UHU_HOLD:-uhuvchold}
 DEAD_LOOKS=6 # × LOOK_S: a device that is only slow to start is left alone
 DEAD_TRIES=3 # then only its own power helps: said once, nothing more is tried
+# THE SWITCH: 1 = the USB controller may be started again while armed (the third try in the air, and for a device the
+# kernel cannot reach at all). 0 until a bench measured what it costs the main video and the controls (frames lost,
+# dmesg, the controls' answers while it restarts). The port's power is never cut armed, whatever stands here.
+ARMED_CONTROLLER=${UHU_ARMED_CONTROLLER:-0}
+BUSY_MAX=85 # %, UH_MJPEG_BUSY_MAX: the whole core
+WARM_C=86   # UH_MJPEG_WARM_C: the first heat level of the load guard
+STAT=${UHU_STAT:-/proc/stat}
+TEMP=${UHU_TEMP:-/sys/class/mstar/msys/TEMP_R} # «Temperature 71»
 GOOD_LOOKS=24 # × LOOK_S on the bus with no complaint: the tries of the last trouble are forgotten
 DRIVER=$SYS/bus/platform/drivers/Sstar-ehci-1
 SLEEP=${UHU_SLEEP:-sleep} # tests: busybox has its own sleep built in
@@ -107,7 +123,58 @@ repower() {
 }
 
 dead_save() {
-	printf 'state=%s\ntries=%s\nwait=%s\ndlooks=%s\npower=%s\ndev=%s\n' "$state" "$tries" "$wait" "$dlooks" "$power" "$dev" >"$STATE"
+	printf 'state=%s\ntries=%s\nwait=%s\ndlooks=%s\npower=%s\ndev=%s\natries=%s\nawait=%s\n' \
+		"$state" "$tries" "$wait" "$dlooks" "$power" "$dev" "$atries" "$await" >"$STATE"
+}
+
+# → CPU_T, CPU_I: the processor's time, all of it and idle (as Waybeam counts it)
+cpu_read() {
+	local n u ni sy id io irq sirq st rest
+	CPU_T=0 CPU_I=0
+	[ -r "$STAT" ] && read -r n u ni sy id io irq sirq st rest <"$STAT" || return 1
+	is_num "$u" && is_num "$id" || return 1
+	CPU_I=$((id + ${io:-0}))
+	CPU_T=$((u + ${ni:-0} + sy + CPU_I + ${irq:-0} + ${sirq:-0} + ${st:-0}))
+}
+
+# 0 = the camera has room for a try now: its processor (one second of it) and its chip's heat are under the limits of
+# camera 2's load guard. What cannot be read is not «room».
+load_ok() {
+	local t0 i0 dt line t
+	cpu_read || return 1
+	t0=$CPU_T i0=$CPU_I
+	$SLEEP 1
+	cpu_read || return 1
+	dt=$((CPU_T - t0))
+	[ $dt -gt 0 ] || return 1
+	[ $((100 - (CPU_I - i0) * 100 / dt)) -le $BUSY_MAX ] || return 1
+	line=
+	[ -r "$TEMP" ] && read -r line <"$TEMP" 2>/dev/null
+	t=${line##*[!0-9]}
+	[ -z "$t" ] || [ "$t" -lt $WARM_C ]
+}
+
+# Deaf while armed (or the arm state is not known): only this device's own port. $1 = its bus, $2 = its number.
+air_tick() {
+	case "$state" in air | later) ;; *) state=air atries=0 await=0 ;; esac
+	[ "$await" -gt 0 ] && await=$((await - 1))
+	# no room now: the try waits for the next look, the main video comes first
+	if [ "$await" = 0 ] && is_num "$1" && is_num "$2" && load_ok; then
+		atries=$((atries + 1))
+		case "$atries" in 1) await=2 ;; 2) await=6 ;; *) await=12 state=later ;; esac
+		dead_save
+		if [ "$ARMED_CONTROLLER" = 1 ] && [ "$atries" = 3 ]; then
+			logger -t uhusb "USB camera answers nothing in flight: USB port started again after 3 s ($atries)"
+			port_off
+			$SLEEP 3
+			port_on
+		elif "$HOLD" reset "$1" "$2" >/dev/null 2>&1; then
+			[ "$atries" -le 3 ] && logger -t uhusb "USB camera answers nothing in flight: its port was reset ($atries)"
+		else
+			[ "$atries" -le 3 ] && logger -t uhusb "USB camera answers nothing in flight: its port's reset was refused ($atries)"
+		fi
+	fi
+	dead_save
 }
 
 # On the bus and deaf (Waybeam's note).
@@ -125,13 +192,21 @@ dead_tick() {
 		fi
 		return 0
 	fi
+	if ! not_armed; then
+		air_tick "$bus" "$num"
+		return 0
+	fi
+	case "$state" in air | later)
+		# landed, and it is as deaf as it was: the ground's tries, all of them, at once
+		logger -t uhusb "USB camera still answers nothing after the landing: the ground's tries begin"
+		state=stuck dlooks=$DEAD_LOOKS wait=0 tries=0 atries=0 await=0
+		;;
+	esac
 	dlooks=$((dlooks + 1))
 	[ "$wait" -gt 0 ] && wait=$((wait - 1))
 	if [ "$dlooks" -ge $DEAD_LOOKS ]; then
 		state=stuck
-		if ! not_armed; then
-			state=waiting
-		elif [ "$wait" = 0 ] && [ "$tries" -ge $DEAD_TRIES ]; then
+		if [ "$wait" = 0 ] && [ "$tries" -ge $DEAD_TRIES ]; then
 			state=power dev=$num
 			logger -t uhusb "USB camera answers nothing after $tries tries: only its own power, off and on, helps now"
 		elif [ "$wait" = 0 ]; then
@@ -188,7 +263,7 @@ tick() {
 }
 
 tick() {
-	state= tries=0 looks=0 last= wait=0 dlooks=0 power= dev= good=0
+	state= tries=0 looks=0 last= wait=0 dlooks=0 power= dev= good=0 atries=0 await=0
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
 	if on_bus && [ -f "$DEAD" ]; then
 		dead_tick
@@ -225,9 +300,9 @@ tick() {
 	if [ "$number" = "$last" ] && [ "$number" != busy ]; then looks=$((looks + 1)); else looks=0; fi
 	[ "$wait" -gt 0 ] && wait=$((wait - 1))
 	state=stuck
-	if ! not_armed; then
+	if ! not_armed && [ "$ARMED_CONTROLLER" != 1 ]; then
 		state=waiting
-	elif [ "$looks" -ge 1 ] && [ "$wait" = 0 ]; then
+	elif [ "$looks" -ge 1 ] && [ "$wait" = 0 ] && { not_armed || load_ok; }; then
 		case "$tries" in 0) quiet=3 ;; 1) quiet=10 ;; 2) quiet=30 ;; *) quiet=60 ;; esac
 		tries=$((tries + 1)) looks=0
 		[ "$tries" -ge 4 ] && wait=12       # then once in some minutes

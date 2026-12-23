@@ -871,6 +871,23 @@ static void left_in_peace(void)
 	CHECK(core.asked - g_asked_then <= 4, "a given-up device was asked %u times in 3 minutes", core.asked - g_asked_then);
 	CHECK(E.opens <= 2, "the encoder opened %d times for a dead device", E.opens);
 }
+/* in flight (owner 2026-12-23): uhusb resets the device's own port; the station is told calmly, and after the first
+ * tries the device is asked once a minute only */
+static void port_air(void) { port_says("state=air\natries=1\n"); }
+static void port_later(void) { port_says("state=later\natries=3\n"); }
+static void air_told(void) { CHECK(says("\"error\":\"usb-air\""), "%s", g_json); }
+static void later_told(void)
+{
+	CHECK(says("\"error\":\"usb-later\""), "%s", g_json);
+	g_asked_then = core.asked;
+}
+static void later_in_peace(void)
+{
+	CHECK(says("\"error\":\"usb-later\""), "%s", g_json);
+	CHECK(core.asked - g_asked_then <= 4, "asked %u times in 3 minutes of flight", core.asked - g_asked_then);
+	CHECK(E.opens <= 2, "the encoder opened %d times for a dead device", E.opens);
+}
+static void core_wakes(void) { core.dead = 0; }
 static void note_gone(void) { CHECK(note_says(NULL), "the note outlived the trouble"); }
 static void core_power(void) { pull(&core); plug(&core, 0); look(); }
 
@@ -968,6 +985,12 @@ int main(void)
 		{AT(41), port_stuck}, {AT(46), dead_stuck_told}, {AT(50), port_gave_up}, {AT(60), power_told},
 		{AT(240), left_in_peace}, {AT(241), port_ok}, {AT(241), core_power}, {AT(246), core_shows},
 		{AT(246), note_gone}, {AT(247), end});
+	core.fragile = 1;
+	RUN("deaf in flight: told calmly, asked seldom, back by itself when a reset of its port woke it",
+		{AT(0), core_in}, {AT(0), stream_on}, {AT(4), core_shows}, {AT(5), core_dies}, {AT(40), dead_told},
+		{AT(41), port_air}, {AT(46), air_told}, {AT(50), port_later}, {AT(60), later_told},
+		{AT(240), later_in_peace}, {AT(241), core_wakes}, {AT(310), core_shows}, {AT(310), note_gone},
+		{AT(310), port_ok}, {AT(311), end});
 	core.broken = 1;
 	RUN("broken pictures, another MJPG camera", {AT(0), core_in}, {AT(0), stream_on}, {AT(12), broken_told},
 		{AT(13), core_out}, {AT(13), other_in_0}, {AT(17), other_shows}, {AT(18), end});
