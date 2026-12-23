@@ -129,6 +129,7 @@ class Meet:
         self.passes, self.removed, self.removed_asks = {}, {}, []  # /v1/cam/<id>/removed (the camera's cloud pass)
         # the mailbox (box.js): every look as (id, body); what it answers
         self.looks, self.letters, self.gone, self.words = [], [], set(), set()
+        self.gone_first = False
         self.public = {CAMERA_ID: "198.51.100.20", HUB_ID: "203.0.113.5"}
         meet = self
 
@@ -169,11 +170,16 @@ class Meet:
                     return self._send(403, {"error": "id"})
                 meet.looks.append((parts[3], body))
                 answer = {"ip": "198.51.100.20", "letters": [x for x in meet.letters if x["from"] in body.get("want", [])]}
+                # the order of the real service (box.js): «bound», then «gone»; gone_first = the other way round
                 gone = sorted(n for n in body.get("have", []) if n in meet.gone)
-                if gone and len(gone) < len(body["have"]):
+                if not (gone and len(gone) < len(body["have"])):
+                    gone = None
+                if gone and meet.gone_first:
                     answer["gone"] = gone
                 if body.get("word"):
                     answer["bound"] = body["word"] in meet.words
+                if gone and not meet.gone_first:
+                    answer["gone"] = gone
                 return self._send(200, answer)
 
             def do_PUT(self):
@@ -974,9 +980,9 @@ class UhwgTest(unittest.TestCase):
         secret = (self.root / "etc/uhyliant/box.token").read_text()
         return hashlib.sha256(f"uh-meet-hub-2\n{secret}\n{CAMERA_PUB}".encode()).hexdigest()[:32]
 
-    def fc(self, word, at):
+    def fc(self, word, at, fly=None):
         (self.root / "tmp").mkdir(exist_ok=True)
-        (self.root / "tmp/uhagent.armed").write_text(f"armed={word}\nat={at}\n")
+        (self.root / "tmp/uhagent.armed").write_text(f"armed={word}\nat={at}\n" + ("" if fly is None else f"fly={fly}\n"))
 
     def station_note(self, node, armed, at):
         (self.root / "tmp").mkdir(exist_ok=True)
@@ -1135,6 +1141,15 @@ class UhwgTest(unittest.TestCase):
         self.run_uhwg("watch-turn", clock=200)  # no note of any station, no agent: on the ground
         self.assertEqual(set(self.peers_now()), {ST1})
 
+    def test_a_second_pc_behind_one_router_its_own_addresses_keep_its_own_port(self):
+        """The router gave that PC another port than the one it listens on: the public address gets the router's, the
+        PC's own addresses (its network, IPv6) the PC's."""
+        self.direct()
+        self.meet.letters = [self.letter(ST1_ID, port=51849, lan=["192.168.50.20"], v6=["2001:db8::20"], **{"in": 51847})]
+        self.run_uhwg("look", clock=100)
+        points = (self.root / f"var/run/uhwg.ep.{ST1_ID}").read_text().split()
+        self.assertEqual(sorted(points), ["192.168.50.20:51847", "203.0.113.77:51849", "[2001:db8::20]:51847"])
+
     def test_a_letter_cannot_make_the_camera_take_anybody_away(self):
         self.direct()
         self.meet.letters = [self.letter(ST1_ID, gone=[N2])]
@@ -1185,12 +1200,157 @@ class UhwgTest(unittest.TestCase):
         self.assertFalse(self.closed())
         self.assertEqual(set(self.peers_now()), {ST1, ST2})
 
-    def test_a_camera_that_restarted_in_flight_asks_nobody(self):
+    def door_in_flight(self, clock=5):
+        """The camera restarts with this flight's mark on its flash."""
+        self.put("defroute", "default via 192.168.1.1 dev eth0")
+        self.direct(up=False, clock=clock)
         (self.root / "etc/uhyliant/flying").write_text("")
+        self.run_uhwg("boot", clock=clock)
+        self.run_uhwg("up", clock=clock)
+
+    def test_a_camera_that_restarted_in_flight_asks_nobody(self):
         self.meet.gone = {N1}
-        self.door()
+        self.door_in_flight()
         self.assertFalse(self.closed())
         self.assertEqual(set(self.peers_now()), {ST1, ST2}, "everybody as before, at once")
+
+    def test_after_a_restart_in_flight_nobody_is_taken_away_and_nothing_is_written(self):
+        """No note yet, no agent yet (the first seconds of the new boot): the mark alone says «not on the ground»."""
+        self.meet.gone = {N1}
+        self.door_in_flight()
+        for t in range(6, 40):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(set(self.peers_now()), {ST1, ST2})
+        self.assertEqual([b for _, b in self.meet.looks if "have" in b], [], "nobody is even asked about")
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=40).returncode, 3)
+        self.assertEqual(self.run_uhwg("peer", "set", stdin=f"peer={ST1} 10.64.0.5/32 - -\n", clock=40).returncode, 3)
+        self.assertEqual(self.run_uhwg("restart", clock=40).returncode, 3)
+        self.assertIn("flying=yes", self.run_uhwg("status", clock=40).stdout)
+        # the pilot is back and lands: the flight controller says «disarmed», the removed one goes now
+        self.fc(0, 50)
+        self.run_uhwg("watch-turn", clock=50)
+        self.assertIn("flying=no", self.run_uhwg("status", clock=50).stdout)
+        for t in range(51, 64):
+            self.fc(0, t)
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(set(self.peers_now()), {ST2})
+
+    def test_the_pilots_link_lost_in_the_air_nobody_is_taken_away(self):
+        """Armed, then every note and the agent's word grow old (the link is gone for minutes): still this flight."""
+        self.direct()
+        self.meet.gone = {N1}
+        self.fc(1, 100)
+        self.station_note(N2, 1, 100)
+        self.run_uhwg("watch-turn", clock=100)
+        for t in range(101, 500, 7):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(set(self.peers_now()), {ST1, ST2})
+        self.assertEqual([b for _, b in self.meet.looks if "have" in b], [])
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=500).returncode, 3)
+
+    def test_a_mark_nobody_confirms_for_ten_minutes_is_taken_off(self):
+        """The battery was pulled while armed: the next power-on finds the mark and nobody ever says «armed» again."""
+        self.door_in_flight()
+        mark = self.root / "etc/uhyliant/flying"
+        self.run_uhwg("watch-turn", clock=599)
+        self.assertTrue(mark.exists())
+        self.run_uhwg("watch-turn", clock=600)
+        self.assertFalse(mark.exists())
+        # … and one said in this boot counts from when it was said last
+        self.fc(1, 700)
+        self.run_uhwg("watch-turn", clock=700)
+        self.run_uhwg("watch-turn", clock=1299)
+        self.assertTrue(mark.exists())
+        self.run_uhwg("watch-turn", clock=1300)
+        self.assertFalse(mark.exists())
+
+    def test_where_armed_cannot_be_asked_the_pilot_holding_the_controls_is_the_flight(self):
+        self.direct()
+        mark = self.root / "etc/uhyliant/flying"
+        self.fc("u", 100, fly=0)
+        self.run_uhwg("watch-turn", clock=100)
+        self.assertFalse(mark.exists(), "an agent that never had the controls says nothing about a flight")
+        self.fc("u", 101, fly=1)
+        self.run_uhwg("watch-turn", clock=101)
+        self.assertTrue(mark.exists())
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=101).returncode, 3)
+        self.meet.gone = {N1}
+        # the camera restarts in flight: the new agent has no controls yet, the mark stays; nobody goes
+        (self.root / "var/run/uhwg.flown").unlink()
+        for t in range(110, 140):
+            self.fc("u", t, fly=0)
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertTrue(mark.exists())
+        self.assertEqual(set(self.peers_now()), {ST1, ST2})
+        # the pilot takes the controls again, lands, lets them go: over
+        self.fc("u", 140, fly=1)
+        self.run_uhwg("watch-turn", clock=140)
+        self.fc("u", 141, fly=0)
+        self.run_uhwg("watch-turn", clock=141)
+        self.assertFalse(mark.exists())
+
+    def test_a_mark_that_cannot_be_saved_is_said_and_the_running_camera_still_refuses(self):
+        self.direct()
+        mark = self.root / "etc/uhyliant/flying"
+        os.chmod(self.root / "etc/uhyliant", 0o500)  # no room: nothing new can be written there
+        try:
+            self.fc(1, 100)
+            self.run_uhwg("watch-turn", clock=100)
+            self.run_uhwg("watch-turn", clock=101)
+            if os.geteuid() != 0:
+                self.assertFalse(mark.exists())
+                self.assertIn("flying=unsaved", self.run_uhwg("status", clock=101).stdout)
+                self.assertEqual(self.run_uhwg("restart", clock=101).returncode, 3, "the running camera knows anyway")
+        finally:
+            os.chmod(self.root / "etc/uhyliant", 0o700)
+        self.fc(1, 102)
+        self.run_uhwg("watch-turn", clock=102)
+        self.assertTrue(mark.exists(), "tried again at every turn")
+        self.assertIn("flying=yes", self.run_uhwg("status", clock=102).stdout)
+
+    def test_the_word_and_who_has_to_go_come_in_one_answer(self):
+        """The first look after a preparation carries the cloud's word and the stations the camera has."""
+        for gone_first in (False, True):
+            with self.subTest(gone_first=gone_first):
+                self.meet.gone_first = gone_first
+                self.meet.gone, self.meet.words, self.meet.looks = {N2}, {"ab" * 16}, []
+                self.direct()
+                self.put("etc/uhyliant/meet.word", "ab" * 16)
+                (self.root / "log").unlink(missing_ok=True)
+                self.run_uhwg("look", clock=100)
+                self.assertIn("word", self.meet.looks[-1][1])
+                self.assertIn("have", self.meet.looks[-1][1])
+                self.assertEqual(set(self.peers_now()), {ST1}, "the one who has to go is gone")
+                self.assertFalse((self.root / "etc/uhyliant/meet.word").exists())
+
+    def test_the_word_and_who_has_to_go_in_one_answer_at_the_door(self):
+        self.meet.gone, self.meet.words = {N1}, {"cd" * 16}
+        self.put("defroute", "default via 192.168.1.1 dev eth0")
+        self.direct(up=False, clock=5)
+        self.put("etc/uhyliant/meet.word", "cd" * 16)
+        self.run_uhwg("boot", clock=5)
+        self.run_uhwg("up", clock=5)
+        self.run_uhwg("watch-turn", clock=6)
+        self.assertFalse(self.closed())
+        self.assertEqual(set(self.peers_now()), {ST2})
+
+    def test_a_look_that_fails_at_the_door_is_asked_again_every_3_s(self):
+        """The camera's clock is wrong at power-on (the certificate is refused) and is set a few seconds later."""
+        self.meet.gone = {N1}
+        self.door()
+        real = self.bin / "curl.real"
+        real.write_text(f'#!/bin/sh\n[ -e "$UHWG_ROOT/clock_wrong" ] && exit 60\nexec {shutil.which("curl")} "$@"\n', newline="\n")
+        real.chmod(0o755)
+        real.rename(self.bin / "curl")
+        self.put("clock_wrong", "")
+        for t in (6, 7, 8):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertTrue(self.closed())
+        (self.root / "clock_wrong").unlink()
+        for t in (9, 10, 11, 12):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertFalse(self.closed())
+        self.assertEqual(set(self.peers_now()), {ST2}, "asked again inside the 10 s, gone before anybody is let in")
 
     def test_no_station_list_no_door(self):
         self.put("defroute", "default via 192.168.1.1 dev eth0")
@@ -1293,12 +1453,69 @@ class UhwgTest(unittest.TestCase):
         self.run_uhwg("watch-turn", clock=320)
         self.assertEqual(self.now_kept(), before)
 
-    def test_a_restart_before_its_station_came_brings_the_old_one_back_at_once(self):
+    def test_a_restart_before_its_station_came_waits_again_and_takes_nothing_back_while_it_starts(self):
         before = self.before_apply()
         self.run_uhwg("apply", stdin=self.written(), clock=100)
         self.put("boot_id", "boot-2")
         self.run_uhwg("boot", clock=3)
+        self.assertNotEqual(self.now_kept(), before, "a camera that starts may be in the air: as it was written")
+        for t in (4, 60, 122):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertNotEqual(self.now_kept(), before)
+        self.run_uhwg("watch-turn", clock=123)
+        self.assertEqual(self.now_kept(), before, "its station did not come in this boot either")
+
+    def test_a_restart_in_flight_takes_nothing_back(self):
+        before = self.before_apply()
+        self.run_uhwg("apply", stdin=self.written(), clock=100)
+        (self.root / "etc/uhyliant/flying").write_text("")
+        self.put("boot_id", "boot-2")
+        self.run_uhwg("boot", clock=3)
+        for t in (4, 123, 300, 500):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertNotEqual(self.now_kept(), before)
+        self.assertIn("pending=yes", self.run_uhwg("status", clock=500).stdout)
+
+    def test_nothing_is_taken_back_while_a_station_that_cannot_tell_is_connected(self):
+        """«Armed» cannot be asked on this drone and somebody is connected: it may be flying (take-off inside the wait)."""
+        before = self.before_apply()
+        self.run_uhwg("apply", stdin=self.written(), clock=100)
+        for t in (219, 221, 260, 300):
+            self.station_note(N3, "u", t)
+            self.run_uhwg("watch-turn", clock=t)
+            self.assertNotEqual(self.now_kept(), before, t)
+        self.run_uhwg("watch-turn", clock=400)  # nobody is connected any more
         self.assertEqual(self.now_kept(), before)
+
+    def test_a_station_that_comes_through_the_hub_keeps_what_it_wrote_by_saying_so(self):
+        self.before_apply()
+        self.run_uhwg("apply", stdin=self.written(by=N3), clock=100)
+        self.assertEqual(self.run_uhwg("kept", N1, clock=101).returncode, 2, "only the writer")
+        self.assertIn("pending=yes", self.run_uhwg("status", clock=101).stdout)
+        self.assertEqual(self.run_uhwg("kept", N3, clock=102).returncode, 0)
+        self.assertIn("pending=no", self.run_uhwg("status", clock=102).stdout)
+        kept = self.now_kept()
+        for t in (230, 400):
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(self.now_kept(), kept)
+        self.assertEqual(self.run_uhwg("kept", N3, clock=401).returncode, 0, "nothing waits: fine")
+
+    def test_an_unchanged_link_is_kept_by_its_writers_packets_not_by_the_next_handshake(self):
+        """The same config written again (only the list changed): the tunnel is not made anew, so no handshake comes
+        for up to two minutes; the writer's bytes after the writing say it is here."""
+        self.before_apply()
+        self.run_uhwg("apply", stdin=self.written(), clock=100)
+        self.run_uhwg("kept", N1, clock=101)
+        self.station_rx(**{ST1: 500})
+        calls = self.root / "wgstate/eplog"
+        self.run_uhwg("apply", stdin=self.written(f"peer={ST2} 10.64.0.6/32 {ST2_ID} -\n"), clock=200)
+        self.assertIn("pending=yes", self.run_uhwg("status", clock=200).stdout)
+        self.run_uhwg("watch-turn", clock=201)
+        self.assertIn("pending=yes", self.run_uhwg("status", clock=201).stdout, "no new byte yet")
+        self.station_rx(**{ST1: 600})
+        self.run_uhwg("watch-turn", clock=202)
+        self.assertIn("pending=no", self.run_uhwg("status", clock=202).stdout)
+        self.assertEqual(set(self.peers_now()), {ST1, ST2, ST3})
 
     def test_apply_refuses_what_would_cut_its_own_writer_off_and_anything_while_armed(self):
         before = self.before_apply()

@@ -191,18 +191,51 @@ CLOSED=$RUN/uhwg.closed   # the door: <closed at> <a default route seen at, 0 = 
 BOOTED=$RUN/uhwg.booted   # the door was decided for this boot
 DOOR_WAIT_S=10      # a route there and the cloud silent this long: the door opens
 DOOR_NOGW_S=5       # no default route this long: no internet to ask over, the door opens
-FLYING=$R/etc/uhyliant/flying  # the drone is armed (a camera that restarts in flight asks nobody)
+FLYING=$R/etc/uhyliant/flying  # this flight's mark: armed, or may be (a camera that restarts in flight asks nobody)
+FLOWN=$RUN/uhwg.flown          # <when the drone last flew for sure, this boot> <k = armed was said, h = a pilot held it>
+FLY_FAIL=$RUN/uhwg.flyfail     # the mark could not be written (said once)
+FLYING_STALE_S=600  # a mark with nobody saying «armed» this long (this boot): the flight is over
 FC_NOTE=$R/tmp/uhagent.armed   # the flight controller's own word, from the agent (uh.sh, fc_word)
 AGENT_KEYS=$R/tmp/uhagent.keys # the agent's folder: a file «gone=<name>» there frees that station's control slot
 BOOT_AGENT=$R/etc/uhagent.boot
 SKEYS=$R/etc/uhyliant/station_keys # uhkeys' list
 UHKEYS=${UHWG_KEYS:-/usr/bin/uhkeys}
 PREV=$R/etc/uhyliant/wg.prev       # .conf .peers .keys: what was there before the last `apply`
-PENDING=$R/etc/uhyliant/wg.pending # … not confirmed yet: by=<the station's key>, boot=<this boot's id>, at=<uptime>
+PENDING=$R/etc/uhyliant/wg.pending # … not confirmed yet: by=<the station's key>, boot=<this boot's id>, at=<uptime>,
+#                                    rx=<the bytes its tunnel end had received then>
 APPLY_S=120
 
-value() { sed -n "s/^$1=//p" "$CONF" | head -n 1; }
-uptime_s() { if [ -n "$UHWG_CLOCK" ]; then cat "$UHWG_CLOCK"; else cut -d. -f1 /proc/uptime; fi; } # tests: a clock file
+# Few processes (2026-12-23, bench 2.1.49: `watch` started ~19 a second, 38 % of all the camera's): what a turn reads
+# every second is read by the shell itself and given back in a variable, not printed for a $(…).
+conf() {
+	# → V: the config's first value of key $1 (nothing and 1 = none)
+	local line
+	V=
+	[ -r "$CONF" ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in "$1="*)
+			V=${line#"$1="}
+			return 0
+			;;
+		esac
+	done <"$CONF"
+	return 1
+}
+clock() {
+	# → T: the uptime, s (tests: a clock file)
+	local rest
+	T=
+	read -r T rest 2>/dev/null <"${UHWG_CLOCK:-/proc/uptime}"
+	T=${T%%.*}
+}
+first() {
+	# → L: the first line of file $1 (nothing = no file); our state files are one line
+	L=
+	[ -f "$1" ] && IFS= read -r L 2>/dev/null <"$1"
+	return 0
+}
+value() { conf "$1" && echo "$V"; }
+uptime_s() { clock && echo "$T"; }
 boot_id() { cat "${UHWG_BOOT:-/proc/sys/kernel/random/boot_id}" 2>/dev/null; }
 
 check() {
@@ -241,20 +274,27 @@ peer_ok() {
 peers() { awk 'NF == 4' "$PEERS" 2>/dev/null; }
 
 not_armed() {
-	# a station's changes: refused while a fresh note of any station says the drone is armed
-	# … or the flight controller itself says so (the agent's note)
-	armed_now "$NOTE" "$(uptime_s)"
-	fc_word "$FC_NOTE" "$(uptime_s)"
-	{ [ "$ARMED" = 1 ] || [ "$FC" = 1 ]; } && { echo "armed: not now, after landing" >&2; return 1; }
+	# a station's changes: refused while the drone flies or may fly: this flight's mark (flying_turn), a fresh note of
+	# any station that says «armed», the flight controller's own word or a pilot holding the controls (the agent's note)
+	clock
+	armed_now "$NOTE" "$T"
+	fc_word "$FC_NOTE" "$T"
+	{ [ -e "$FLYING" ] || [ "$ARMED" = 1 ] || [ "$FC" = 1 ] || [ "$FLY" = 1 ]; } &&
+		{ echo "armed: not now, after landing" >&2; return 1; }
 	return 0
 }
 
 gone_ground() {
-	# «on the ground» for taking a station away: the flight controller's own word first; when it cannot be asked, no
-	# fresh note of a station says «armed» or «unknown» (no note at all = a camera switched on with nobody connected)
-	fc_word "$FC_NOTE" "$(uptime_s)"
+	# «on the ground» for what the camera does by itself (taking a station away, taking back what a station wrote):
+	# never in a flight that was armed (the mark: a restart in flight and a lost pilot included), never while a pilot
+	# holds the controls. Then the flight controller's own word; when it cannot be asked, no fresh note of a station
+	# says «armed» or «unknown» (no note at all = a camera switched on with nobody connected).
+	[ -e "$FLYING" ] && return 1
+	clock
+	fc_word "$FC_NOTE" "$T"
+	[ "$FLY" = 1 ] && return 1
 	case "$FC" in 0) return 0 ;; 1) return 1 ;; esac
-	armed_now "$NOTE" "$(uptime_s)"
+	armed_now "$NOTE" "$T"
 	[ "$ARMED" != 1 ] && [ "$ARMED" != u ]
 }
 
@@ -491,7 +531,7 @@ handshake_age() {
 }
 
 # --- the rendezvous ----------------------------------------------------------------------------------------------
-meet_on() { [ -n "$(value meet)" ] && command -v curl >/dev/null; }
+meet_on() { conf meet && [ -n "$V" ] && command -v curl >/dev/null; }
 
 own_id() { wg pubkey <"$KEY" 2>/dev/null | tr -d '\n' | sha256sum | cut -c1-32; }
 
@@ -548,7 +588,11 @@ hub_endpoints() { rec_endpoints "$(value meet_hub)"; }
 
 rec_list() {
 	# $1 = the public address the cloud saw, $2 = the port, $3 = the record's JSON (v6, lan) → the addresses, each
-	# checked like wg.conf's; IPv6 first when the camera has IPv6 itself
+	# checked like wg.conf's; IPv6 first when the camera has IPv6 itself. «in» (when the record has it): the port the
+	# station listens on itself, for its own addresses; «port» is then the one its router gave it for the public one.
+	local inside
+	inside=$(echo "$3" | sed -n 's/.*"in":\([0-9]\{1,5\}\)[,}].*/\1/p')
+	[ -n "$inside" ] || inside=$2
 	{
 		case "$1" in
 		*:*) echo "[$1]:$2" ;;
@@ -557,8 +601,8 @@ rec_list() {
 		for k in v6 lan; do
 			echo "$3" | sed -n "s/.*\"$k\":\[\([^]]*\)\].*/\1/p" | tr ',' '\n' | tr -d '"' | while read -r a; do
 				case "$a" in
-				*:*) echo "[$a]:$2" ;;
-				?*) echo "$a:$2" ;;
+				*:*) echo "[$a]:$inside" ;;
+				?*) echo "$a:$inside" ;;
 				esac
 			done
 		done
@@ -593,8 +637,10 @@ meet_tick() {
 	# often (default PUT_S, PUT_STALE_S when down); PUT_SINCE: send it now when it was last sent before this time.
 	meet_on || return 0
 	stale=$1
-	now=$(uptime_s)
-	set -- $(cat "$MEET_STATE" 2>/dev/null)
+	clock
+	now=$T
+	first "$MEET_STATE"
+	set -- $L
 	put=${1:--100000} got=${2:--100000} sent=${3:-}
 	rec=$(own_record)
 	every=$PUT_S
@@ -622,24 +668,57 @@ meet_tick() {
 	echo "$put $got $sent" >"$MEET_STATE"
 }
 
-rx_bytes() { wg show "$DEV" transfer 2>/dev/null | awk -v k="$(hub_key)" '$1 == k { print $2; exit }'; }
+transfer() {
+	# → TR: «<key> <rx> <tx>» of every peer; in the watch read once a turn (one process), whoever asks
+	[ -n "$TURN" ] && [ "$TR_TURN" = "$TURN" ] && return 0
+	TR=$(wg show "$DEV" transfer 2>/dev/null </dev/null)
+	TR_TURN=$TURN
+}
+
+rx_of() {
+	# $1 = a key → RXK: the bytes received from it (nothing = no such peer)
+	local k
+	k=$1
+	RXK=
+	transfer
+	set -- $TR
+	while [ $# -ge 3 ]; do
+		[ "$1" = "$k" ] && { RXK=$2; return 0; }
+		shift 3
+	done
+	return 0
+}
+
+rx_bytes() {
+	# → RXB: the bytes received from the hub (nothing = no such peer)
+	RXB=
+	conf hub_key || return 0
+	rx_of "$V"
+	RXB=$RXK
+	return 0
+}
 
 lost_now() {
 	# 0 (true) when the hub is lost; keeps $RX. LOST_AT = since when (uptime s). Lost stays lost until bytes come.
-	now=$(uptime_s)
-	rx=$(rx_bytes)
-	set -- $(cat "$RX" 2>/dev/null)
+	clock
+	now=$T
+	rx_bytes
+	rx=$RXB
+	first "$RX"
+	set -- $L
 	last=${1:-${rx:-0}} grew=${2:-$now} before=${3:--100} lost=${4:-0} # first look: nothing grew yet
 	if [ "${rx:-0}" != "$last" ]; then
 		before=$grew grew=$now lost=0
 	elif [ "$lost" = 0 ] && [ $((grew - before)) -le 2 ] && [ $((now - grew)) -ge $LOST_S ]; then
 		lost=$now # the heartbeat was there (two growths within 2 s) and is gone now
 	fi
-	age=$(handshake_age)
 	# Bytes still coming = not lost, whatever the handshake's age says: the clock can jump (the station or the internet
 	# set it; audit 2.1.48, W9: +1 h moved a live link to another address every 20 s).
 	growing=0
 	[ "$before" != -100 ] && [ $((now - grew)) -le $GROW_S ] && growing=1
+	# the handshake's age (wg, awk, date) is asked only where it decides something: not while the bytes come
+	age=0
+	{ [ "$lost" != 0 ] || [ $growing = 0 ]; } && age=$(handshake_age)
 	if [ "$lost" = 0 ] && [ $growing = 0 ] && { [ "$age" -lt 0 ] || [ "$age" -ge $STALE_S ]; }; then
 		LOST_AT=$((now - FAST_S)) # judged by the handshake (no heartbeat seen): the old slow pace
 		echo "${rx:-0} $grew $before 0" >"$RX"
@@ -655,8 +734,10 @@ where_turn() {
 	# A station of the older kind (it has no mailbox: no letter of it ever came) whose tunnel has no fresh handshake is
 	# looked up in the rendezvous, all of them at most every PEER_GET_S; the search below tries what was found.
 	meet_on && [ -s "$PEERS" ] || return 0
-	now=$(uptime_s)
-	set -- $(cat "$PEER_STATE" 2>/dev/null)
+	clock
+	now=$T
+	first "$PEER_STATE"
+	set -- $L
 	last=${1:--100000} n=${2:-0}
 	[ $((now - last)) -ge $PEER_GET_S ] || return 0
 	n=$((n + 1))
@@ -680,30 +761,50 @@ where_turn() {
 
 # --- every station on its own (direct tunnels) -------------------------------------------------------------------
 stations_look() {
-	# every second, from one look at the counters: who sends, who went quiet (→ ST). A new loss: the mailbox's fast pace.
-	local now
-	now=$(uptime_s)
-	{
-		wg show "$DEV" transfer 2>/dev/null | sed 's/^/T /'
-		wg show "$DEV" endpoints 2>/dev/null | sed 's/^/E /'
-		sed 's/^/S /' "$ST" 2>/dev/null
-		peers | sed 's/^/P /'
-	} | awk -v now="$now" -v quiet=$ST_LOST_S '
-	$1 == "T" { rx[$2] = $3 }
-	$1 == "E" { ep[$2] = $3 }
-	$1 == "S" { was[$2] = $3; grew[$2] = $4; before[$2] = $5; lost[$2] = $6; good[$2] = $7; known[$2] = 1 }
-	$1 == "P" {
-		k = $2
-		r = (k in rx) ? rx[k] : 0
-		if (!(k in known)) { was[k] = r; grew[k] = now; before[k] = -100; lost[k] = 0; good[k] = "-" } # first look
-		if (r != was[k]) {
-			before[k] = grew[k]; grew[k] = now; lost[k] = 0
-			if (ep[k] ~ /^[0-9[]/) good[k] = ep[k] # where its packets come from now
-		} else if (lost[k] == 0 && before[k] != -100 && grew[k] - before[k] <= 2 && now - grew[k] >= quiet)
-			lost[k] = now # the heartbeat was there (two growths within 2 s) and is gone now
-		print k, r, grew[k], before[k], lost[k], good[k]
-	}' >"$ST.new" && mv "$ST.new" "$ST"
-	if [ -n "$(awk -v now="$now" '$5 == now' "$ST" 2>/dev/null)" ]; then
+	# every second, from the one look at the counters: who sends, who went quiet (→ ST). A new loss: the mailbox's fast
+	# pace. The shell's own reading (no process); where a station's packets come from is asked only when it matters.
+	local now k a m e sk rx grew before lost good r found out new eps asked
+	clock
+	now=$T
+	transfer
+	out= new=0 eps= asked=
+	while read -r k a m e; do
+		[ -n "$e" ] || continue
+		r=0
+		set -- $TR
+		while [ $# -ge 3 ]; do
+			[ "$1" = "$k" ] && { r=$2; break; }
+			shift 3
+		done
+		found=0
+		if [ -f "$ST" ]; then
+			while read -r sk rx grew before lost good; do
+				[ "$sk" = "$k" ] && { found=1; break; }
+			done <"$ST"
+		fi
+		[ $found = 1 ] || { rx=$r grew=$now before=-100 lost=0 good=-; } # first look
+		if [ "$r" != "$rx" ]; then
+			if [ "$good" = - ] || [ "$lost" != 0 ] || [ $((now % 5)) = 0 ]; then
+				# where its packets come from now
+				[ -n "$asked" ] || { eps=$(wg show "$DEV" endpoints 2>/dev/null </dev/null) asked=1; }
+				set -- $eps
+				while [ $# -ge 2 ]; do
+					if [ "$1" = "$k" ]; then
+						case "$2" in [0-9[]*) good=$2 ;; esac
+						break
+					fi
+					shift 2
+				done
+			fi
+			before=$grew grew=$now lost=0
+		elif [ "$lost" = 0 ] && [ "$before" != -100 ] && [ $((grew - before)) -le 2 ] && [ $((now - grew)) -ge $ST_LOST_S ]; then
+			lost=$now new=1 # the heartbeat was there (two growths within 2 s) and is gone now
+		fi
+		out="$out$k $r $grew $before $lost $good
+"
+	done <"$PEERS"
+	printf '%s' "$out" >"$ST"
+	if [ $new = 1 ]; then
 		echo "$now" >"$SINCE"
 		look_due
 		logger -t uhwg "a station went quiet: searching"
@@ -753,63 +854,82 @@ forget_pass() { awk -v k="$1" '$1 != k' "$STP" 2>/dev/null >"$STP.new" && mv "$S
 stations_search() {
 	# → ALIVE: the stations that are there (bytes come, or idle with a fresh handshake). Every other one that has an
 	# address gets its packets: a lost one every second for FAST_S (6 s per address with old keys), then every TRY_S.
-	local now wall k rx grew before lost good m e si spass sage every fresh list c first a
+	# The handshakes are asked only for a station whose bytes do not come, and in the watch at most every 5 s.
+	local now k rx grew before lost good m e pk pa pm pe qk qi qp si spass sage every fresh list c first a out alive
 	ALIVE=0
 	[ -s "$ST" ] || return 0
-	now=$(uptime_s)
-	wall=$(date +%s)
-	s_ka=$(value keepalive)
-	{
-		wg show "$DEV" latest-handshakes 2>/dev/null | sed 's/^/H /'
-		sed 's/^/Q /' "$STP" 2>/dev/null
-		peers | sed 's/^/P /'
-		sed 's/^/S /' "$ST"
-	} | awk -v wall="$wall" '
-	$1 == "H" { h[$2] = $3 }
-	$1 == "Q" { qi[$2] = $3; qp[$2] = $4 }
-	$1 == "P" { pm[$2] = $4; pe[$2] = $5 }
-	$1 == "S" && ($2 in pm) {
-		k = $2
-		age = -1
-		if (h[k] > 0) { age = wall - h[k]; if (age < 0) age = 0 }
-		print k, $3, $4, $5, $6, $7, pm[k], pe[k], (k in qi) ? qi[k] : 0, (k in qp) ? qp[k] : -100000, age
-	}' >"$ST.join"
-	: >"$STP.new"
-	while read -r k rx grew before lost good m e si spass sage; do
+	clock
+	now=$T
+	conf keepalive
+	s_ka=$V
+	out=
+	while read -r k rx grew before lost good; do
+		m=
+		while read -r pk pa pm pe; do
+			[ "$pk" = "$k" ] && { m=$pm e=$pe; break; }
+		done <"$PEERS"
+		[ -n "$m" ] || continue # no longer a station of ours
+		si=0 spass=-100000
+		if [ -f "$STP" ]; then
+			while read -r qk qi qp; do
+				[ "$qk" = "$k" ] && { si=$qi spass=$qp; break; }
+			done <"$STP"
+		fi
+		alive=0
 		if [ "$lost" = 0 ] && [ "$before" != -100 ] && [ $((now - grew)) -le $GROW_S ]; then
-			ALIVE=$((ALIVE + 1))
-		elif [ "$lost" = 0 ] && [ "$sage" -ge 0 ] && [ "$sage" -lt $STALE_S ]; then
-			ALIVE=$((ALIVE + 1))
+			alive=1
 		else
-			fresh=0
-			[ "$sage" -ge 0 ] && [ "$sage" -lt 170 ] && fresh=1
-			every=$TRY_S
-			if [ "$lost" != 0 ] && [ $((now - lost)) -lt $FAST_S ]; then
-				every=6
-				[ $fresh = 1 ] && every=$FAST_TRY_S
+			if [ -z "$TURN" ] || [ -z "$HS_AT" ] || [ "$HS_AT" -gt "$now" ] || [ $((now - HS_AT)) -ge 5 ]; then
+				HS=$(wg show "$DEV" latest-handshakes 2>/dev/null </dev/null)
+				HS_WALL=$(date +%s)
+				HS_AT=$now
 			fi
-			if [ $((now - spass)) -ge $every ] || [ "$spass" -gt "$now" ]; then
-				list=$(candidates "$m" "$e" "$good")
-				c=$(echo "$list" | grep -c .)
-				if [ "$c" -gt 0 ]; then
-					spass=$now
-					if [ $fresh = 1 ] && [ "$c" -gt 1 ]; then
-						# the keys are good: a packet to every address in this one pass, the station answers from the
-						# one that reaches it (WireGuard follows the answer); the likeliest one stays set
-						first=$(echo "$list" | head -n 1)
-						for a in $(echo "$list" | sed 1d); do send_to "$k" "$a"; done
-						send_to "$k" "$first"
-					else
-						send_to "$k" "$(echo "$list" | sed -n "$((si % c + 1))p")"
-						si=$((si + 1))
+			sage=-1
+			set -- $HS
+			while [ $# -ge 2 ]; do
+				if [ "$1" = "$k" ]; then
+					if is_num "$2" && [ "$2" -gt 0 ]; then
+						sage=$((HS_WALL + now - HS_AT - $2))
+						[ $sage -lt 0 ] && sage=0
+					fi
+					break
+				fi
+				shift 2
+			done
+			if [ "$lost" = 0 ] && [ $sage -ge 0 ] && [ $sage -lt $STALE_S ]; then
+				alive=1
+			else
+				fresh=0
+				[ $sage -ge 0 ] && [ $sage -lt 170 ] && fresh=1
+				every=$TRY_S
+				if [ "$lost" != 0 ] && [ $((now - lost)) -lt $FAST_S ]; then
+					every=6
+					[ $fresh = 1 ] && every=$FAST_TRY_S
+				fi
+				if [ $((now - spass)) -ge $every ] || [ "$spass" -gt "$now" ]; then
+					list=$(candidates "$m" "$e" "$good" </dev/null)
+					c=$(echo "$list" | grep -c .)
+					if [ "$c" -gt 0 ]; then
+						spass=$now
+						if [ $fresh = 1 ] && [ "$c" -gt 1 ]; then
+							# the keys are good: a packet to every address in this one pass, the station answers from
+							# the one that reaches it (WireGuard follows the answer); the likeliest one stays set
+							first=$(echo "$list" | head -n 1)
+							for a in $(echo "$list" | sed 1d); do send_to "$k" "$a" </dev/null; done
+							send_to "$k" "$first" </dev/null
+						else
+							send_to "$k" "$(echo "$list" | sed -n "$((si % c + 1))p")" </dev/null
+							si=$((si + 1))
+						fi
 					fi
 				fi
 			fi
 		fi
-		echo "$k $si $spass" >>"$STP.new"
-	done <"$ST.join"
-	mv "$STP.new" "$STP"
-	rm -f "$ST.join"
+		[ $alive = 1 ] && ALIVE=$((ALIVE + 1))
+		out="$out$k $si $spass
+"
+	done <"$ST"
+	printf '%s' "$out" >"$STP"
 }
 
 # --- the mailbox ---------------------------------------------------------------------------------------------------
@@ -837,16 +957,22 @@ own_lan() {
 }
 
 look_due() {
-	set -- $(cat "$LOOK" 2>/dev/null)
+	first "$LOOK"
+	set -- $L
 	echo "${1:--100000} ${2:--1} ${3:--100000} ${4:--1} 1" >"$LOOK"
 }
 
 look_every() {
-	# the mailbox's pace, by state and never by the number of stations
+	# → E: the mailbox's pace, by state and never by the number of stations
 	local d
-	[ "${ALIVE:-0}" -gt 0 ] && { echo 60; return; }
-	d=$(($(uptime_s) - $(cat "$SINCE" 2>/dev/null || echo 0)))
-	if [ $d -lt 60 ]; then echo 3; elif [ $d -lt 300 ]; then echo 10; elif [ $d -lt 3600 ]; then echo 30; else echo 60; fi
+	E=60
+	[ "${ALIVE:-0}" -gt 0 ] && return 0
+	clock
+	first "$SINCE"
+	is_num "$L" || L=0
+	d=$((T - L))
+	if [ $d -lt 60 ]; then E=3; elif [ $d -lt 300 ]; then E=10; elif [ $d -lt 3600 ]; then E=30; fi
+	return 0
 }
 
 look_turn() {
@@ -854,13 +980,16 @@ look_turn() {
 	local now asked ok hasked gone_ok due have
 	meet_on && [ -s "$PEERS" ] || return 0
 	look_take
-	now=$(uptime_s)
+	clock
+	now=$T
 	if [ -e "$LOOKING" ]; then
-		asked=$(cat "$LOOKING" 2>/dev/null)
+		first "$LOOKING"
+		asked=$L
 		is_num "$asked" && [ "$asked" -le "$now" ] && [ $((now - asked)) -lt 15 ] && return 0
 		rm -f "$LOOKING"
 	fi
-	set -- $(cat "$LOOK" 2>/dev/null)
+	first "$LOOK"
+	set -- $L
 	asked=${1:--100000} ok=${2:--1} hasked=${3:--100000} gone_ok=${4:--1} due=${5:-0}
 	[ "$asked" -gt "$now" ] && asked=-100000 # the clock of another boot
 	[ "$hasked" -gt "$now" ] && hasked=-100000
@@ -877,7 +1006,10 @@ look_turn() {
 	fi
 	if [ "$due" != 1 ]; then
 		[ $((now - asked)) -ge 3 ] || return 0 # never more often, whatever asks
-		[ $have = 1 ] || [ $((now - asked)) -ge "$(look_every)" ] || return 0
+		if [ $have != 1 ]; then
+			look_every
+			[ $((now - asked)) -ge $E ] || return 0
+		fi
 	fi
 	[ $have = 1 ] && hasked=$now
 	echo "$now $ok $hasked $gone_ok 0" >"$LOOK"
@@ -923,15 +1055,35 @@ look_ask() {
 }
 
 look_take() {
-	local json had wsent now gone
+	local json had wsent now gone tail bound g n
 	[ -e "$LOOK_ANS" ] || return 0
 	json=$(tr -d '\n\r ' <"$LOOK_ANS" | head -c 32768)
 	had=$(sed -n 's/^have=//p' "$LOOK_ASK" 2>/dev/null)
 	wsent=$(sed -n 's/^word=//p' "$LOOK_ASK" 2>/dev/null)
 	rm -f "$LOOK_ANS" "$LOOK_ASK"
 	case "$json" in *'"letters":['*) ;; *) return 0 ;; esac
-	now=$(uptime_s)
-	set -- $(cat "$LOOK" 2>/dev/null)
+	# The answer's own end, in whatever order the cloud writes it: …] ,"bound":true|false ,"gone":[…] }. Taken off the
+	# end one by one, so a letter's text (somebody else's words) is never looked into.
+	tail=${json%\}}
+	bound='' gone=''
+	for n in 1 2; do
+		case "$tail" in
+		*',"bound":true') bound=1 tail=${tail%',"bound":true'} ;;
+		*',"bound":false') bound=0 tail=${tail%',"bound":false'} ;;
+		*',"gone":['*']')
+			g=${tail##*',"gone":['}
+			g=${g%']'}
+			case "$g" in
+			*[!0-9a-f\",]*) ;;
+			*) gone=$g tail=${tail%",\"gone\":[$g]"} ;;
+			esac
+			;;
+		esac
+	done
+	clock
+	now=$T
+	first "$LOOK"
+	set -- $L
 	if [ "$had" = 1 ]; then
 		echo "${1:-$now} $now ${3:-$now} $now ${5:-0}" >"$LOOK"
 	else
@@ -940,16 +1092,15 @@ look_take() {
 	if [ "$wsent" = 1 ]; then
 		# one use, ten minutes: taken or not, it is spent
 		rm -f "$WORD"
-		case "$json" in
-		*'"bound":true}') logger -t uhwg "the cloud took this camera as its group's own" ;;
-		*) logger -t uhwg "the cloud did not take the word (too old?): at the next preparation" ;;
-		esac
+		if [ "$bound" = 1 ]; then
+			logger -t uhwg "the cloud took this camera as its group's own"
+		else
+			logger -t uhwg "the cloud did not take the word (too old?): at the next preparation"
+		fi
 	fi
 	letters_take "$json"
 	[ "$had" = 1 ] || return 0
-	# only the answer's own end (a letter's text is somebody else's words): …],"gone":[…] and maybe "bound"
-	gone=$(echo "$json" | sed -n 's/.*\],"gone":\[\([0-9a-f",]*\)\]\(,"bound":[a-z]*\)\{0,1\}}$/\1/p' |
-		tr ',' '\n' | tr -d '"' | grep -E '^[0-9a-f]{10}$')
+	gone=$(echo "$gone" | tr ',' '\n' | tr -d '"' | grep -E '^[0-9a-f]{10}$')
 	if [ -n "$gone" ]; then
 		# armed while the cloud was answering: nothing is done, asked again after landing
 		if [ -e "$CLOSED" ] || gone_ground; then
@@ -1059,27 +1210,67 @@ door_wait() {
 	return 0
 }
 
+mark_flying() {
+	# The mark on the flash. A write that fails (no room) is said once and tried again at every turn; until then the
+	# running camera still knows (not_armed, gone_ground read the words themselves), only a restart in flight would not.
+	[ -e "$FLYING" ] && return 0
+	if true >"$FLYING" 2>/dev/null && [ -e "$FLYING" ]; then
+		rm -f "$FLY_FAIL"
+		return 0
+	fi
+	[ -e "$FLY_FAIL" ] && return 1
+	: >"$FLY_FAIL"
+	logger -t uhwg "the mark «in flight» is NOT saved ($(flash_free_kb "$R/etc") KB left): after a restart in flight the cloud is asked first"
+	return 1
+}
+
 flying_turn() {
-	# the mark for a camera that restarts in flight: written when the drone is armed, removed when it is disarmed (two
-	# small writes a flight). The flight controller's own word; when it cannot be asked, the stations' notes.
-	local w
-	fc_word "$FC_NOTE" "$(uptime_s)"
-	w=$FC
+	# This flight's mark, for a camera that restarts in flight and for everything the camera does by itself. Written when
+	# the drone is armed: the flight controller's own word, a station's note, or, where «armed» cannot be asked at all,
+	# a pilot holding the controls (the agent: fly=1). Removed when somebody says «disarmed», when that pilot lets the
+	# controls go, or when nobody has said «armed» for FLYING_STALE_S of this boot (two small writes a flight).
+	local now w kind at
+	clock
+	now=$T
+	fc_word "$FC_NOTE" "$now"
+	w=$FC kind=k
 	if [ "$w" = u ]; then
-		armed_now "$NOTE" "$(uptime_s)"
+		armed_now "$NOTE" "$now"
 		[ $GROUND = 1 ] && w=0
 		[ "$ARMED" = 1 ] && w=1
+		if [ "$w" = u ] && [ "$FLY" = 1 ]; then w=1 kind=h; fi
+		if [ "$w" = u ] && [ "$FLY" = 0 ]; then
+			first "$FLOWN"
+			case "$L" in *" h") w=0 ;; esac # the pilot who held the controls in this boot let them go
+		fi
 	fi
 	case "$w" in
-	1) [ -e "$FLYING" ] || : >"$FLYING" ;;
-	0) [ -e "$FLYING" ] && rm -f "$FLYING" ;;
+	1)
+		echo "$now $kind" >"$FLOWN"
+		mark_flying
+		;;
+	0)
+		[ -e "$FLOWN" ] && rm -f "$FLOWN"
+		[ -e "$FLY_FAIL" ] && rm -f "$FLY_FAIL"
+		[ -e "$FLYING" ] && rm -f "$FLYING"
+		;;
+	*)
+		[ -e "$FLYING" ] || return 0
+		first "$FLOWN"
+		at=${L%% *}
+		is_num "$at" && [ "$at" -le "$now" ] || at=0
+		if [ $((now - at)) -ge $FLYING_STALE_S ]; then
+			rm -f "$FLYING" "$FLOWN"
+			logger -t uhwg "nobody has said «armed» for $FLYING_STALE_S s: the mark «in flight» is taken off"
+		fi
+		;;
 	esac
 	return 0
 }
 
 # --- everything a station writes, at once, and back by itself -------------------------------------------------------
 apply() {
-	local inp by word keys list hub bykey changed
+	local inp by word keys list hub bykey changed rx0
 	mkdir -p "$R/etc/uhyliant" "$RUN"
 	chmod 700 "$R/etc/uhyliant"
 	inp=$RUN/uhwg.apply
@@ -1115,10 +1306,10 @@ apply() {
 			return 4
 		}
 	fi
-	printf 'by=%s\nboot=%s\nat=%s\n' "$bykey" "$(boot_id)" "$(uptime_s)" | keep "$PENDING" 600 ||
-		{ rm -f "$inp.conf" "$PREV.conf" "$PREV.peers" "$PREV.keys"; no_room wg.pending; return 4; }
 	changed=1
 	[ -e "$CONF" ] && [ "$(cat "$CONF")" = "$(cat "$inp.conf")" ] && changed=0
+	printf 'by=%s\nboot=%s\nat=%s\nrx=-\n' "$bykey" "$(boot_id)" "$(uptime_s)" | keep "$PENDING" 600 ||
+		{ rm -f "$inp.conf" "$PREV.conf" "$PREV.peers" "$PREV.keys"; no_room wg.pending; return 4; }
 	if [ $changed = 1 ]; then
 		keep "$CONF" 600 <"$inp.conf" && echo "$list" | awk 'NF { print $1, $2, ($3 == "" ? "-" : $3), ($4 == "" ? "-" : $4) }' |
 			keep "$PEERS" 600 || { rm -f "$inp.conf"; apply_back "no room"; return 4; }
@@ -1138,6 +1329,11 @@ apply() {
 		[ -e "$RENEW" ] && rm -f "$BOX" "$RENEW"
 		printf '%s' "$word" | keep "$WORD" 600
 	fi
+	# what its tunnel end has received by now: bytes after this are the writer being here
+	TR_TURN=
+	rx_of "$bykey"
+	is_num "$RXK" && rx0=$RXK
+	printf 'by=%s\nboot=%s\nat=%s\nrx=%s\n' "$bykey" "$(boot_id)" "$(uptime_s)" "${rx0:-0}" | keep "$PENDING" 600
 	rm -f "$LETTERS".* "$WHERE".* "$STP"
 	look_due
 	logger -t uhwg "written by station $by: $(echo "$list" | grep -c .) stations; kept when it comes within $APPLY_S s"
@@ -1155,23 +1351,52 @@ apply_back() {
 	logger -t uhwg "what a station wrote is taken back: $1"
 }
 
-pending_turn() {
-	local now by boot at hs
+pending_keep() {
+	rm -f "$PENDING" "$PREV.conf" "$PREV.peers" "$PREV.keys"
+	logger -t uhwg "what its station wrote is kept: $1"
+}
+
+kept() {
+	# $1 = the writer's name. It says so after it has read the answer of its `apply`, so it reaches the camera as
+	# written. This is how a station that comes through the hub (no tunnel end of its own to shake hands) keeps it.
+	local by
 	[ -e "$PENDING" ] || return 0
-	now=$(uptime_s)
-	by=$(sed -n 's/^by=//p' "$PENDING")
-	boot=$(sed -n 's/^boot=//p' "$PENDING")
-	at=$(sed -n 's/^at=//p' "$PENDING")
-	if [ "$boot" = "$(boot_id)" ] && is_num "$at" && [ "$at" -le "$now" ]; then
-		hs=$(handshake_age "$by")
-		if [ "$hs" -ge 0 ] && [ "$hs" -le $((now - at)) ]; then
-			rm -f "$PENDING" "$PREV.conf" "$PREV.peers" "$PREV.keys"
-			logger -t uhwg "what its station wrote is kept: it is here"
-			return 0
-		fi
-		[ $((now - at)) -ge $APPLY_S ] || return 0
+	by=$(sed -n 's/^by=//p' "$PENDING" | head -n 1)
+	[ -n "$1" ] && [ "$(node_of "$by")" = "$1" ] || { echo "not the writer" >&2; return 2; }
+	pending_keep "it said it is here"
+}
+
+pending_turn() {
+	# What a station wrote and has not kept yet. Kept: its tunnel end shook hands or received bytes after the writing,
+	# or it said so (kept). Taken back after APPLY_S only on the ground (gone_ground: never in a flight, never while a
+	# station that cannot tell is connected); a camera that starts with it waits the same time again, taking nothing
+	# back while it starts.
+	local now by boot at rx0 hs k v
+	[ -e "$PENDING" ] || return 0
+	clock
+	now=$T
+	by='' boot='' at='' rx0=0
+	while IFS= read -r k; do
+		# (cut by hand: a key ends with «=», which read would take for a separator)
+		case "$k" in by=*) by=${k#by=} ;; boot=*) boot=${k#boot=} ;; at=*) at=${k#at=} ;; rx=*) rx0=${k#rx=} ;; esac
+	done <"$PENDING"
+	if [ "$boot" != "$(boot_id)" ] || ! is_num "$at" || [ "$at" -gt "$now" ]; then
+		rx_of "$by"
+		printf 'by=%s\nboot=%s\nat=%s\nrx=%s\n' "$by" "$(boot_id)" "$now" "${RXK:-0}" | keep "$PENDING" 600
+		return 0
 	fi
-	not_armed 2>/dev/null || return 0 # armed inside the wait: after disarming
+	hs=$(handshake_age "$by")
+	if [ "$hs" -ge 0 ] && [ "$hs" -le $((now - at)) ]; then
+		pending_keep "it is here"
+		return 0
+	fi
+	rx_of "$by"
+	if is_num "$rx0" && is_num "$RXK" && [ "$RXK" -gt "$rx0" ]; then
+		pending_keep "its packets come"
+		return 0
+	fi
+	[ $((now - at)) -ge $APPLY_S ] || return 0
+	gone_ground || return 0 # in flight, or it cannot be told: not now
 	apply_back "its station did not come"
 }
 
@@ -1187,6 +1412,7 @@ stations_turn() {
 }
 
 turn() {
+	TURN=$((${TURN:-0} + 1))
 	KICKED=
 	net_turn
 	# the rendezvous' pace for this turn (plain variables: `VAR=x function` leaks the value in some shells)
@@ -1200,27 +1426,31 @@ turn() {
 		failed=$(cat "$UP_FAILED" 2>/dev/null)
 		[ $(($(uptime_s) - ${failed:--100000})) -ge $UP_AGAIN_S ] && { up || uptime_s >"$UP_FAILED"; }
 	fi
+	[ -s "$PEERS" ] && flying_turn
 	pending_turn
 	door_turn
-	[ -s "$PEERS" ] && flying_turn
+	# the door closed: only the question to the cloud, nothing that may wait for the network stands before it
+	[ -e "$CLOSED" ] && { look_turn; return 0; }
 	[ -d "$NET/$DEV" ] && [ -s "$CONF" ] || { look_turn; return 0; }
-	if [ -z "$(hub_key)" ]; then
+	conf hub_key
+	if [ -z "$V" ]; then
 		# stations only (no hub): the camera's own record as below, then each station
 		[ -n "$KICKED" ] && PUT_WAIT=4
-		{ [ -n "$KICKED" ] || [ $(($(uptime_s) % 5)) = 0 ]; } && meet_tick 0
+		{ [ -n "$KICKED" ] || { clock && [ $((T % 5)) = 0 ]; }; } && meet_tick 0
 		stations_turn 0
 		# nobody there at all, the cable in and no gateway: DHCP is asked again (hub_silent)
 		if [ "$ALIVE" -gt 0 ]; then hub_silent 0; else hub_silent 1; fi
 		return 0
 	fi
-	set -- $(cat "$INDEX" 2>/dev/null)
+	first "$INDEX"
+	set -- $L
 	i=${1:-0}
 	since=${2:-0}
 	if ! lost_now; then
 		hub_silent 0
 		# the camera's own record: looked at every 5 s, and at once (short waits) after the network changed
 		[ -n "$KICKED" ] && PUT_WAIT=4
-		{ [ -n "$KICKED" ] || [ $(($(uptime_s) % 5)) = 0 ]; } && meet_tick 0
+		{ [ -n "$KICKED" ] || { clock && [ $((T % 5)) = 0 ]; }; } && meet_tick 0
 		stations_turn 0
 		return 0
 	fi
@@ -1292,8 +1522,10 @@ gateway_answers() {
 link_turn() {
 	# every second: the cable back (carrier 0 → 1) = maybe another network
 	[ -e "$NET/$ETH" ] || return 0
-	c=$(cat "$NET/$ETH/carrier" 2>/dev/null) # nothing while eth0 is down by hand
-	set -- $(cat "$LINK" 2>/dev/null)
+	c=
+	read -r c 2>/dev/null <"$NET/$ETH/carrier" # nothing while eth0 is down by hand
+	first "$LINK"
+	set -- $L
 	was=${1:--} silent=${2:-0} next=${3:-0}
 	if [ "$was" = 0 ] && [ "$c" = 1 ]; then
 		logger -t uhwg "cable back"
@@ -1301,13 +1533,15 @@ link_turn() {
 		next=$(($(uptime_s) + SILENT_S))
 		kick
 	fi
-	echo "${c:-$was} $silent $next" >"$LINK"
+	[ "${c:-$was} $silent $next" = "$L" ] || echo "${c:-$was} $silent $next" >"$LINK" # written when it changed
 }
 
 hub_silent() {
 	# $1 = 1 while the hub is lost. The cable in and the hub silent SILENT_S with no gateway → DHCP again.
-	set -- "$1" $(cat "$LINK" 2>/dev/null)
-	now=$(uptime_s)
+	first "$LINK"
+	set -- "$1" $L
+	clock
+	now=$T
 	c=${2:--} silent=${3:-0} next=${4:-0}
 	if [ "$1" = 0 ]; then
 		[ "$silent" = 0 ] && [ "$next" = 0 ] && return 0
@@ -1346,13 +1580,36 @@ net_turn() {
 	# every second: the camera's own addresses (IPv4 and IPv6, not the tunnel's) and default routes. A change (a new
 	# lease, a new IPv6 prefix from the router, another gateway) = another network under the camera: kick at once,
 	# not when the hub's heartbeat is missed. Lifetimes and flags are left out (they change every second).
-	sig=$({
-		ip -o address show scope global 2>/dev/null | awk '$2 != "'"$DEV"'" { print $2, $4 }'
-		ip route show default 2>/dev/null
-		ip -6 route show default 2>/dev/null
-	} | awk '{ for (i = 1; i <= NF; i++) if ($i == "via" || $i == "dev") { printf "%s %s ", $i, $(i + 1); n = 1 }
-		if (!n) printf "%s", $0; print ""; n = 0 }' | cksum)
-	old=$(cat "$NETSIG" 2>/dev/null)
+	# Three processes (ip): its lines are taken apart by the shell itself. Of an address its interface and the address,
+	# of a route its «via» and «dev» (the whole line when it has neither); all of it in one line.
+	local IFS nl lines line got
+	nl='
+'
+	sig=
+	set -f
+	lines=$(ip -o address show scope global 2>/dev/null)
+	IFS=$nl
+	for line in $lines; do
+		IFS=" 	$nl"
+		set -- $line
+		[ "$2" = "$DEV" ] || sig="$sig$2 $4;"
+	done
+	lines="$(ip route show default 2>/dev/null)$nl$(ip -6 route show default 2>/dev/null)"
+	IFS=$nl
+	for line in $lines; do
+		IFS=" 	$nl"
+		set -- $line
+		got=
+		while [ $# -gt 0 ]; do
+			case "$1" in via | dev) got="$got$1 $2 " ;; esac
+			shift
+		done
+		sig="$sig${got:-$line};"
+	done
+	set +f
+	IFS=" 	$nl" # as it was: kick below reads words
+	first "$NETSIG"
+	old=$L
 	[ "$sig" = "$old" ] && return 0
 	echo "$sig" >"$NETSIG"
 	[ -n "$old" ] && { logger -t uhwg "own address or route changed"; kick; }
@@ -1369,8 +1626,15 @@ dhcp_event() {
 
 watch() {
 	[ -e "$SINCE" ] || uptime_s >"$SINCE"
+	turns=0
 	while true; do
-		sleep 1
+		# UHWG_LOOKS (tests): this many turns without the wait, then the end
+		if [ -n "$UHWG_LOOKS" ]; then
+			[ $turns -lt "$UHWG_LOOKS" ] || break
+			turns=$((turns + 1))
+		else
+			sleep 1
+		fi
 		turn
 	done
 }
@@ -1382,6 +1646,8 @@ status() {
 	echo "renew=$([ -e "$RENEW" ] && echo yes || echo no)"
 	echo "door=$([ -e "$CLOSED" ] && echo closed || echo open)"
 	echo "pending=$([ -e "$PENDING" ] && echo yes || echo no)"
+	# this flight's mark: yes, no, or unsaved (it should be there and the flash did not take it)
+	echo "flying=$(if [ -e "$FLYING" ]; then echo yes; elif [ -e "$FLY_FAIL" ]; then echo unsaved; else echo no; fi)"
 	[ -s "$CONF" ] || { echo "state=none"; return; }
 	echo "address=$(value address)"
 	if meet_on; then echo "meet=on"; else echo "meet=off"; fi
@@ -1446,7 +1712,7 @@ clear)
 	# «Втрачено» (camera_lost.py): the camera forgets every station and its cloud pass too
 	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX" "$KICK" "$PEERS" "$PASS" "$PEER_STATE" "$REMOVED_STATE" "$PEER_RX"
 	rm -f "$BOX" "$WORD" "$RENEW" "$PENDING" "$PREV.conf" "$PREV.peers" "$PREV.keys" "$FLYING" "$CLOSED"
-	rm -f "$ST" "$STP" "$NEAR" "$LOOK" "$LOOK_ANS" "$LOOK_ASK" "$LOOKING" "$LETTERS".* "$WHERE".*
+	rm -f "$ST" "$STP" "$NEAR" "$LOOK" "$LOOK_ANS" "$LOOK_ASK" "$LOOKING" "$LETTERS".* "$WHERE".* "$FLOWN" "$FLY_FAIL"
 	ip link del dev "$DEV" 2>/dev/null
 	true
 	;;
@@ -1459,6 +1725,7 @@ watch-turn)
 	look_take
 	;;
 apply) apply ;;
+kept) kept "$2" ;;
 boot)
 	mkdir -p "$RUN"
 	pending_turn
@@ -1496,7 +1763,7 @@ token)
 	esac
 	;;
 *)
-	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch|watch-turn|dhcp|meet-tick|peer|token|apply|look|boot|door-closed|door-wait" >&2
+	echo "usage: uhwg pubkey|set|up|down|restart|clear|status|watch|watch-turn|dhcp|meet-tick|peer|token|apply|kept|look|boot|door-closed|door-wait" >&2
 	exit 1
 	;;
 esac

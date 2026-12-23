@@ -460,6 +460,15 @@ void uh_usb_y16_to_y8(const uint16_t *src, uint32_t w, uint32_t h, uint32_t stri
 	}
 }
 
+int uh_usb_rate_step(uint32_t have, uint32_t need, uint64_t since_us, uint64_t gap_us)
+{
+	if (!have)
+		return need != 0;
+	if (need < have)
+		return (uint64_t)(have - need) * 100 >= (uint64_t)have * UH_USB_RATE_DOWN_PCT;
+	return since_us >= gap_us && (uint64_t)(need - have) * 100 >= (uint64_t)have * UH_USB_RATE_UP_PCT;
+}
+
 int uh_usb_pace(UhUsbPace *p, uint64_t pts, uint32_t want_fps)
 {
 	uint32_t period, slack;

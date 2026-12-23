@@ -15,3 +15,13 @@ define WAYBEAM_UHYLIANT_FLOOR
 	echo "$$floor" >$(TARGET_DIR)/usr/share/uhyliant/venc-min-kbps
 endef
 WAYBEAM_POST_INSTALL_TARGET_HOOKS += WAYBEAM_UHYLIANT_FLOOR
+
+# uhuvchold (uhyliant/waybeam/src/uh_uvchold.c): a small program of its own that keeps a started USB video device
+# started while Waybeam restarts (bench 2.1.49, include/uh_usbkeep.h). Built with the image's compiler, no library but
+# libc. S60uhuvc starts it.
+define WAYBEAM_UHYLIANT_UVCHOLD
+	$(TARGET_CC) $(TARGET_CFLAGS) -std=c99 -D_GNU_SOURCE -Wall -Wextra -Os -I$(@D)/include \
+		-o $(@D)/uhuvchold $(@D)/src/uh_uvchold.c $(TARGET_LDFLAGS)
+	$(INSTALL) -m 0755 -D $(@D)/uhuvchold $(TARGET_DIR)/usr/bin/uhuvchold
+endef
+WAYBEAM_POST_INSTALL_TARGET_HOOKS += WAYBEAM_UHYLIANT_UVCHOLD

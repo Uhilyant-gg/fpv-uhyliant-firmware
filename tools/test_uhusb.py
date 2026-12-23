@@ -33,6 +33,10 @@ class Usb(unittest.TestCase):
             "killall": 'echo "killall $*" >>"$UHT/calls"\n',
             "start-stop-daemon": 'echo "start $*" >>"$UHT/calls"\n',
             "dmesg": 'cat "$UHT/dmesg"\n',
+            # the port's power: «no switch» (3) unless the test's hub has one
+            # and its reset: refused (2) unless the test's device takes it
+            "uhuvchold": 'echo "uhuvchold $*" >>"$UHT/calls"\n'
+            'case "$1" in reset) [ -e "$UHT/resets" ] || exit 2 ;; *) [ -e "$UHT/switch" ] || exit 3 ;; esac\n',
         }.items():
             path = self.root / "bin" / name
             path.write_text("#!/bin/sh\n" + text, newline="\n")
@@ -58,12 +62,19 @@ class Usb(unittest.TestCase):
     def station(self, armed, at=95, name="uh_station"):
         (self.root / name).write_text(f"at={at}\narmed={armed}\nstation=192.0.2.10\n", newline="\n")
 
-    def camera(self, there):
+    def camera(self, there, own_power=False, number=2):
         path = self.devices / "1-1"
         if there:
-            path.mkdir()
+            path.mkdir(exist_ok=True)
             (path / "idVendor").write_text("32c9\n")
+            (path / "idProduct").write_text("2004\n")
+            (path / "bDeviceClass").write_text("ef\n")
+            (path / "devnum").write_text(f"{number}\n")
+            # its own word about its power: «c0» = it has its own, «80» = it lives on the plug's
+            (path / "bmAttributes").write_text("c0\n" if own_power else "80\n")
             (path / "authorized").write_text("1\n")
+            (path / "busnum").write_text("1\n")
+            (self.devices / "usb1/devnum").write_text("1\n")
         else:
             shutil.rmtree(path)
 
@@ -78,6 +89,7 @@ class Usb(unittest.TestCase):
             UHU_UPTIME=(self.root / "uptime").as_posix(),
             UHU_STATE=(self.root / "uhusb").as_posix(),
             UHU_SLEEP="uhu-sleep",
+            UHU_DEAD=(self.root / "uhpip.dead").as_posix(),
             UH_LIB=(OVERLAY / "usr/share/uhyliant/uh.sh").as_posix(),
         )
         done = subprocess.run(["sh", script.as_posix(), *args], env=env, capture_output=True, text=True, timeout=30)
@@ -174,17 +186,157 @@ class Usb(unittest.TestCase):
         self.assertFalse((self.driver / "unbind").exists())
         self.assertGreaterEqual(self.resets(), 2)
 
-    def test_before_a_restart_the_camera_is_let_go(self):
+    def test_before_a_restart_the_bus_goes_quiet_and_nothing_is_said_to_the_camera(self):
+        # bench 2.1.49: told to stop (2.1.49: «authorized 0») the thermal camera never woke; now only the bus goes quiet,
+        # while uhuvchold still holds the stream, and the keeper goes last
         self.camera(True)
         self.run_sh(S60, "stop")
-        self.assertEqual((self.devices / "1-1/authorized").read_text().strip(), "0")
+        self.assertEqual((self.devices / "1-1/authorized").read_text().strip(), "1")
         self.assertEqual((self.driver / "unbind").read_text().strip(), DEV.replace(":", "_"))
-        self.assertIn("killall uhusb", self.calls())
+        calls = self.calls()
+        self.assertIn("killall uhusb", calls)
+        self.assertLess(calls.index("killall uhusb"), calls.index("killall uhuvchold"))
 
-    def test_start_loads_the_driver_and_the_watcher(self):
+    def test_start_loads_the_driver_the_keeper_and_the_watcher(self):
         self.run_sh(S60, "start")
-        self.assertIn("modprobe uvcvideo", self.calls())
-        self.assertIn("/usr/bin/uhusb", self.calls())
+        calls = self.calls()
+        self.assertIn("modprobe uvcvideo", calls)
+        self.assertIn("/usr/bin/uhusb", calls)
+        self.assertLess(calls.index("/usr/bin/uhuvchold"), calls.index("/usr/bin/uhusb"))
+
+    # --- on the bus and deaf (bench 2.1.49: «Failed to set UVC probe control : -71», the device still listed) ---------
+    def deaf(self, **how):
+        self.camera(True, **how)
+        (self.root / "uhpip.dead").write_text("id=32c9:2004\n")
+
+    def power_cuts(self):
+        return self.calls().count("uhuvchold power")
+
+    def test_a_deaf_camera_gets_its_own_port_reset_first(self):
+        self.deaf()
+        (self.root / "resets").write_text("")
+        self.tick(5)
+        self.assertEqual(self.calls(), "")  # 25 s: it may only be slow to start
+        self.assertNotIn("state=stuck", self.state())
+        self.tick(1)
+        calls = self.calls()
+        self.assertIn("uhuvchold reset 1 2", calls)  # this device only
+        self.assertIn("its port was reset (1)", calls)
+        self.assertEqual(self.power_cuts(), 0)
+        self.assertFalse((self.driver / "unbind").exists())  # the controller is left alone
+        self.assertTrue(self.state().startswith("state=stuck"))
+        (self.root / "uhpip.dead").unlink()  # its picture came
+        self.tick(1)
+        self.assertIn("USB camera back after 1", self.calls())
+        self.assertTrue(self.state().startswith("state=ok"))
+
+    def test_a_deaf_camera_with_its_own_power_never_gets_the_ports_power_cut(self):
+        # the owner's thermal camera is fed by its own BEC (2026-12-23): the plug's power is not what keeps it alive
+        self.deaf(own_power=True)
+        (self.root / "switch").write_text("")  # even where the hub could
+        (self.root / "resets").write_text("")
+        self.tick(6 + 6 + 6)
+        calls = self.calls()
+        self.assertEqual(self.power_cuts(), 0)
+        self.assertIn("its port was reset (1)", calls)
+        self.assertIn("it has its own power: USB port started again after 3 s (2)", calls)
+        self.assertIn("it has its own power: USB port started again after 10 s (3)", calls)
+
+    def test_a_deaf_camera_on_the_plugs_power_gets_it_cut_where_the_hub_can(self):
+        self.deaf()
+        (self.root / "switch").write_text("")
+        self.tick(6)
+        calls = self.calls()
+        self.assertIn("uhuvchold reset 1 2", calls)  # asked first, refused by this device
+        self.assertIn("uhuvchold power 1 1 1 3", calls)  # the hub is asked, never assumed
+        self.assertIn("its port's power was cut for 3 s (1)", calls)
+        self.assertFalse((self.driver / "unbind").exists())
+
+    def test_a_power_cut_that_did_not_help_means_the_power_is_not_ours(self):
+        # a device may say «I live on the plug» and have its own supply all the same
+        self.deaf()
+        (self.root / "switch").write_text("")
+        self.tick(6 + 6)
+        self.assertEqual(self.power_cuts(), 1)
+        self.assertEqual(self.resets(), 1)  # the next try is the controller
+        self.assertIn("power=no", self.state())
+        self.tick(6)
+        self.assertEqual(self.power_cuts(), 1)
+
+    def test_no_switch_on_the_port_the_controller_is_started_again(self):
+        self.deaf()
+        self.tick(6)
+        calls = self.calls()
+        self.assertIn("uhuvchold power 1 1 1 3", calls)
+        self.assertIn("no power switch on its port: USB port started again after 3 s (1)", calls)
+        self.assertTrue((self.driver / "unbind").exists())
+
+    def test_after_three_tries_it_gives_up_says_so_once_and_does_nothing_more(self):
+        self.deaf(own_power=True)
+        self.tick(6 + 6 + 6)
+        self.assertEqual(self.resets(), 3)
+        self.assertTrue(self.state().startswith("state=stuck"))
+        self.tick(6)
+        self.assertTrue(self.state().startswith("state=power"), self.state())  # Waybeam: «usb-power» to the station
+        said = self.calls()
+        self.assertEqual(said.count("only its own power, off and on, helps now"), 1)
+        self.tick(200)  # a quarter of an hour
+        self.assertEqual(self.calls(), said)  # nothing tried, nothing said again
+        self.assertTrue(self.state().startswith("state=power"))
+
+    def test_a_given_up_camera_that_was_powered_anew_is_asked_again(self):
+        self.deaf(own_power=True)
+        self.tick(6 * 4)
+        self.assertTrue(self.state().startswith("state=power"))
+        self.camera(True, own_power=True, number=5)  # off and on: a new device on the bus
+        self.tick(1)
+        self.assertFalse((self.root / "uhpip.dead").exists())  # Waybeam's word is taken back: it asks at once
+        self.assertEqual(self.state(), "state=ok\ntries=0\n")
+        self.assertIn("on the bus anew", self.calls())
+
+    def test_the_tries_of_one_trouble_are_kept_while_the_camera_comes_and_goes(self):
+        # the controller's restart makes it a new device: Waybeam takes its note back and writes it again when the
+        # device is as deaf as before. That is the same trouble, not a new one with three more tries
+        self.deaf(own_power=True)
+        for _ in range(3):
+            self.tick(6)
+            (self.root / "uhpip.dead").unlink()
+            self.tick(2)
+            (self.root / "uhpip.dead").write_text("id=32c9:2004\n")
+        self.assertEqual(self.resets(), 3)
+        self.tick(6)
+        self.assertTrue(self.state().startswith("state=power"), self.state())
+        self.assertEqual(self.resets(), 3)
+
+    def test_two_good_minutes_and_the_old_trouble_is_forgotten(self):
+        self.deaf(own_power=True)
+        self.tick(6)
+        (self.root / "uhpip.dead").unlink()
+        self.tick(30)
+        self.assertIn("tries=0", self.state())
+
+    def test_a_deaf_camera_is_never_touched_while_armed_or_not_known(self):
+        self.deaf()
+        for word in ("1", "u"):
+            self.station(armed=word)
+            self.tick(8)
+            self.assertNotIn("uhuvchold", self.calls())
+            self.assertFalse((self.driver / "unbind").exists())
+            self.assertTrue(self.state().startswith("state=waiting"), self.state())
+        (self.root / "uh_station").unlink()  # no station at all: not known either
+        self.tick(3)
+        self.assertNotIn("uhuvchold", self.calls())
+        self.station(armed=0)
+        self.tick(1)
+        self.assertIn("uhuvchold power", self.calls())
+
+    def test_a_camera_that_is_only_slow_is_left_alone(self):
+        self.deaf()
+        self.tick(4)
+        (self.root / "uhpip.dead").unlink()
+        self.tick(4)
+        self.assertEqual(self.calls(), "")
+        self.assertFalse((self.driver / "unbind").exists())
 
 
 if __name__ == "__main__":

@@ -128,6 +128,16 @@ typedef struct {
 /* 1 = this picture (its own time) goes on; want_fps 0 = every one. */
 int uh_usb_pace(UhUsbPace *p, uint64_t pts_us, uint32_t want_fps);
 
+/* The encoder is told a new bitrate only because the number of pictures changed (it spreads its bits over the rate it
+ * was opened for): have = what it runs at, need = what the pictures coming now would need, kbit/s; since_us = since it
+ * was last told, gap_us = the least time between two raises. Every new bitrate makes the encoder begin with a whole
+ * picture (bench 2.1.48, 2.1.49: one every 3,5 s was the jerking), so only a real step: down (more pictures come, the
+ * stream would go over what the link was promised) from a tenth, at once; up (fewer pictures, the stream is only
+ * thinner than it may be) from a quarter, and not sooner than gap_us after the last change. 1 = tell it. */
+#define UH_USB_RATE_DOWN_PCT 10
+#define UH_USB_RATE_UP_PCT 25
+int uh_usb_rate_step(uint32_t have, uint32_t need, uint64_t since_us, uint64_t gap_us);
+
 /* Y16 (little endian, any bit depth) → 8-bit luma 16…235 with auto contrast. *lo / *hi carry the range between
  * frames (start them at 0 / 0): they follow the picture smoothly. */
 void uh_usb_y16_to_y8(const uint16_t *src, uint32_t w, uint32_t h, uint32_t stride_px, uint8_t *dst,
