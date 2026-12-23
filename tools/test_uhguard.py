@@ -17,6 +17,7 @@ from pathlib import Path
 OVERLAY = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
 BIN = OVERLAY / "usr/bin"
 
+os.environ["UH_LIB"] = str(Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/share/uhyliant/uh.sh")
 STANDINS = {
     "logger": 'echo "logger $*" >>"$UHT/calls"\n',
     "kill": 'echo "kill $*" >>"$UHT/calls"\n[ "$1" = -0 ] && { [ -f "$UHT/udhcpc_alive" ]; exit $?; }\nexit 0\n',
@@ -63,6 +64,7 @@ class Base(unittest.TestCase):
             UHG_STATE=str(self.root / "guard.state"),
             UHG_KILL=str(self.root / "bin" / "kill"),
             UHPL_DIR=str(self.root / "etc"),
+            UHPL_TAPE=str(self.root / "uhtape"),
             UHPL_UPTIME=str(self.root / "uptime"),
             UHPL_BOOT_ID=str(self.root / "boot_id"),
             UHLB_DIR=str(self.root / "etc"),
@@ -114,6 +116,45 @@ class GuardTest(Base):
         self.station(seen=1000, now=2000, armed=1)
         self.run_sh(BIN / "uhguard", "tick")
         self.assertFalse([c for c in self.calls() if c.startswith(("kill -USR1", "reboot"))])
+
+    def test_notes_of_several_stations(self):
+        """The newest note says when a station was here; an armed drone in any of them is an armed drone."""
+        self.station(seen=1000, now=1903)
+        (self.root / "uh_station.0a1b2c3d").write_text("at=1890\narmed=0\nstation=192.0.2.11\n")
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertEqual([c for c in self.calls() if c.startswith(("kill -USR1", "reboot"))], [], "one is here")
+        (self.root / "uh_station.0a1b2c3d").write_text("at=990\narmed=1\nstation=192.0.2.11\n")
+        self.station(seen=1000, now=2400)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("reboot ", self.calls(), "armed in the other station's note")
+        (self.root / "uh_station.0a1b2c3d").write_text("at=990\narmed=0\nstation=192.0.2.11\n")
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertIn("reboot ", self.calls())
+        self.assertEqual(list(self.root.glob("uh_station*")), [])
+
+    def test_only_a_stations_own_note_is_enough(self):
+        self.station(seen=1000, now=1903)
+        (self.root / "uh_station").rename(self.root / "uh_station.0a1b2c3d")
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertIn("reboot ", self.calls())
+
+    def test_a_planned_restart_keeps_the_numbers_too(self):
+        (self.root / "uhtape").write_text("up=1890 temp=612\n")
+        self.station(seen=1000, now=1903)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertIn("# tape\nup=1890 temp=612", (self.root / "etc/lastlog.txt").read_text())
+
+    def test_the_report_says_how_much_room_the_settings_have(self):
+        text = self.run_sh(OVERLAY / "etc/init.d/S03uhlastboot", "collect")
+        self.assertRegex(text, r"(?m)^flash_free_kb=\d+$")
+
+    def test_a_restart_for_the_video_names_its_reason(self):
+        self.station(seen=1000, now=1100)
+        self.run_sh(BIN / "uhplanned", "video", "the video service did not start for 180 s")
+        text = self.run_sh(OVERLAY / "etc/init.d/S03uhlastboot", "collect")
+        self.assertIn("reason=reboot", text, "a word every station knows as planned")
+        self.assertIn("by=video", text)
+        self.assertIn("why=the video service did not start for 180 s", text)
 
     def test_the_report_shows_the_numbers_from_the_flash_copy(self):
         (self.root / "etc/lastlog.txt").write_text(

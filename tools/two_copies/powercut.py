@@ -297,8 +297,6 @@ KNOWN = (
     ("До однієї копії: перший старт: налаштування на місце", "", "НАЛАШТУВАННЯ ВТРАЧЕНО"),
     # The stock firmware lies over both copies.
     ("Стандартна прошивка (sysupgrade)", "", "не стартує"),
-    # S01uhforget rewrites waybeam.json in place (audit W1, repaired apart from this): remove the line with that repair.
-    ("", "файли налаштувань", "ВІДЕО НЕ СТАРТУЄ"),
 )
 
 

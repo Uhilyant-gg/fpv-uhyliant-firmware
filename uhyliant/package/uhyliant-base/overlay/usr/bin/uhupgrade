@@ -28,6 +28,8 @@
 # The two records of a kind differ in every bit of their two middle words, so a half-written one is never the other.
 #
 # Nothing is written and nothing restarts while the drone is armed (the stations' notes in /tmp).
+# The package's copy of this tool holds uh.sh in place of the next line (tools/one_file.sh): an older image has none.
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 ROOT=${UHU_ROOT:-}
 TMP=${UHU_TMP:-$ROOT/tmp}
 PROC=${UHU_PROC:-$ROOT/proc}
@@ -39,7 +41,8 @@ ROM=${UHU_ROM:-$ROOT/rom}
 WORK=$TMP/uhu
 STATE=$TMP/uhupgrade.state
 LOCK=$TMP/uhupgrade.lock
-ARMED=$TMP/uhupgrade.armed
+HELD=$TMP/uhupgrade.armed
+NOTE=$TMP/uh_station
 WAITS=$TMP/uhupgrade.waits
 SELF=$0
 SLEEP=${UHU_SLEEP:-sleep} # tests: a stand-in (sleep may be a shell builtin)
@@ -110,28 +113,24 @@ version() { sed -n 's/^UHYLIANT_VERSION=//p' "$OS_RELEASE" 2>/dev/null | tr -cd 
 
 # ---------------------------------------------------------------- armed?
 
-# Every station notes at=<uptime> armed=1|0|u every 20 s (/tmp/uh_station.<its id>; an older one /tmp/uh_station).
-# Fresh notes (60 s) decide, and one «1» among them wins. Without a fresh 1 or 0 the last one known stays true: a drone
-# that was armed when its station fell silent is still in the air. UNSURE=1: a fresh «u» and nobody who knows better.
+# The stations' notes, read by uh.sh. A fresh «armed=1» of any station wins; then a fresh «0» of one that reads the flight
+# controller; without both the last word stays true: a drone that was armed when its station fell silent, or lost sight of
+# the flight controller, is still in the air (HELD). UNSURE=1: a station says now that it does not know, and none knows better.
 armed() {
-	a_now=$(uptime_s) a_one='' a_zero='' a_last='' a_last_at=-1 UNSURE=
-	for a_note in "$TMP"/uh_station "$TMP"/uh_station.*; do
-		[ -f "$a_note" ] || continue
-		a_at=$(sed -n 's/^at=\([0-9]*\).*/\1/p' "$a_note" | head -n 1)
-		a_is=$(sed -n 's/^armed=//p' "$a_note" | head -n 1)
-		a_at=${a_at:-$a_now}
-		if [ $((a_now - a_at)) -le 60 ]; then
-			case "$a_is" in 1) a_one=1 ;; 0) a_zero=1 ;; *) UNSURE=1 ;; esac
-		elif [ "$a_at" -gt "$a_last_at" ]; then
-			case "$a_is" in [01]) a_last=$a_is a_last_at=$a_at ;; esac
-		fi
-	done
-	if [ -n "$a_one" ]; then a_last=1; elif [ -n "$a_zero" ]; then a_last=0 UNSURE=; fi
-	case "$a_last" in
-	1) : >"$ARMED" ;;
-	0) rm -f "$ARMED" ;;
-	esac
-	[ -f "$ARMED" ]
+	a_now=$(uptime_s) UNSURE=
+	armed_now "$NOTE" "$a_now"
+	armed_last "$NOTE" "$a_now"
+	[ "$ARMED$GROUND" != u0 ] || UNSURE=1
+	if [ "$ARMED" = 1 ]; then
+		: >"$HELD"
+	elif [ $GROUND = 1 ]; then
+		rm -f "$HELD"
+	elif [ "$LAST" = 1 ]; then
+		: >"$HELD"
+	elif [ "$LAST" = 0 ]; then
+		rm -f "$HELD"
+	fi
+	[ -f "$HELD" ]
 }
 
 hold_while_armed() {
@@ -804,9 +803,8 @@ waits_for() {
 	pidof uhagent >/dev/null 2>&1 || w_list="$w_list agent"
 	grep -q '^firstframe=' "$TMP/uhboot" 2>/dev/null || w_list="$w_list video"
 	# The station's own note says whether the drone is armed: without it nothing is written.
-	grep -q '^at=[0-9]' "$TMP/uhagent.heard" 2>/dev/null &&
-		cat "$TMP"/uh_station "$TMP"/uh_station.* 2>/dev/null | grep -q '^armed=' ||
-		w_list="$w_list station"
+	armed_last "$NOTE" "$(uptime_s)"
+	grep -q '^at=[0-9]' "$TMP/uhagent.heard" 2>/dev/null && [ "$LAST" != - ] || w_list="$w_list station"
 	echo "${w_list# }"
 }
 

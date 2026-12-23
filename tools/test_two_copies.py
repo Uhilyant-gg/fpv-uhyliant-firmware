@@ -182,15 +182,20 @@ class TwoCopies(unittest.TestCase):
         (camera.root / "tmp" / name).write_text(f"at={at}\narmed={armed}\n")
 
     def test_never_while_armed(self):
-        """One fresh «1» wins; without fresh 1 or 0 the last one known holds; «u» alone does not stop a wish to update."""
+        """uh.sh reads the notes, one file a station: one fresh «1» wins; without fresh 1 or 0 the last one known holds;
+        «u» alone does not stop a wish to update."""
         package = self.packages["2.1.49"]
+        a, b, old_one = "uh_station.0123456789abcdef", "uh_station.fedcba", "uh_station"
         for name, notes, now, armed in (
-            ("armed", [("uh_station.a", "1", 5)], 10, True),
-            ("another station knows better", [("uh_station.a", "0", 5), ("uh_station.b", "1", 5)], 10, True),
-            ("fell silent in the air", [("uh_station.a", "1", 5)], 900, True),
-            ("in the air, then unknown", [("uh_station.a", "1", 5), ("uh_station.b", "u", 895)], 900, True),
-            ("landed", [("uh_station.a", "1", 5), ("uh_station.b", "0", 895)], 900, False),
-            ("unknown", [("uh_station.a", "u", 5)], 10, False),
+            ("armed", [(a, "1", 5)], 10, True),
+            ("a station up to 2.1.48", [(old_one, "1", 5)], 10, True),
+            ("another station knows better", [(a, "0", 5), (b, "1", 5)], 10, True),
+            ("the old file says another thing than a station's own", [(old_one, "0", 5), (a, "1", 5)], 10, True),
+            ("fell silent in the air", [(a, "1", 5)], 900, True),
+            ("in the air, then unknown", [(a, "1", 5), (b, "u", 895)], 900, True),
+            ("landed", [(a, "1", 5), (b, "0", 895)], 900, False),
+            ("unknown", [(a, "u", 5)], 10, False),
+            ("not a station's file", [("uh_station.new", "1", 5)], 10, False),
         ):
             with self.subTest(name):
                 camera = self.camera(self.two)
@@ -205,6 +210,19 @@ class TwoCopies(unittest.TestCase):
                 else:
                     camera.tool("install", package)
                     self.assertIn("done=reboot", camera.said)
+
+    def test_the_flight_controller_s_word_lost_in_the_air(self):
+        """The same station said «armed», then only «unknown» in the same file: an update that waits goes on waiting."""
+        camera = self.camera(self.two)
+        for old in (camera.root / "tmp").glob("uh_station*"):
+            old.unlink()
+        self.note(camera, "uh_station.0123456789abcdef", "1")
+        self.refused(camera, "armed", "install", self.packages["2.1.49"])
+        self.note(camera, "uh_station.0123456789abcdef", "u")
+        self.refused(camera, "armed", "install", self.packages["2.1.49"])
+        self.note(camera, "uh_station.0123456789abcdef", "0")
+        camera.tool("install", self.packages["2.1.49"])
+        self.assertIn("done=reboot", camera.said)
 
     def test_packages_that_are_not_for_this_camera(self):
         def made(name, image, **how):
@@ -317,18 +335,37 @@ class TwoCopies(unittest.TestCase):
 class Neighbours(unittest.TestCase):
     """Who restarts the camera or its programs waits while uhupgrade writes."""
 
-    def test_they_know_the_lock(self):
-        overlay = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
-        for name in ("uhguard", "uhnetwatch", "uhwbwatch"):
-            text = (overlay / name).read_text()
-            self.assertIn("/tmp/uhupgrade.lock}/pid", text, name)
-            self.assertGreaterEqual(text.count("updating"), 2, f"{name}: defined and asked")
+    TOOLS = Path(__file__).resolve().parent
+    OVERLAY = TOOLS.parent / "uhyliant/package/uhyliant-base/overlay"
+    UH_SH = OVERLAY / "usr/share/uhyliant/uh.sh"
 
-    def test_the_tool_parses(self):
-        tool = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin/uhupgrade"
-        shell = shutil.which("sh")
-        if shell:
-            subprocess.run([shell, "-n", str(tool)], check=True)
+    def test_they_ask_whether_an_update_runs(self):
+        for name in ("uhguard", "uhnetwatch", "uhwbwatch", "uhkeep"):
+            text = (self.OVERLAY / "usr/bin" / name).read_text()
+            self.assertIn("/usr/share/uhyliant/uh.sh", text, name)
+            self.assertIn("updating", text, name)
+            self.assertNotIn("updating()", text, f"{name}: uh.sh says it for all")
+
+    @unittest.skipIf(os.name == "nt", "needs a shell")
+    def test_updating_knows_the_lock_of_uhupgrade(self):
+        with tempfile.TemporaryDirectory() as name:
+            pid = Path(name) / "pid"
+            gone = subprocess.Popen(["true"])
+            gone.wait()
+            for owner, runs in ((str(os.getpid()), True), (str(gone.pid), False), ("", False), ("x", False), (None, False)):
+                pid.unlink(missing_ok=True)
+                if owner is not None:
+                    pid.write_text(owner + "\n")
+                said = subprocess.run(["sh", "-c", f'. "{self.UH_SH}"; updating'], env=dict(os.environ, UHU_LOCK=name))
+                self.assertEqual(said.returncode == 0, runs, owner)
+
+    @unittest.skipIf(os.name == "nt", "needs a shell")
+    def test_the_tool_parses_also_as_one_file(self):
+        tool = self.OVERLAY / "usr/bin/uhupgrade"
+        subprocess.run(["sh", "-n", tool], check=True)
+        packed = subprocess.run(["sh", self.TOOLS / "one_file.sh", tool, self.UH_SH], check=True, capture_output=True).stdout
+        self.assertTrue(packed.startswith(b"#!/bin/sh\n") and b"\narmed_now() {" in packed and b"\n. " not in packed)
+        subprocess.run(["sh", "-n"], input=packed, check=True)
 
 
 if __name__ == "__main__":

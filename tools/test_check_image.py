@@ -28,12 +28,12 @@ def firmware(kernel: int = 1000, rootfs: int = 5000) -> bytes:
     return head + b"hsqs" + b"\0" * 36 + struct.pack("<Q", rootfs) + b"r" * (rootfs - 48)
 
 
-def package(path: Path, *names: str) -> None:
+def package(path: Path, *names: str, **files: bytes) -> None:
     with tarfile.open(path, "w:gz") as tar:
-        for name in names:
+        for name, data in {**{name: b"x" for name in names}, **files}.items():
             info = tarfile.TarInfo(name)
-            info.size = 1
-            tar.addfile(info, io.BytesIO(b"x"))
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
 
 
 class CheckImage(unittest.TestCase):
@@ -46,11 +46,13 @@ class CheckImage(unittest.TestCase):
         (self.out / "os-release").write_text(
             'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nVERSION=0.1.0\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
         )
-        package(self.out / "uhiles.ssc30kq-nor-split.tgz", "firmware.bin.ssc30kq", "uhupgrade", "uhversion")
+        tool = b"#!/bin/sh\narmed_now() {\n"
+        package(self.out / "uhiles.ssc30kq-nor-split.tgz", "firmware.bin.ssc30kq", "uhversion", uhupgrade=tool)
         for rel in check_image.REQUIRED:
             path = self.target / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x")
+            path.chmod(0o755)
         for rel, words in check_image.HOOKS.items():
             path = self.target / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,6 +61,7 @@ class CheckImage(unittest.TestCase):
         (self.target / "etc/init.d/S50dropbear").write_text(
             'DAEMON_ARGS="-R -k -K 300 -s -g"\nlisten=$(/usr/bin/uhssh args)\n'
         )
+        (self.target / "etc/init.d/S95waybeam").write_text('"$DAEMON_PATH" >>"$LOG_PATH" 2>&1 &\n')
         (self.target / "usr/bin/uhagent").write_bytes(HARDENED_AGENT)
         (self.target / "etc/waybeam.json").write_text(
             json.dumps(
@@ -100,6 +103,44 @@ class CheckImage(unittest.TestCase):
         info, errors = self.check()
         self.assertEqual(errors, [])
         self.assertEqual(info["kernel_size"], 1000)
+
+    def test_every_script_of_ours_is_required(self):
+        """Audit 2.1.48 W17: an image without the network or the video watcher passed."""
+        overlay = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
+        ours = [p.relative_to(overlay).as_posix() for p in overlay.rglob("*") if p.is_file()]
+        ours = [p for p in ours if p.startswith(("etc/init.d/", "usr/bin/", "usr/share/udhcpc/")) or p.endswith(".sh")]
+        self.assertGreater(len(ours), 25)
+        self.assertEqual([p for p in ours if p not in check_image.REQUIRED], [])
+
+    @unittest.skipIf(sys.platform == "win32", "file modes")
+    def test_a_program_that_cannot_be_executed(self):
+        for rel in ("usr/bin/uhnetwatch", "etc/init.d/S96uhwbwatch", "usr/share/udhcpc/default.script.d/uhwg"):
+            (self.target / rel).chmod(0o644)
+            _, errors = self.check()
+            self.assertIn(f"not executable: {rel}", errors)
+            (self.target / rel).chmod(0o755)
+
+    def test_nothing_in_the_boot_waits_for_internet_time(self):
+        """Audit 2.1.48 W2: up to 10 s at every boot without internet, everything after the network waited."""
+        for rel, line in (
+            ("usr/share/udhcpc/default.script", "\t\ttimeout -k 2 10 ntpd -q -N -n"),
+            ("usr/share/udhcpc/default.script.d/uhwg", "ntpd -q"),
+            ("etc/init.d/S42uhwg", "busybox ntpd -q -n -p 192.0.2.1"),
+            ("etc/init.d/S99other", "rdate -s time.example.org"),
+            ("etc/network/if-up.d/time", "/usr/sbin/ntpdate pool"),
+        ):
+            path = self.target / rel
+            was = path.read_text() if path.exists() else None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\n# ntpd in a comment is fine\n{line}\n")
+            _, errors = self.check()
+            self.assertTrue(any("internet time" in e and rel in e for e in errors), (rel, errors))
+            path.write_text("#!/bin/sh\n# ntpd in a comment is fine\n") if was is None else path.write_text(was)
+        self.assertEqual(self.check()[1], [])
+
+    def test_the_video_services_log_can_be_cut_short(self):
+        (self.target / "etc/init.d/S95waybeam").write_text('"$DAEMON_PATH" > "$LOG_PATH" 2>&1 &\n')
+        self.assertTrue(any("waybeam.log" in e for e in self.check()[1]))
 
     def test_version_is_ours(self):
         (self.out / "os-release").write_text(
@@ -256,6 +297,14 @@ class CheckImage(unittest.TestCase):
         errors = self.check()[1]
         self.assertTrue(any("no uhupgrade" in e for e in errors) and any("no uhversion" in e for e in errors))
 
+    def test_the_package_s_tool_needs_no_other_file(self):
+        """An image up to 2.1.48 has no uh.sh: the tool that comes with the package must hold it."""
+        image = "firmware.bin.ssc30kq"
+        read = b'#!/bin/sh\n. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"\n'
+        for tool, good in ((read, False), (b"#!/bin/sh\narmed_now() {\n", True), (read + b"armed_now() {\n", False)):
+            package(self.out / "uhiles.ssc30kq-nor-split.tgz", image, "uhversion", uhupgrade=tool)
+            self.assertEqual(any("older camera" in e for e in self.check()[1]), not good, tool)
+
     def test_init_and_sysupgrade_ask_uhupgrade(self):
         (self.target / "init").write_text("#!/bin/sh\n")
         self.assertTrue(any("/init does not call" in e for e in self.check()[1]))
@@ -269,6 +318,7 @@ class CheckImage(unittest.TestCase):
             "mv /tmp/x /etc/hosts",
             "sed -i 's/a/b/' /etc/hosts",
             "F=${UH_HOSTS:-/etc/hosts}\ncat /tmp/x | tee ${F}",
+            'R=${UH_ROOT:-} # tests\nF=$R/etc/hosts\necho x | keep "$F" 600',
         ):
             script.write_text(f"#!/bin/sh\n{line}\n")
             self.assertTrue(any("/etc/hosts" in e for e in self.check()[1]), line)

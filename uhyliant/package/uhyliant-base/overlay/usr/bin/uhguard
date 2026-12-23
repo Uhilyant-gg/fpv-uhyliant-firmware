@@ -1,6 +1,7 @@
 #!/bin/sh
 # FPV Uhyliant camera guard (part of the image). The station notes on the camera every 20 s that it is there and
-# whether the drone is armed (/tmp/uh_station: at=<uptime> armed=1|0|u station=<ip>).
+# whether the drone is armed (/tmp/uh_station.<station>, older stations /tmp/uh_station: at=<uptime> armed=1|0|u
+# station=<ip>; uh.sh, the notes: the newest one says when a station was here, «armed» in any of them counts).
 #  - Wi-Fi off while armed, unless the station or the default route comes through it;
 #  - only when the last note said "not armed": no station for 90 s -> DHCP asked again, 900 s -> reboot (2026-12-11:
 #    15 min; 3 min since 2026-12-10 was too short while a camera far away finds the PC again through the rendezvous). Never while the drone was last seen armed («u» = unknown counts as
@@ -17,11 +18,13 @@
 #
 #   uhguard          watch (S99uhguard)
 #   uhguard tick     one look (tests)
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 NOTE=${UHG_NOTE:-/tmp/uh_station}
 AGENT=${UHG_AGENT:-/tmp/uhagent.heard}
 UPTIME=${UHG_UPTIME:-/proc/uptime}
 PIDS=${UHG_PIDS:-/var/run}
 STATE=${UHG_STATE:-/tmp/uhguard.state}
+KEEPER=${UHG_KEEPER:-/usr/bin/uhkeep}
 KILL=${UHG_KILL:-kill} # tests: a stand-in (kill is a shell builtin)
 RENEW_S=90
 REBOOT_S=900
@@ -36,29 +39,24 @@ renew_address() {
 	fi
 }
 
-# A firmware update runs (sysupgrade, or uhupgrade with its lock): it restarts the camera itself.
-updating() {
-	pidof sysupgrade >/dev/null 2>&1 && return 0
-	upg=$(cat "${UHU_LOCK:-/tmp/uhupgrade.lock}/pid" 2>/dev/null)
-	[ -n "$upg" ] && $KILL -0 "$upg" 2>/dev/null
-}
-
 tick() {
 	net_done=0 wifi_off=0
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
-	[ -f "$NOTE" ] || return 0
 	now=$(cut -d. -f1 "$UPTIME")
-	seen=$(sed -n 's/^at=//p' "$NOTE")
-	armed=$(sed -n 's/^armed=//p' "$NOTE")
-	station=$(sed -n 's/^station=//p' "$NOTE")
-	[ -n "$seen" ] && [ -n "$now" ] || return 0
+	[ -n "$now" ] || return 0
+	armed_last "$NOTE" "$now"
+	[ "$LAST" != - ] || return 0
+	seen=$NOTE_AT armed=$LAST
 	heard=$(sed -n 's/^at=\([0-9]*\).*/\1/p' "$AGENT" 2>/dev/null | head -n 1)
 	[ -n "$heard" ] && [ "$heard" -gt "$seen" ] && [ "$heard" -le "$now" ] && seen=$heard
 	age=$((now - seen))
 	[ $age -lt 0 ] && age=0
 	if [ -d /sys/class/net/wlan0 ]; then
 		via_wifi=0
-		[ -n "$station" ] && ip route get "$station" 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
+		for note in $(notes "$NOTE"); do
+			station=$(sed -n 's/^station=//p' "$note")
+			[ -n "$station" ] && ip route get "$station" 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
+		done
 		ip route show default 2>/dev/null | grep -q "dev wlan0" && via_wifi=1
 		if [ "$armed" = 1 ] && [ $via_wifi = 0 ] && [ "$wifi_off" = 0 ]; then
 			ifconfig wlan0 down && wifi_off=1 && logger -t uhguard "wifi off: armed"
@@ -74,7 +72,7 @@ tick() {
 		elif [ $age -ge $REBOOT_S ]; then
 			logger -t uhguard "no station for $age s: reboot"
 			uhplanned guard "no station for $age s"
-			rm -f "$NOTE" "$STATE"
+			rm -f "$NOTE" "$NOTE".* "$STATE"
 			reboot
 			return 0
 		elif [ "$net_done" = 0 ]; then
@@ -85,6 +83,19 @@ tick() {
 	printf 'net_done=%s\nwifi_off=%s\n' "$net_done" "$wifi_off" >"$STATE"
 }
 
+# uhkeep starts our watchers again when they die; this one looks after uhkeep (gone at two looks in a row).
+keeper() {
+	if [ -e /tmp/uhkeep.off ] || updating || pidof uhkeep >/dev/null 2>&1; then
+		missed=0
+	elif [ "${missed:-0}" = 0 ]; then
+		missed=1
+	else
+		missed=0
+		logger -t uhguard "uhkeep is gone: started again"
+		start-stop-daemon -S -b -q -x "$KEEPER"
+	fi
+}
+
 case "$1" in
 tick) tick ;;
 "" | watch)
@@ -92,6 +103,7 @@ tick) tick ;;
 	while :; do
 		sleep 10
 		tick
+		keeper
 	done
 	;;
 *)

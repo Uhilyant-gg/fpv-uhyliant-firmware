@@ -71,6 +71,18 @@ cat "$ROOT/uhyliant/waybeam-pip.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 cp "$ROOT/uhyliant/waybeam-ipv6.patch" "$SRC/general/package/waybeam/uhyliant/"
 cat "$ROOT/uhyliant/waybeam-ipv6.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 
+# The encoder driver's rate window (bench 2.1.48: the bitrate collapsed): 1 s, not 25 s (uhyliant/waybeam/mhal_vbv.py).
+case "$BOARD" in *uhyliant*) python3 "$ROOT/uhyliant/waybeam/mhal_vbv.py" "$SRC/general/package/sigmastar-osdrv-infinity6e/files/kmod/mhal.ko" ;; esac
+
+# OpenIPC's packages «HEAD»: our pinned commits instead.
+pin() {
+	grep -q "^$2_VERSION = HEAD\$" "$SRC/general/package/$1/$1.mk"
+	sed -i "s/^$2_VERSION = HEAD\$/$2_VERSION = $3/" "$SRC/general/package/$1/$1.mk"
+}
+pin ipctool IPCTOOL "$IPCTOOL_COMMIT"
+pin sigmastar-osdrv-sensors SIGMASTAR_OSDRV_SENSORS "$SENSORS_COMMIT"
+pin yaml-cli YAML_CLI "$YAML_CLI_COMMIT"
+
 # 4. Build. Reproducible: fixed timestamps for every file in the image.
 export SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct)
 export GIT_HASH=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)
@@ -83,8 +95,22 @@ export BUILD_ID="uhyliant-$GIT_HASH"
 TAG=$(git -C "$ROOT" tag --points-at HEAD 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
 RELEASE=${TAG#v}
 export UHYLIANT_VERSION=${UHYLIANT_VERSION:-${RELEASE:-0.0.0-dev-$GIT_HASH}}
+# Every source is the listed one before anything is compiled (tools/check_downloads.py). A release is compiled anew,
+# not taken from the compiler cache that other branches' runs fill.
+if [ "$BOARD" = ssc30kq_uhyliant ]; then
+	python3 "$ROOT/tools/check_downloads.py" prune "$DL" "$ROOT/downloads.sha256"
+	say "sources"
+	(cd "$SRC" && make BOARD="$BOARD" br-source)
+	python3 "$ROOT/tools/check_downloads.py" check "$DL" "$ROOT/downloads.sha256"
+fi
+[ -z "$RELEASE" ] || export CCACHE_DISABLE=1
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
+case "$BOARD" in *uhyliant*)
+	for ko in "$SRC"/output/target/lib/modules/*/sigmastar/mhal.ko; do
+		python3 "$ROOT/uhyliant/waybeam/mhal_vbv.py" --check "$ko" # an old one from an earlier build: make sigmastar-osdrv-infinity6e-dirclean
+	done ;;
+esac
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
 # to the end, so a missing line stops here.
 case "$BOARD" in *uhyliant*)
@@ -113,7 +139,9 @@ for f in "$SRC"/output/images/*.tgz; do
 	parts=$(mktemp -d)
 	tar -xzf "$f" -C "$parts"
 	if [ -f "$SRC/output/target/usr/bin/uhupgrade" ]; then
-		cp "$SRC/output/target/usr/bin/uhupgrade" "$parts/uhupgrade"
+		sh "$ROOT/tools/one_file.sh" "$SRC/output/target/usr/bin/uhupgrade" "$SRC/output/target/usr/share/uhyliant/uh.sh" \
+			>"$parts/uhupgrade"
+		chmod 755 "$parts/uhupgrade"
 		sed -n 's/^UHYLIANT_VERSION=//p' "$SRC/output/target/usr/lib/os-release" >"$parts/uhversion"
 	fi
 	tar -C "$parts" --owner=0 --group=0 -czf "$pkg" $(ls "$parts")

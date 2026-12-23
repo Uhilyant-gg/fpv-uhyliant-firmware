@@ -459,3 +459,25 @@ void uh_usb_y16_to_y8(const uint16_t *src, uint32_t w, uint32_t h, uint32_t stri
 		}
 	}
 }
+
+int uh_usb_pace(UhUsbPace *p, uint64_t pts, uint32_t want_fps)
+{
+	uint32_t period, slack;
+
+	if (!p->last || pts < p->last || pts - p->last > 1000000u) { /* the first one, a silence, a clock set back */
+		p->due = pts;
+	} else {
+		uint32_t gap = (uint32_t)(pts - p->last);
+		p->gap = p->gap ? (p->gap * 7u + gap) / 8u : gap;
+	}
+	p->last = pts;
+	if (!want_fps)
+		return 1;
+	period = 1000000u / want_fps;
+	slack = p->gap / 2u < period / 2u ? p->gap / 2u : period / 2u;
+	if (pts + slack < p->due)
+		return 0;
+	/* on the schedule; behind it by more than one (the device gives fewer than wanted): from this picture on */
+	p->due = pts > p->due + period ? pts + period : p->due + period;
+	return 1;
+}

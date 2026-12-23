@@ -20,7 +20,7 @@ EDITS = [
     (
         "Makefile",
         "STAR6E_ONLY_SRC := src/star6e_output.c",
-        "STAR6E_ONLY_SRC := src/uh_rgn.c src/uh_pip.c src/uh_pip_core.c src/uh_thermal.c src/uh_usbdev.c src/uh_mjpeg_core.c src/uh_usbctl.c src/uh_usbctl_core.c src/uh_zone.c src/uh_zone_core.c src/uh_track_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/uh_fps.c src/uh_fps_core.c src/star6e_output.c",
+        "STAR6E_ONLY_SRC := src/uh_rgn.c src/uh_pip.c src/uh_pip_core.c src/uh_thermal.c src/uh_usbdev.c src/uh_mjpeg_core.c src/uh_usbctl.c src/uh_usbctl_core.c src/uh_zone.c src/uh_zone_core.c src/uh_track_core.c src/uh_flicker.c src/uh_flicker_core.c src/uh_picture.c src/uh_picture_core.c src/uh_fps.c src/uh_fps_core.c src/uh_rate.c src/uh_rate_core.c src/star6e_output.c",
     ),
     ("src/star6e_pipeline.c", '#include "debug_osd.h"\n', '#include "debug_osd.h"\n#include "uh_flicker.h"\n#include "uh_picture.h"\n#include "uh_pip.h"\n#include "uh_venc_floor.h"\n#include "uh_zone.h"\n'),
     (
@@ -179,6 +179,37 @@ EDITS = [
         "{\n\treturn star6e_pipeline_start_venc(w, h, kbps, fps, gop, PT_H265, 3 /* CBR */, NULL, chn);\n}\n\n"
         "void uh_star6e_venc_stop(MI_VENC_CHN chn)\n{\n\tstar6e_pipeline_stop_venc(chn);\n}\n",
     ),
+    # The main video's bitrate collapse (bench 2.1.48 bug 1, uh_rate.h): every frame's size looked at; in a collapse a
+    # QP ceiling lies on top of whatever qpDelta / qpBounds are set (the whole intent is always written, so a setting
+    # changed meanwhile keeps the ceiling, and the ceiling never outlives its hold).
+    ("src/star6e_runtime.c", '#include "star6e_runtime.h"\n', '#include "star6e_runtime.h"\n#include "uh_rate.h"\n'),
+    (
+        "src/star6e_runtime.c",
+        "\t\tpipeline_common_rate_watch(&ctx->rate_watch, vcfg,\n\t\t\tframe_size, wb_monotonic_us());\n",
+        "\t\tpipeline_common_rate_watch(&ctx->rate_watch, vcfg,\n\t\t\tframe_size, wb_monotonic_us());\n"
+        "\t\tuh_rate_watch(ps->venc_channel, frame_size, vcfg->video0.bitrate, vcfg->video0.fps,\n"
+        "\t\t\tps->output_enabled, wb_monotonic_us()); /* FPV Uhyliant */\n",
+    ),
+    ("src/star6e_controls.c", '#include "uh_venc_floor.h"\n', '#include "uh_venc_floor.h"\n#include "uh_rate.h"\n'),
+    (
+        "src/star6e_controls.c",
+        "static int rc_commit_intent(int require_bounds)\n{\n",
+        "static volatile uint32_t g_uh_qp_cap; /* FPV Uhyliant: uh_rate.h, 0 = none */\n\n"
+        "static int rc_commit_intent(int require_bounds)\n{\n",
+    ),
+    (
+        "src/star6e_controls.c",
+        "\t\t\t\t\t   : g_qp_defaults.max_qp;\n",
+        "\t\t\t\t\t   : g_qp_defaults.max_qp;\n"
+        "\t\tif (g_uh_qp_cap && *pmax > g_uh_qp_cap)\n"
+        "\t\t\t*pmax = g_uh_qp_cap > *pmin ? g_uh_qp_cap : *pmin;\n",
+    ),
+    (
+        "src/star6e_controls.c",
+        "static int apply_qp_delta(int delta)\n{\n",
+        "int uh_star6e_qp_cap(uint32_t max_qp)\n{\n\tg_uh_qp_cap = max_qp;\n\treturn rc_commit_intent(1);\n}\n\n"
+        "static int apply_qp_delta(int delta)\n{\n",
+    ),
 ]
 
 
@@ -220,6 +251,10 @@ def main(argv):
         "src/uh_fps_core.c",
         "include/uh_fps.h",
         "include/uh_fps_core.h",
+        "src/uh_rate.c",
+        "src/uh_rate_core.c",
+        "include/uh_rate.h",
+        "include/uh_rate_core.h",
     ):
         shutil.copyfile(HERE / name, root / name)
     for rel, old, new in EDITS:
@@ -229,7 +264,7 @@ def main(argv):
         if count != 1:
             sys.exit(f"uh_pip: {rel}: anchor found {count} times (need 1): {old.strip()[:60]!r}")
         path.write_text(text.replace(old, new))
-    print("uh_pip, uh_thermal, uh_zone, uh_flicker, uh_picture, uh_fps, resilience «uhyliant», Opus tuning + DTX, bitrate floor 64: added to Waybeam")
+    print("uh_pip, uh_thermal, uh_zone, uh_flicker, uh_picture, uh_fps, uh_rate, resilience «uhyliant», Opus tuning + DTX, bitrate floor 64: added to Waybeam")
     return 0
 
 

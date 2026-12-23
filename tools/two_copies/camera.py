@@ -24,12 +24,13 @@ import subprocess
 import tarfile
 import zlib
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OVERLAY = HERE.parent.parent / "uhyliant/package/uhyliant-base/overlay"
 TOOL = OVERLAY / "usr/bin/uhupgrade"
+UH_SH = OVERLAY / "usr/share/uhyliant/uh.sh"
 # Scripts of the image that change files of the settings part because another image runs now, in the start's order.
 START_SCRIPTS = ["etc/init.d/S01uhforget"]
 BLOCK = 0x10000
@@ -73,6 +74,12 @@ STOCK_ENV = {
     "sensor": "imx335",
     "soc": "ssc30kq",
 }
+
+
+@cache
+def packed_tool() -> bytes:
+    """uhupgrade as the package carries it (build.sh): one file, for a camera whose image has no uh.sh."""
+    return subprocess.run(["sh", HERE.parent / "one_file.sh", TOOL, UH_SH], check=True, capture_output=True).stdout
 
 
 def region(at: int) -> str:
@@ -133,7 +140,7 @@ class Image:
         files = {name: self.firmware}
         files[name + ".md5sum"] = f"{md5 or hashlib.md5(self.firmware).hexdigest()}  {name}\n".encode()
         if self.knows if knows is None else knows:
-            files["uhupgrade"] = TOOL.read_bytes()
+            files["uhupgrade"] = packed_tool()
             files["uhversion"] = (self.version + "\n").encode()
         with tarfile.open(path, "w:gz", compresslevel=1) as tar:
             for member, data in files.items():
@@ -231,7 +238,8 @@ STANDINS = {
     "uhplanned": 'echo "planned $*" >>"$UHC/calls"\n',
     "sync": "",
     # Waybeam's json_cli as it is: the file itself is emptied, then written. One key a line here (WAYBEAM below).
-    "json_cli": 'tail -n 1 "$5" 2>/dev/null | grep -q "^}" || exit 1\n'
+    "json_cli": 'if [ "$1" = -g ]; then tail -n 1 "$4" 2>/dev/null | grep -q "^}" && grep -q "^\\"$2\\": " "$4"; exit; fi\n'
+    'tail -n 1 "$5" 2>/dev/null | grep -q "^}" || exit 1\n'
     'sed "s|^\\"$2\\": .*|\\"$2\\": $3,|" "$5" >"$UHC/json" && cat "$UHC/json" >"$5"\n',
     "umount": "",
     "pidof": '[ -f "$UHC/run_$1" ] && echo 1\n',
@@ -246,7 +254,7 @@ STANDINS = {
 }
 
 
-WAYBEAM = '{\n".outgoing.enabled": false,\n".outgoing.server": "",\n".video0.bitrate": 4096,\n".audio.volume": 67,\n"end": 0\n}\n'
+WAYBEAM = '{\n".outgoing.enabled": false,\n".outgoing.server": "",\n".video0.bitrate": 4096,\n".video0.size": "1280x720",\n".audio.volume": 67,\n"end": 0\n}\n'
 KEYS = "etc/uhyliant/station_keys"  # without them no station is heard
 
 
@@ -283,7 +291,11 @@ class Camera:
             "UHC_JOURNAL": str(self.journal),
             "UHC_DD": str(busybox.parent / "dd"),
             "UHC_BUSYBOX": str(busybox),
+            "UH_ROOT": str(self.root),
+            "UH_LIB": str(UH_SH),
         }
+        self.sent = where / "uhupgrade"  # what a station puts on a camera whose image has no uhupgrade: no uh.sh there
+        self.sent.write_bytes(packed_tool())
         self.count = where / "count"
         self.args, self.image, self.parts, self.saved = "", None, [], False
         self.station = True  # a station is there, with its signed requests
@@ -359,8 +371,10 @@ class Camera:
     def set_system(self) -> None:
         """The files the tool reads: partitions, command line, version."""
         shutil.rmtree(self.root, ignore_errors=True)
-        for sub in ("proc", "dev", "tmp", "usr/lib", "usr/share/uhyliant", "sys/class/mtd", "overlay/root/etc", "rom/bin"):
+        folders = ("proc", "dev", "tmp", "usr/lib", "usr/share/uhyliant", "sys/class/mtd", "overlay/root/etc", "rom/bin", "rom/etc")
+        for sub in folders:
             (self.root / sub).mkdir(parents=True)
+        (self.root / "rom/etc/waybeam.json").write_text(WAYBEAM)
         (self.root / "etc").symlink_to("overlay/root/etc")
         (self.root / "usr/share/uhyliant/waybeam-image.conf").write_text("# keys\n.audio.volume 67\n.outgoing.server \"\"\n")
         (self.root / "dev/zero").symlink_to("/dev/zero")
@@ -456,10 +470,7 @@ class Camera:
     def run_services(self) -> None:
         """Our start scripts that touch the settings, then the video and the station's agent. The drone is not armed."""
         for script in START_SCRIPTS:
-            text = re.sub(r"(?<![\w$}/.])/(etc|usr|tmp)/", rf"{self.root}/\1/", (OVERLAY / script).read_text())
-            path = self.where / Path(script).name
-            path.write_text(text)
-            self.run([self.busybox, "sh", path, "start"], self.env)
+            self.run([self.busybox, "sh", OVERLAY / script, "start"], self.env)
         self.store()
         tmp = self.root / "tmp"
         settings = self.settings()
@@ -467,8 +478,9 @@ class Camera:
             (tmp / "uhboot").write_text("firstframe=12\n")
         (self.where / "run_uhagent").touch()
         if self.station and KEYS in settings:
-            (tmp / "uhagent.heard").write_text("at=20\n")
-            (tmp / "uh_station").write_text("at=20\narmed=0\nstation=192.0.2.1\n")
+            (tmp / "uhagent.heard").write_text("at=5\n")
+            for name in ("uh_station", "uh_station.0123456789abcdef"):  # camera_guard.py: its own note and the old single one
+                (tmp / name).write_text("at=5\narmed=0\nstation=192.0.2.1\nid=0123456789abcdef\n")
 
     # ---- the running camera
 
@@ -482,7 +494,10 @@ class Camera:
 
     def tool(self, *args: str, sleep: int | None = None) -> int:
         env = dict(self.env, **({"UHC_SLEEP": str(sleep)} if sleep else {}))
-        done = self.run([self.busybox, "sh", TOOL, *map(str, args)], env)
+        tool = TOOL
+        if self.image and not self.image.knows:
+            tool, env["UH_LIB"] = self.sent, "/none"
+        done = self.run([self.busybox, "sh", tool, *map(str, args)], env)
         self.said = (done.stdout + done.stderr).decode()
         return done.returncode
 

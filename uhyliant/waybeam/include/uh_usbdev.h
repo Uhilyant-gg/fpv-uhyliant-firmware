@@ -118,6 +118,16 @@ int uh_usb_preset_parse(const char *v, uint32_t *kbps);
 /* The preset's name ("k<kbit/s>" for a step, written into buf). */
 const char *uh_usb_preset_name(int preset, uint32_t kbps, char *buf, size_t n);
 
+/* Which of the device's pictures go on when fewer are wanted than it gives. By a schedule (one every 1/want_fps s, the
+ * picture nearest to each moment), not by the time since the last one: a picture 3 ms early used to be refused and the
+ * next came a whole source picture later, so 25 wanted gave ~17 (bench 2.1.48 bug 3). Start with zeros. */
+typedef struct {
+	uint64_t due, last; /* us */
+	uint32_t gap;       /* the device's own time between pictures, us, smoothed */
+} UhUsbPace;
+/* 1 = this picture (its own time) goes on; want_fps 0 = every one. */
+int uh_usb_pace(UhUsbPace *p, uint64_t pts_us, uint32_t want_fps);
+
 /* Y16 (little endian, any bit depth) → 8-bit luma 16…235 with auto contrast. *lo / *hi carry the range between
  * frames (start them at 0 / 0): they follow the picture smoothly. */
 void uh_usb_y16_to_y8(const uint16_t *src, uint32_t w, uint32_t h, uint32_t stride_px, uint8_t *dst,

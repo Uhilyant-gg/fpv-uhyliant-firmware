@@ -21,6 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 UHWG = HERE.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin/uhwg"
+os.environ["UH_LIB"] = str(Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/share/uhyliant/uh.sh")
 CAMERA_PUB = "C" * 43 + "="
 HUB_KEY = "H" * 43 + "="
 HUB_ID = hashlib.sha256(HUB_KEY.encode()).hexdigest()[:32]
@@ -777,6 +778,128 @@ class UhwgTest(unittest.TestCase):
         for armed, at in ((0, 99), ("u", 99), (1, 30)):
             self.note(armed, at)
             self.assertEqual(self.run_uhwg("peer", "add", ST2, "10.48.0.3/32", clock=100).returncode, 0, (armed, at))
+
+    def test_any_stations_fresh_armed_note_refuses_set_and_restart_too(self):
+        """Audit 2.1.48 F4, F9: a second station rewrote the tunnel of a camera another one flew."""
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        before = (self.root / "etc/uhyliant/wg.conf").read_text()
+        other = self.config().replace("192.0.2.1", "192.0.2.99")
+        self.note("u", 99)  # the second station knows nothing, and wrote last
+        (self.root / "tmp/uh_station.0a1b2c3d").write_text("at=70\narmed=1\nstation=10.0.0.8\n")
+        (self.root / "wgstate/hs").write_text("5")
+        for args, stdin in ((("set",), other), (("restart",), ""), (("token", "clear"), ""), (("peer", "set"), "")):
+            done = self.run_uhwg(*args, stdin=stdin, clock=100)
+            self.assertEqual(done.returncode, 3, args)
+            self.assertIn("armed", done.stderr)
+        self.assertEqual((self.root / "etc/uhyliant/wg.conf").read_text(), before)
+        self.assertTrue((self.root / "sys/class/net/wg0").exists())
+        (self.root / "tmp/uh_station.0a1b2c3d").write_text("at=99\narmed=0\nstation=10.0.0.8\n")
+        self.assertEqual(self.run_uhwg("set", stdin=other, clock=100).returncode, 0)
+        self.assertEqual(self.run_uhwg("restart", clock=100).returncode, 0)
+
+    def test_a_name_as_the_hubs_address_is_refused_and_never_looked_up(self):
+        """Audit 2.1.48 W14: `wg` asks DNS again and again and holds the boot."""
+        named = self.config(meet=False) + "endpoint=hub.example.org:51847\n"
+        self.assertEqual(self.run_uhwg("set", stdin=named).returncode, 2)
+        # one kept by an older firmware: the link starts with the other addresses
+        (self.root / "etc/uhyliant/wg.conf").write_text(
+            named.replace("endpoint=192.0.2.1", "endpoint=hub.example.org:51847\nendpoint=192.0.2.1"))
+        self.assertEqual(self.run_uhwg("up", clock=100).returncode, 0)
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+
+    def test_a_full_partition_keeps_the_hub_and_the_stations(self):
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.run_uhwg("peer", "add", ST1, "10.48.0.2/32", clock=100)
+        self.run_uhwg("token", "set", stdin="p" * 40, clock=100)
+        names = ("wg.conf", "wg.peers", "cloud.token")
+        before = [(self.root / "etc/uhyliant" / n).read_text() for n in names]
+        for args, stdin in (
+            (("set",), self.config().replace("192.0.2.1", "192.0.2.99")),
+            (("peer", "add", ST2, "10.48.0.3/32"), ""),
+            (("token", "set"), "q" * 40),
+        ):
+            for n in names:
+                (self.root / "etc/uhyliant" / f"{n}.new").unlink(missing_ok=True)
+                (self.root / "etc/uhyliant" / f"{n}.new").symlink_to("/dev/full")
+            self.assertEqual(self.run_uhwg(*args, stdin=stdin, clock=100).returncode, 4, args)
+        self.assertEqual([(self.root / "etc/uhyliant" / n).read_text() for n in names], before)
+        self.assertEqual(set(self.peers_now()), {ST1})
+
+    def date_ahead(self, seconds):
+        """The camera's wall clock jumps (the station or NTP set it)."""
+        path = self.bin / "date"
+        path.write_text(f'#!/bin/sh\n[ "$1" = +%s ] && echo $(($({shutil.which("date")} +%s) + {seconds})) || '
+                        f'exec {shutil.which("date")} "$@"\n', newline="\n")
+        path.chmod(0o755)
+
+    def test_a_clock_jump_with_bytes_growing_is_no_lost_hub(self):
+        """Audit 2.1.48 W9: the clock +1 h made the handshake look old and the address moved every 20 s."""
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config(meet=False) + "endpoint=192.0.2.3:51847\n")
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.run_uhwg("status")
+        self.put("hub_at", "")  # no new handshake for now: the old one keeps its old time
+        self.date_ahead(3600)
+        before = self.state("endpoint")
+        for t in range(103, 150):
+            self.put("rx", str(5000 + t))
+            self.run_uhwg("watch-turn", clock=t)
+            self.assertEqual(self.state("endpoint"), before, t)
+
+    def test_a_link_that_did_not_come_up_is_tried_again(self):
+        """Audit 2.1.48 W10."""
+        self.run_uhwg("set", stdin=self.config())
+        real = self.bin / "wg.real"
+        (self.bin / "wg").rename(real)
+        (self.bin / "wg").write_text(f'#!/bin/sh\n[ "$1" = set ] && exit 1\nexec {real} "$@"\n', newline="\n")
+        (self.bin / "wg").chmod(0o755)
+        self.assertNotEqual(self.run_uhwg("up", clock=100).returncode, 0)
+        self.assertFalse((self.root / "sys/class/net/wg0").exists(), "no half-made link left")
+        shutil.copy(real, self.bin / "wg")
+        self.run_uhwg("watch-turn", clock=110)
+        self.assertFalse((self.root / "sys/class/net/wg0").exists(), "not every second")
+        self.run_uhwg("watch-turn", clock=131)
+        self.assertTrue((self.root / "sys/class/net/wg0").exists())
+        self.assertEqual(self.state("endpoint"), "192.0.2.1:51847")
+        self.run_uhwg("down")  # taken down on purpose: stays down
+        self.run_uhwg("watch-turn", clock=200)
+        self.assertFalse((self.root / "sys/class/net/wg0").exists())
+
+    def silent_hub_with_a_note(self, name, armed):
+        self.cable()
+        self.put("route", "default via 192.168.1.1 dev eth0")  # a dead router
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.heartbeat(100, 3)
+        self.put("hub_at", "203.0.113.99:51847")
+        (self.root / "tmp").mkdir()
+        for t in range(103, 160, 3):
+            (self.root / "tmp" / name).write_text(f"at={t}\narmed={armed}\nstation=x\n")
+            self.run_uhwg("watch-turn", clock=t)
+        return self.got([])
+
+    def test_the_lease_is_not_given_back_while_a_station_says_armed(self):
+        """Audit 2.1.48 F10: the hub silent and no gateway, but another station talks to the armed camera by the LAN."""
+        self.assertEqual(self.silent_hub_with_a_note("uh_station.0a1b2c3d", 1), [])
+
+    def test_nor_while_it_does_not_know(self):
+        self.assertEqual(self.silent_hub_with_a_note("uh_station", "u"), [])
+
+    def test_the_cable_back_while_armed_only_renews_the_lease(self):
+        self.cable()
+        self.put("hub_at", "192.0.2.1:51847")
+        self.run_uhwg("set", stdin=self.config())
+        self.run_uhwg("up", clock=100)
+        self.note(1, 100)
+        self.carrier(0)
+        self.run_uhwg("watch-turn", clock=101)
+        self.carrier(1)
+        self.run_uhwg("watch-turn", clock=102)
+        self.assertEqual(self.got(["USR1"]), ["USR1"], "the address stays while the server is asked")
 
     def test_stations_only_no_hub(self):
         """Step 5 (per-station tunnels): a config with no hub at all; the camera still publishes itself."""

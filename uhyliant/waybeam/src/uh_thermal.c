@@ -125,7 +125,9 @@ static uint32_t g_w, g_h, g_fps, g_kbps;   /* the encoder's picture, frames and 
 /* What the station's preset and the link want now (uh_thermal_quality): pictures a second, bitrate, a pause. */
 static uint32_t g_want_fps, g_want_kbps;
 static int g_paused, g_was_paused;
-static uint64_t g_last_push_us;
+static UhUsbPace g_pace;            /* which of the device's pictures go on */
+static uint64_t g_rate_at;          /* the encoder's bitrate was last raised only because fewer pictures come */
+static uint32_t g_rate_want;        /* …and the wanted bitrate it was set for */
 static uint32_t g_y16_lo, g_y16_hi;          /* Y16 auto contrast, carried between pictures */
 /* Its own socket and port (never the main video's: an older station would take its packets for the video). */
 static int g_sock4 = -1, g_sock6 = -1;
@@ -328,13 +330,17 @@ static void *sender(void *arg)
 			usleep(5000);
 		}
 		memset(&stat, 0, sizeof(stat));
-		if (MI_VENC_Query(g_chn, &stat) != 0 || stat.curPacks == 0)
+		if (MI_VENC_Query(g_chn, &stat) != 0 || stat.curPacks == 0) {
+			usleep(2000); /* ready and refused: never a full core on asking again */
 			continue;
+		}
 		memset(&stream, 0, sizeof(stream));
 		stream.count = stat.curPacks;
 		stream.packet = calloc(stat.curPacks, sizeof(MI_VENC_Pack_t));
-		if (!stream.packet)
+		if (!stream.packet) {
+			usleep(2000);
 			continue;
+		}
 		memset(&t, 0, sizeof(t));
 		if (MI_VENC_GetStream(g_chn, &stream, 0) == 0) {
 			if (target_now(&t, &max_payload) == 0) {
@@ -393,7 +399,12 @@ static void apply_rate(void)
 {
 	MI_VENC_ChnAttr_t attr;
 	uint32_t k = enc_kbps();
+	uint64_t now = now_us();
 	if (k == g_kbps)
+		return;
+	/* only the number of pictures changed, and for more bits each: at most every UH_THERMAL_RATE_GAP_S. Bench 2.1.48: the
+	 * CPU's room swings by the second, and every new bitrate makes the encoder begin with a whole picture */
+	if (k > g_kbps && g_rate_want == g_want_kbps && now - g_rate_at < UH_THERMAL_RATE_GAP_S * 1000000ull)
 		return;
 	if (MI_VENC_GetChnAttr(g_chn, &attr) != 0 || attr.rate.mode != I6_VENC_RATEMODE_H265CBR)
 		return;
@@ -401,6 +412,8 @@ static void apply_rate(void)
 	if (MI_VENC_SetChnAttr(g_chn, &attr) == 0) {
 		fprintf(stderr, "[uh_thermal] bitrate %u -> %u kbit/s (%u fps wanted)\n", g_kbps, k, g_want_fps);
 		g_kbps = k;
+		g_rate_want = g_want_kbps;
+		g_rate_at = now;
 	}
 }
 
@@ -491,7 +504,9 @@ int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint
 	g_w = w;
 	g_h = h;
 	g_y16_lo = g_y16_hi = 0;
-	g_last_push_us = 0;
+	memset(&g_pace, 0, sizeof(g_pace));
+	g_rate_at = now_us();
+	g_rate_want = g_want_kbps;
 	g_was_paused = 0;
 	divp_open(src_w, src_h);
 	memset(&g_rtp, 0, sizeof(g_rtp));
@@ -508,6 +523,7 @@ int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint
 	if (pthread_create(&g_sender, NULL, sender, NULL) != 0) {
 		g_send_run = 0;
 		uh_star6e_venc_stop(g_chn);
+		divp_close();
 		snprintf(err, (size_t)errlen, "thread");
 		return -1;
 	}
@@ -630,11 +646,8 @@ int uh_thermal_take(uint64_t pts_us)
 		g_was_paused = 1;
 		return 0;
 	}
-	/* fewer pictures than the device gives (the preset, the link): every 1/want_fps (2 ms slack for jitter) */
-	if (want_fps && g_last_push_us && pts_us - g_last_push_us + 2000u < 1000000u / want_fps)
-		return 0;
-	g_last_push_us = pts_us;
-	return 1;
+	/* fewer pictures than the device gives (the preset, the link, the CPU) */
+	return uh_usb_pace(&g_pace, pts_us, want_fps);
 }
 
 /* An empty picture of the encoder's own. 0 = got it. */

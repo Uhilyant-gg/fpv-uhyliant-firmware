@@ -5,15 +5,18 @@
 # its log line never reached the flash copy (taken once a minute) and the chip's reason read «power-on», so it looked
 # like a power cut or a hang 12 minutes earlier.
 #
-#   uhplanned <by> <why>     by: guard (uhguard, 15 min without the station), system (a reboot/poweroff command: the station, sysupgrade, a person)
+#   uhplanned <by> <why>     by: guard (uhguard, 15 min without the station), video (uhwbwatch, the
+#                            video service does not start), system (a reboot/poweroff command: the station, sysupgrade, a person)
 #
 # Only the first note of a shutdown counts (uhguard notes «guard», then its reboot runs rcK → S03 «system»).
 # The system log up to this second goes to the flash copy too (uhlastlog's copy may be up to a minute old).
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 DIR=${UHPL_DIR:-/etc/uhyliant}
 UPTIME=${UHPL_UPTIME:-/proc/uptime}
 BOOT_ID=${UHPL_BOOT_ID:-/proc/sys/kernel/random/boot_id}
 NOTE=$DIR/planned
 FLASH=$DIR/lastlog.txt
+TAPE=${UHPL_TAPE:-/tmp/uhtape}
 
 by=${1:-system}
 why=${2:-}
@@ -24,18 +27,10 @@ if [ ! -s "$NOTE" ]; then
 		echo "why=$why"
 		echo "uptime=$(cut -d' ' -f1 "$UPTIME" 2>/dev/null)"
 		echo "boot=$(cat "$BOOT_ID" 2>/dev/null)"
-	} >"$NOTE.new" && mv "$NOTE.new" "$NOTE"
+	} | keep "$NOTE"
 fi
-now=$(logread 2>/dev/null | tail -n 200 | sed -E \
-	-e 's/[0-9]{1,3}([.][0-9]{1,3}){3}/x.x.x.x/g' \
-	-e 's/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*/x::x/g' \
-	-e 's/([0-9A-Fa-f]{1,4}:){4,7}[0-9A-Fa-f]{1,4}/x:x/g' \
-	-e 's/(SHA256|MD5):[^ ]+/:x/g' | tail -c 16384)
-if [ -n "$now" ]; then
-	{
-		echo "# boot $(cat "$BOOT_ID" 2>/dev/null) uptime $(cut -d' ' -f1 "$UPTIME" 2>/dev/null) s"
-		printf '%s\n' "$now"
-	} >"$FLASH.new" && mv "$FLASH.new" "$FLASH"
-fi
+now=$(log_text)
+[ -n "$now" ] && log_file "$(cat "$BOOT_ID" 2>/dev/null)" "$(cut -d' ' -f1 "$UPTIME" 2>/dev/null)" "$now" "$(tape_text "$TAPE")" |
+	keep "$FLASH"
 sync
 exit 0

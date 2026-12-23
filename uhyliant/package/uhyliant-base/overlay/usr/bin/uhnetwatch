@@ -4,18 +4,22 @@
 # The hardware watchdog (uhlastlog) resets a camera whose kernel froze: it did, three times on 2026-12-08. But on
 # 2026-12-09 the owner's camera answered neither ping nor SSH until he pulled the power: the kernel still ran and
 # kept petting the watchdog while its network was dead. This watches the network itself, every STEP seconds:
-#  - alive = the gateway answers ARP, or (no gateway) any frame came in;
+#  - alive = frames come in, or the gateway answers ARP. A silent router is not a dead network (audit 2.1.48, W3: the PC
+#    and the camera on one switch, the router off: the video worked and the camera restarted every few minutes);
 #  - no cable / the other side off (carrier 0) is never the camera's fault: nothing happens;
 #  - dead BOUNCE_S seconds = eth0 is taken down and up again and DHCP asked again (a stuck driver comes back);
 #  - dead LIMIT_S seconds = the reason is written to the flash (S03uhlastboot reports it at the next start) and the
 #    watchdog's petter is stopped: the hardware resets the chip within its 15 s. No petter = a plain reboot.
 #    Each restart in a row doubles LIMIT_S (2, 4, 8, 16 min at most): a dead router does not keep the camera
 #    restarting; 10 quiet minutes start over.
-# Never while a firmware update runs, never in the first minutes after the start, never while the station last said
-# the drone was armed (the agent's failsafe stays in charge; the link is still bounced).
+# Never while a firmware update runs, never in the first minutes after the start. Never a bounce or a restart while any
+# station's note says armed or «unknown» now (uh.sh, the notes). When the notes stopped with the network: no restart
+# while the last word was «armed» (the agent's failsafe stays in charge; the link is still bounced once: nobody reaches
+# the camera any more, and it may bring it back), and after a last «unknown» only UNKNOWN_S later.
 #
 #   uhnetwatch          watch (S41uhnetwatch)
 #   uhnetwatch tick     one look (tests)
+. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 IF=${UHNW_IF:-eth0}
 SYS=${UHNW_SYS:-/sys/class/net}
 RUN=${UHNW_RUN:-/tmp}
@@ -26,6 +30,7 @@ STEP=${UHNW_STEP:-5}
 GRACE_S=${UHNW_GRACE_S:-120}
 BOUNCE_S=60
 LIMIT_S=120
+UNKNOWN_S=900
 QUIET_S=600
 SETTLE_S=20 # the link may stay down this long after our own bounce (autonegotiation)
 WAIT_RESET_S=20
@@ -33,7 +38,7 @@ WAIT_RESET_S=20
 STATE=$RUN/uhnetwatch.state
 STATION=$RUN/uh_station
 COUNT=$DIR/netwatch.count
-LAST=$DIR/netwatch.last
+DIED=$DIR/netwatch.last
 
 say() { logger -t uhnetwatch "$*"; }
 
@@ -50,17 +55,6 @@ gateway() {
 	ip -4 route show default dev "$IF" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }'
 }
 
-# A firmware update runs (sysupgrade, or uhupgrade with its lock): it restarts the camera itself.
-updating() {
-	pidof sysupgrade >/dev/null 2>&1 && return 0
-	upg=$(cat "${UHU_LOCK:-/tmp/uhupgrade.lock}/pid" 2>/dev/null)
-	[ -n "$upg" ] && kill -0 "$upg" 2>/dev/null
-}
-
-armed() {
-	grep -q '^armed=1$' "$STATION" 2>/dev/null
-}
-
 restart_camera() {
 	# $1 seconds dead, $2 restarts in a row so far
 	mkdir -p "$DIR"
@@ -69,11 +63,12 @@ restart_camera() {
 		echo "restarts=$(($2 + 1))"
 		echo "uptime=$(uptime_s)"
 		echo "gateway=$([ -n "$(gateway)" ] && echo yes || echo no)"
-	} >"$LAST.new" && mv "$LAST.new" "$LAST"
-	echo "$(($2 + 1))" >"$COUNT"
+	} | keep "$DIED"
+	echo "$(($2 + 1))" | keep "$COUNT"
 	say "network dead ${1} s with the cable in: restarting the camera"
 	# The system log up to this second into the flash copy (uhlastlog saves only once a minute).
-	logread 2>/dev/null | tail -n 200 | tail -c 16384 >"$DIR/lastlog.txt.new" && mv "$DIR/lastlog.txt.new" "$DIR/lastlog.txt"
+	log_file "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "$(uptime_s)" "$(log_text)" "$(tape_text "$RUN/uhtape")" |
+		keep "$DIR/lastlog.txt"
 	sync
 	pets=$(pidof watchdog 2>/dev/null)
 	if [ -n "$pets" ]; then
@@ -102,10 +97,10 @@ tick() {
 		settle=0
 		gw=$(gateway)
 		alive=0
-		if [ -n "$gw" ]; then
-			arping -q -c 1 -w 2 -I "$IF" "$gw" >/dev/null 2>&1 && alive=1
-		elif [ "$now_rx" != "$rx" ]; then
+		if [ "$now_rx" != "$rx" ] && { [ "$rx" != -1 ] || [ -z "$gw" ]; }; then
 			alive=1
+		elif [ -n "$gw" ]; then
+			arping -q -c 1 -w 2 -I "$IF" "$gw" >/dev/null 2>&1 && alive=1
 		fi
 		if [ $alive = 1 ]; then
 			[ $dead -ge $BOUNCE_S ] && say "network back after ${dead} s"
@@ -124,7 +119,12 @@ tick() {
 	else
 		fine=0
 	fi
-	if [ $dead -ge $BOUNCE_S ] && [ $bounced = 0 ]; then
+	hold=
+	if [ $dead -ge $BOUNCE_S ]; then
+		armed_now "$STATION" "$(uptime_s)"
+		case "$ARMED" in 1 | u) hold=1 ;; esac
+	fi
+	if [ $dead -ge $BOUNCE_S ] && [ $bounced = 0 ] && [ -z "$hold" ]; then
 		bounced=1 settle=$SETTLE_S
 		say "network dead ${dead} s with the cable in: eth0 down and up, DHCP again"
 		ip link set "$IF" down 2>/dev/null
@@ -138,8 +138,11 @@ tick() {
 	limit=$((LIMIT_S << shift_by))
 	printf 'dead=%s\nrx=%s\nbounced=%s\nfine=%s\nsettle=%s\n' "$dead" "$now_rx" "$bounced" "$fine" "$settle" >"$STATE"
 	if [ $dead -ge $limit ]; then
-		if armed; then
-			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone was armed: no restart"
+		armed_last "$STATION" "$(uptime_s)"
+		[ "$LAST" = 1 ] && hold=1
+		[ "$LAST" = u ] && [ $dead -lt $UNKNOWN_S ] && hold=1
+		if [ -n "$hold" ]; then
+			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone is or may be armed: no restart"
 			return 0
 		fi
 		rm -f "$STATE"
