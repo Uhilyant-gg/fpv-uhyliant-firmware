@@ -28,7 +28,7 @@ class Usb(unittest.TestCase):
         (self.root / "bin").mkdir()
         for name, text in {
             "logger": 'echo "logger $*" >>"$UHT/calls"\n',
-            "sleep": 'echo "sleep $*" >>"$UHT/calls"\n',
+            "uhu-sleep": 'echo "sleep $*" >>"$UHT/calls"\n',
             "modprobe": 'echo "modprobe $*" >>"$UHT/calls"\n',
             "killall": 'echo "killall $*" >>"$UHT/calls"\n',
             "start-stop-daemon": 'echo "start $*" >>"$UHT/calls"\n',
@@ -77,6 +77,7 @@ class Usb(unittest.TestCase):
             UHU_NOTE=(self.root / "uh_station").as_posix(),
             UHU_UPTIME=(self.root / "uptime").as_posix(),
             UHU_STATE=(self.root / "uhusb").as_posix(),
+            UHU_SLEEP="uhu-sleep",
         )
         done = subprocess.run(["sh", script.as_posix(), *args], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)

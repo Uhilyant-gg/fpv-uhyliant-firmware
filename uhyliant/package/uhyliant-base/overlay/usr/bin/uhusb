@@ -17,6 +17,7 @@ NOTE=${UHU_NOTE:-/tmp/uh_station}
 UPTIME=${UHU_UPTIME:-/proc/uptime}
 STATE=${UHU_STATE:-/tmp/uhusb} # state=stuck|waiting|ok tries=N: Waybeam's /api/v1/pip tells the station
 DRIVER=$SYS/bus/platform/drivers/Sstar-ehci-1
+SLEEP=${UHU_SLEEP:-sleep} # tests: busybox has its own sleep built in
 LOOK_S=5
 FRESH_S=60
 
@@ -78,7 +79,7 @@ tick() {
 		printf 'state=stuck\ntries=%s\nlast=%s\nwait=%s\n' "$tries" "$number" "$wait" >"$STATE"
 		logger -t uhusb "USB camera does not answer: USB port started again after $quiet s ($tries)"
 		port_off
-		sleep "$quiet"
+		$SLEEP "$quiet"
 		port_on
 	fi
 	printf 'state=%s\ntries=%s\nlooks=%s\nlast=%s\nwait=%s\n' "$state" "$tries" "$looks" "$number" "$wait" >"$STATE"
@@ -96,7 +97,7 @@ off)
 "" | watch)
 	rm -f "$STATE"
 	while :; do
-		sleep $LOOK_S
+		$SLEEP $LOOK_S
 		tick
 	done
 	;;
