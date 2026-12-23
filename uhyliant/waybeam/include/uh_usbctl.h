@@ -9,7 +9,9 @@
  */
 
 void uh_usbctl_start(void);
-void uh_usbctl_attach(int fd, const char *id);
+/* as_it_runs: the device's stream was kept over a restart of the video service and is taken as it runs: nothing is
+ * put on it and nothing is asked of it now (what was put on it when it was started is still on it). */
+void uh_usbctl_attach(int fd, const char *id, int as_it_runs);
 /* The stream started (some devices reset their controls with it): the kept choices put on again. */
 void uh_usbctl_reapply(void);
 void uh_usbctl_detach(void);

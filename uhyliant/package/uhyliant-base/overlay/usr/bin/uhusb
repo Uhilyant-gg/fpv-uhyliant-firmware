@@ -7,6 +7,11 @@
 #
 # Only when the kernel gave up on a device, nothing else is on the bus, and the station says «not armed» now: this
 # restarts a driver of the running system. In flight: only noted (state=waiting), done after disarming.
+# At most OFF_TRIES times (bench 2.1.50, fault D: it went on every 2-4 minutes for ever, the station was never told
+# the true remedy, and the chip ran 30 °C hotter in that stretch). Then the same word as below, once: only the
+# device's own power, off and on, helps (state=power; armed or not known: state=later, the calm word, never «cut its
+# power» in flight). From then on nothing is done and nothing is read but whether a device is on the bus: one that
+# was powered anew comes there by itself (the controller is left running), and all starts from the beginning.
 #
 # A second kind (bench 2.1.49): the device stays on the bus and what it answers is no answer (-71) — the owner's thermal
 # camera after its stream was stopped once. Waybeam says so in /tmp/uhpip.dead (its uh_pip.c; it never stops a started
@@ -43,6 +48,7 @@ DEAD=${UHU_DEAD:-/tmp/uhpip.dead} # Waybeam: «id=vvvv:pppp» is on the bus and 
 HOLD=${UHU_HOLD:-uhuvchold}
 DEAD_LOOKS=6 # × LOOK_S: a device that is only slow to start is left alone
 DEAD_TRIES=3 # then only its own power helps: said once, nothing more is tried
+OFF_TRIES=4  # the same for a device that left the bus: the USB port started again after 3, 10, 30, 60 s of quiet
 # THE SWITCH: 1 = the USB controller may be started again while armed (the third try in the air, and for a device the
 # kernel cannot reach at all). 0 until a bench measured what it costs the main video and the controls (frames lost,
 # dmesg, the controls' answers while it restarts). The port's power is never cut armed, whatever stands here.
@@ -66,8 +72,20 @@ on_bus() {
 
 not_armed() {
 	# a station says «not armed» now and no other says else (uh.sh)
-	armed_now "$NOTE" "$(cut -d. -f1 "$UPTIME")"
+	local up=
+	read -r up _ <"$UPTIME" 2>/dev/null
+	armed_now "$NOTE" "${up%%.*}"
 	[ "$ARMED" = 0 ]
+}
+
+# Given up on a device that left the bus: the word for the station, written when it changes. On the ground the true
+# remedy; armed, or the arm state not known: the calm one.
+off_word() {
+	local was=$state
+	if not_armed; then state=power; else state=later; fi
+	[ "$state" = "$was" ] && [ "$off" = 1 ] && return 0
+	off=1
+	printf 'state=%s\ntries=%s\npower=%s\ngave=1\ndev=%s\noff=1\n' "$state" "$tries" "$power" "$dev" >"$STATE"
 }
 
 port_off() {
@@ -252,7 +270,7 @@ dead_tick() {
 }
 
 tick() {
-	state= tries=0 looks=0 last= wait=0 dlooks=0 power= dev= good=0 atries=0 await=0 gave=
+	state= tries=0 looks=0 last= wait=0 dlooks=0 power= dev= good=0 atries=0 await=0 gave= off=
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
 	if on_bus && [ -f "$DEAD" ]; then
 		# (the named device not on the bus just now, another one is: nothing is done to anything)
@@ -270,6 +288,11 @@ tick() {
 			[ "$good" -ge $GOOD_LOOKS ] && tries=0 power= gave=
 			printf 'state=ok\ntries=%s\npower=%s\ngood=%s\ngave=%s\ndev=%s\n' "$tries" "$power" "$good" "$gave" "$dev" >"$STATE"
 		fi
+		return 0
+	fi
+	if [ "$off" = 1 ]; then
+		# every try was made and the word is said: nothing but the look above until a device is on the bus
+		off_word
 		return 0
 	fi
 	# what the kernel said last about a device (its own hub is 1d6b)
@@ -290,18 +313,23 @@ tick() {
 	if [ "$number" = "$last" ] && [ "$number" != busy ]; then looks=$((looks + 1)); else looks=0; fi
 	[ "$wait" -gt 0 ] && wait=$((wait - 1))
 	state=stuck
+	if [ "$tries" -ge $OFF_TRIES ] && [ "$looks" -ge 1 ] && [ "$wait" = 0 ]; then
+		# the last try had its minute and the kernel has given up again: no more of them
+		[ "$gave" = 1 ] || logger -t uhusb "USB camera left the bus and $tries starts of the USB port did not bring it back: only its own power, off and on, helps now"
+		off_word
+		return 0
+	fi
 	if ! not_armed && [ "$ARMED_CONTROLLER" != 1 ]; then
 		state=waiting
 	elif [ "$looks" -ge 1 ] && [ "$wait" = 0 ] && { not_armed || load_ok; }; then
 		case "$tries" in 0) quiet=3 ;; 1) quiet=10 ;; 2) quiet=30 ;; *) quiet=60 ;; esac
 		tries=$((tries + 1)) looks=0
-		[ "$tries" -ge 4 ] && wait=12       # then once in some minutes
-		[ "$tries" -ge 8 ] && wait=60
-		printf 'state=stuck\ntries=%s\nlast=%s\nwait=%s\n' "$tries" "$number" "$wait" >"$STATE"
+		[ "$tries" -ge $OFF_TRIES ] && wait=12 # the last one: a minute to come back, then the word
+		printf 'state=stuck\ntries=%s\nlast=%s\nwait=%s\npower=%s\ngave=%s\ndev=%s\n' "$tries" "$number" "$wait" "$power" "$gave" "$dev" >"$STATE"
 		logger -t uhusb "USB camera does not answer: USB port started again after $quiet s ($tries)"
 		if not_armed; then restart_port "$quiet"; else restart_port 3 armed; fi
 	fi
-	printf 'state=%s\ntries=%s\nlooks=%s\nlast=%s\nwait=%s\n' "$state" "$tries" "$looks" "$number" "$wait" >"$STATE"
+	printf 'state=%s\ntries=%s\nlooks=%s\nlast=%s\nwait=%s\npower=%s\ngave=%s\ndev=%s\n' "$state" "$tries" "$looks" "$number" "$wait" "$power" "$gave" "$dev" >"$STATE"
 }
 
 case "$1" in

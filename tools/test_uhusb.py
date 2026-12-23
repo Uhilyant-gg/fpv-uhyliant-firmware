@@ -35,7 +35,7 @@ class Usb(unittest.TestCase):
             "modprobe": 'echo "modprobe $*" >>"$UHT/calls"\n',
             "killall": 'echo "killall $*" >>"$UHT/calls"\n',
             "start-stop-daemon": 'echo "start $*" >>"$UHT/calls"\n',
-            "dmesg": 'cat "$UHT/dmesg"\n',
+            "dmesg": 'echo x >>"$UHT/dmesg.calls"\ncat "$UHT/dmesg"\n',
             # the port's power: «no switch» (3) unless the test's hub has one
             # and its reset: refused (2) unless the test's device takes it
             "uhuvchold": 'echo "uhuvchold $*" >>"$UHT/calls"\n'
@@ -170,9 +170,111 @@ class Usb(unittest.TestCase):
             elif off:
                 pauses.append(off)
                 off = 0
-        self.assertEqual(pauses[:4], [3, 10, 30, 60])
-        self.assertLessEqual(self.resets(), 12)
-        self.assertGreaterEqual(self.resets(), 6)
+        # bench 2.1.50, fault D: it went on every 2-4 minutes for ever. Four tries, then the word, once
+        self.assertEqual(pauses, [3, 10, 30, 60])
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def gone_for_good(self):
+        """A camera that left the bus, and every try for it was made."""
+        for n in range(6, 14):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.resets(), 4)
+
+    def looked_at_the_kernel(self):
+        path = self.root / "dmesg.calls"
+        return len(path.read_text().split()) if path.exists() else 0
+
+    def test_given_up_on_a_camera_off_the_bus_nothing_more_is_done_or_said_or_read(self):
+        self.gone_for_good()
+        calls, state, looks = self.calls(), self.state(), self.looked_at_the_kernel()
+        for n in range(14, 50):  # 15 minutes more, the kernel's log moving on
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.calls(), calls, "something was done or logged after the word")
+        self.assertEqual(self.state(), state)
+        self.assertEqual(self.looked_at_the_kernel(), looks, "the kernel's log was read for a given-up camera")
+
+    def test_deaf_on_the_bus_then_off_it_the_tries_are_counted_together_and_end(self):
+        """The bench's own case: the deaf thermal camera fell off the bus after the first tries for it."""
+        self.camera(True)
+        (self.root / "uhpip.dead").write_text("id=32c9:2004\n")
+        self.tick(14)  # two tries for a deaf device on the bus
+        self.assertIn("tries=2", self.state())
+        self.camera(False)
+        (self.root / "uhpip.dead").unlink()
+        for n in range(6, 40):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertIn("state=power", self.state())
+        self.assertLessEqual(self.calls().count("USB port started again"), 4)
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def test_given_up_off_the_bus_and_powered_anew_it_is_back_by_itself_with_no_restart(self):
+        self.gone_for_good()
+        self.camera(True)
+        self.tick()
+        self.assertIn("state=ok", self.state())
+        self.assertIn("back after 4", self.calls())
+        self.tick(5)
+        self.assertEqual(self.resets(), 4)
+
+    def test_given_up_off_the_bus_then_armed_the_calm_word_and_still_nothing_done(self):
+        self.gone_for_good()
+        calls = self.calls()
+        for armed in (1, "u"):
+            self.station(armed)
+            self.tick(3)
+            self.assertIn("state=later", self.state(), armed)
+            self.assertNotIn("state=power", self.state(), armed)
+        (self.root / "uh_station").unlink()
+        self.tick(3)
+        self.assertIn("state=later", self.state(), "no station at all is flight too")
+        self.station(armed=0)
+        self.tick()
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls(), calls, "something was done or logged")
+
+    def test_it_came_back_and_left_again_at_once_no_new_tries_and_the_word_is_not_said_twice(self):
+        self.gone_for_good()
+        self.camera(True)
+        self.tick(3)
+        self.camera(False)
+        for n in range(20, 24):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def test_two_good_minutes_after_it_came_back_and_a_new_trouble_gets_its_own_tries(self):
+        self.gone_for_good()
+        self.camera(True)
+        self.tick(30)
+        self.camera(False)
+        for n in range(20, 23):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertGreater(self.resets(), 4)
+
+    def test_armed_before_the_tries_are_done_it_waits_and_the_word_comes_after_the_landing(self):
+        self.tick(2)
+        self.assertEqual(self.resets(), 1)
+        self.station(armed=1)
+        for n in range(6, 20):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.resets(), 1, "the controller was started again while armed")
+        self.assertIn("state=waiting", self.state())
+        self.station(armed=0)
+        for n in range(20, 30):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
 
     def test_never_while_armed_or_not_known(self):
         for armed, at in ((1, 95), ("u", 95), (0, 10)):
