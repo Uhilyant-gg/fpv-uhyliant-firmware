@@ -1151,8 +1151,9 @@ look_take() {
 		echo "${1:-$now} $now ${3:-$now} -1 ${5:-0}" >"$LOOK"
 	else
 		echo "${1:-$now} $now ${3:--100000} ${4:--1} ${5:-0}" >"$LOOK"
-		# a station left the camera's group: the next look says what the camera holds and is told who goes
-		[ "$ask" = 1 ] && look_due
+		# a station left the camera's group: the next look says what the camera holds and is told who goes. On the
+		# ground only: in a flight nobody goes, and what it holds is said at the calm pace as ever.
+		[ "$ask" = 1 ] && gone_ground && look_due
 	fi
 	if [ "$wsent" = 1 ]; then
 		# one use, ten minutes: taken or not, it is spent
@@ -1235,7 +1236,7 @@ take_away() {
 			(umask 077 && echo "gone=$n" >"$AGENT_KEYS/gone-$n.tmp") && mv -f "$AGENT_KEYS/gone-$n.tmp" "$AGENT_KEYS/gone-$n"
 		fi
 		rm -f "$NOTE.$n"
-		grep -qx "owner=$n" "$BOOT_AGENT" 2>/dev/null && rm -f "$BOOT_AGENT"
+		grep -qxE "(owner|node)=$n" "$BOOT_AGENT" 2>/dev/null && rm -f "$BOOT_AGENT"
 	done
 	$UHKEYS named >/dev/null 2>&1 # (see look_take)
 	: >"$RENEW"
