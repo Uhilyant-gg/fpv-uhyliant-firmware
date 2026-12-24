@@ -1,4 +1,4 @@
-"""The encoder driver's rate-control window (uhyliant/waybeam/mhal_vbv.py): patched exactly, or the build stops."""
+"""The encoder driver's rate-control window (families/infinity6e/mhal_vbv.py): patched exactly, or the build stops."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "uhyliant/waybeam/mhal_vbv.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "uhyliant/families/infinity6e/mhal_vbv.py"
 spec = importlib.util.spec_from_file_location("mhal_vbv", SCRIPT)
 vbv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vbv)

@@ -5,11 +5,15 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-UHIRCUT = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin/uhircut"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rendered  # noqa: E402
+
+UHIRCUT = rendered.overlay() / "usr/bin/uhircut"
 
 FW_PRINTENV = """#!/bin/sh
 [ "$1" = -n ] && shift
@@ -34,15 +38,19 @@ class UhircutTest(unittest.TestCase):
             path.write_text(text, newline="\n")
             path.chmod(0o755)
 
-    def run_it(self, *args):
+    def run_it(self, *args, script=UHIRCUT):
         env = dict(os.environ, UHENV=str(self.root / "env"), PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}")
         shell = os.environ.get("UHWG_SH", "sh").split()
-        return subprocess.run([*shell, str(UHIRCUT), *args], capture_output=True, text=True, env=env, timeout=30)
+        return subprocess.run([*shell, str(script), *args], capture_output=True, text=True, env=env, timeout=30)
 
     def test_a_fresh_camera_has_the_boards_pins(self):
         done = self.run_it()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.split(), ["23", "24"])
+
+    def test_a_board_whose_pins_are_not_known_has_none(self):
+        """SSC30KD: not in OpenIPC's GPIO table. A guessed pin could drive something else, the station can set them."""
+        self.assertEqual(self.run_it(script=rendered.overlay("ssc30kd_uhyliant") / "usr/bin/uhircut").stdout.split(), [])
 
     def test_the_stations_pins_win_and_can_be_taken_back(self):
         self.assertEqual(self.run_it("set", "78,79").returncode, 0)

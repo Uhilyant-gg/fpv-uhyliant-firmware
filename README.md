@@ -191,6 +191,7 @@ Uhiles — наша прошивка для камери дрона на SigmaSt
 
 ```sh
 ./build.sh                       # out/ssc30kq_uhyliant/: firmware.bin, пакет для sysupgrade, manifest.json
+BOARD=ssc338q_uhyliant ./build.sh   # інша плата (docs/BOARDS_UA.md); не перевірені на залізі у випуск не йдуть
 BOARD=ssc30kq_lite ./build.sh    # офіційний lite з того самого дерева (для порівняння)
 ```
 

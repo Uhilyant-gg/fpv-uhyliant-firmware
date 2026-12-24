@@ -12,7 +12,7 @@
 #   uhircut set          back to the board's own
 #   uhircut led N        this camera's IR LEDs are on pin N
 #   uhircut led          no IR LEDs
-BOARD_PINS="23,24"  # ssc30kq_uhyliant (the only board this image is built for)
+BOARD_PINS="@IRCUT_PINS@"  # @BOARD@ (the only board this image is built for)
 
 valid() {
 	# P1,P2: two different numbers below 512

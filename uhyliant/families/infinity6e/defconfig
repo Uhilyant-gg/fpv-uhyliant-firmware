@@ -1,0 +1,34 @@
+# SigmaStar infinity6e (SSC30KD, SSC30KQ, SSC338Q): the part of the build every chip of the family shares.
+# Architecture
+BR2_arm=y
+BR2_cortex_a7=y
+BR2_ARM_FPU_NEON_VFPV4=y
+BR2_ARM_INSTRUCTIONS_THUMB2=y
+
+# Toolchain (build.sh checks its SHA-256 against family.conf before Buildroot sees it)
+BR2_TOOLCHAIN_EXTERNAL=y
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM=y
+BR2_TOOLCHAIN_EXTERNAL_DOWNLOAD=y
+BR2_TOOLCHAIN_EXTERNAL_URL="https://github.com/openipc/firmware/releases/download/$(OPENIPC_TOOLCHAIN).tgz"
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM_PREFIX="arm-openipc-linux-gnueabihf"
+BR2_TOOLCHAIN_EXTERNAL_HEADERS_4_9=y
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM_GLIBC=y
+# BR2_TOOLCHAIN_EXTERNAL_INET_RPC is not set
+BR2_TOOLCHAIN_EXTERNAL_CXX=y
+
+# Kernel: OpenIPC's sigmastar-infinity6e tree at a pinned commit (family.conf), one config for all three chips
+BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://github.com/openipc/linux/archive/@LINUX_COMMIT@.tar.gz"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/infinity6e-ssc012b.config"
+# USB cameras (UVC) as modules for the picture-in-picture (kernel stays under 2048 KB); pstore/ramoops and the reset
+# reason as modules + 1 MiB of RAM for them in the device tree (the last log survives a reset: S03uhlastboot).
+# The files are in this folder's linux/ (build.sh puts them beside our base package).
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-uvc.fragment $(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-lastboot.fragment $(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-ipv6.fragment"
+BR2_LINUX_KERNEL_PATCH="$(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-ramoops.patch $(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-reboot-state.patch $(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-ms-uart-busy.patch $(BR2_EXTERNAL_GENERAL_PATH)/package/uhyliant-base/linux-uvc-cached-urbs.patch"
+# WireGuard is in the kernel itself only since 5.6
+BR2_PACKAGE_WIREGUARD_LINUX_COMPAT=y
+
+BR2_OPENIPC_SOC_VENDOR="sigmastar"
+BR2_OPENIPC_SOC_FAMILY="infinity6e"
+BR2_PACKAGE_SIGMASTAR_OSDRV_INFINITY6E=y

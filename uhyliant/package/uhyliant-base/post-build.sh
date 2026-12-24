@@ -106,5 +106,7 @@ sed -i -e 's/^NAME=.*/NAME=Uhiles/' \
 	-e"s/^VERSION=.*/VERSION=${UHYLIANT_VERSION:-dev}/" "$T/usr/lib/os-release"
 grep -q '^NAME=Uhiles$' "$T/usr/lib/os-release"
 grep -q '^VERSION=' "$T/usr/lib/os-release" || echo "VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"
+# An image for a camera nobody has checked says so itself (uhyliant/boards/<board>.conf, STATE).
+[ "${UHYLIANT_BOARD_STATE:-supported}" = supported ] || echo "UHYLIANT_BOARD_STATE=$UHYLIANT_BOARD_STATE" >>"$T/usr/lib/os-release"
 # Our version, written last: build.sh takes its presence as «this hook ran to the end».
 echo "UHYLIANT_VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"

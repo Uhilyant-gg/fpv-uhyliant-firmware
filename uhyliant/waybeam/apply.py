@@ -8,8 +8,12 @@ floor (owner, 2026-12-09: «0,5 Мбіт/с» sent 1.0-1.2): 64 kbit/s instead o
 100, and «Захист від втрат» takes its share out of that), see include/uh_venc_floor.h. Every anchor must occur exactly once, else the build stops (the pinned Waybeam moved).
 
     apply.py <waybeam source dir>
+
+A board may go without the zone or camera 2 (UH_WAYBEAM_WITHOUT=zone,camera2, uhyliant/boards/<board>.conf WITHOUT):
+their start is left out, so no memory is taken and the API answers 404, which the station takes as «no such feature».
 """
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -212,9 +216,31 @@ EDITS = [
     ),
 ]
 
+# What starts each part a board may go without: this text is left out of EDITS.
+STARTS = {
+    "zone": "\tuh_zone_start(state->image_width, state->image_height, state->active_precrop.w, state->active_precrop.h,\n"
+    "\t\tstate->venc_channel, &state->stored_fps, state->debug_osd != NULL);\n",
+    "camera2": "\tuh_pip_start();\n",
+}
+
+
+def edits_without(parts):
+    """EDITS with the start of the given parts left out; every other byte stays as it is."""
+    edits = list(EDITS)
+    for part in parts:
+        if part not in STARTS:
+            sys.exit(f"uh_pip: no such part to go without: {part}")
+        places = [i for i, (_, _, new) in enumerate(edits) if STARTS[part] in new]
+        if len(places) != 1:
+            sys.exit(f"uh_pip: the start of {part} found {len(places)} times (need 1)")
+        rel, old, new = edits[places[0]]
+        edits[places[0]] = (rel, old, new.replace(STARTS[part], f"\t/* FPV Uhyliant: this board goes without {part}. */\n"))
+    return edits
+
 
 def main(argv):
     root = Path(argv[1])
+    without = [x for x in os.environ.get("UH_WAYBEAM_WITHOUT", "").split(",") if x]
     for name in (
         "src/uh_rgn.c",
         "include/uh_rgn.h",
@@ -260,7 +286,7 @@ def main(argv):
         "include/uh_rate_core.h",
     ):
         shutil.copyfile(HERE / name, root / name)
-    for rel, old, new in EDITS:
+    for rel, old, new in edits_without(without):
         path = root / rel
         text = path.read_text()
         count = text.count(old)

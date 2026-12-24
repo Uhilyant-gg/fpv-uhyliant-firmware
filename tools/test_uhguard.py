@@ -10,11 +10,15 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-OVERLAY = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rendered  # noqa: E402
+
+OVERLAY = rendered.overlay()
 BIN = OVERLAY / "usr/bin"
 
 os.environ["UH_LIB"] = str(Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/share/uhyliant/uh.sh")

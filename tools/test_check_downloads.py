@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boards  # noqa: E402
 import check_downloads  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,10 +59,11 @@ class CheckDownloads(unittest.TestCase):
         wanted = check_downloads.read_list(ROOT / "downloads.sha256")
         self.assertGreater(len(wanted), 30)
         self.assertFalse([name for name in wanted if "HEAD" in name], "a moving branch is no pinned source")
-        lock = (ROOT / "openipc.lock").read_text(encoding="utf8")
-        toolchain = [v for k, v in wanted.items() if k.startswith("toolchain-external-custom/")]
-        self.assertEqual(len(toolchain), 1)
-        self.assertIn(f"TOOLCHAIN_SHA256={toolchain[0]}", lock)
+        toolchains = {k.split("/")[-1]: v for k, v in wanted.items() if k.startswith("toolchain-external-custom/")}
+        families = [boards.read_conf(p, boards.FAMILY_KEYS) for p in sorted((ROOT / "uhyliant/families").glob("*/family.conf"))]
+        self.assertEqual(toolchains, {f["TOOLCHAIN_URL"].split("/")[-1]: f["TOOLCHAIN_SHA256"] for f in families})
+        for family in families:
+            self.assertIn(f"linux/{family['LINUX_COMMIT']}.tar.gz", wanted)
 
 
 if __name__ == "__main__":

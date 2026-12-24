@@ -34,8 +34,8 @@ PLANNED=$D/planned
 ALIVE=$D/alive
 IMAGE=$D/image
 OS_RELEASE=${UHLB_OS_RELEASE:-/usr/lib/os-release}
-POWER_REG=0x1F000C04 # PMPOR reg 1: bit 0 = the power stayed since it was set
-WDT_REG=0x1F006008   # WDT reg 2: bit 0 = watchdog reset (shown only: not seen set on the SSC30KQ)
+POWER_REG=@POWER_REG@ # PMPOR reg 1: bit 0 = the power stayed since it was set
+WDT_REG=@WDT_REG@   # WDT reg 2: bit 0 = watchdog reset (shown only: not seen set on the SSC30KQ)
 KEEP=$D/lastboot
 PSTORE=${UHLB_PSTORE:-/sys/fs/pstore}
 
