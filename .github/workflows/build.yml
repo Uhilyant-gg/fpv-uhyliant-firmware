@@ -42,8 +42,13 @@ jobs:
           /tmp/test_uh_usbdev
       - name: Camera 2 swapped (card, USB camera, card again; uh_pip.c itself with played devices)
         run: |
-          gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wno-format-truncation -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_swap uhyliant/waybeam/tests/test_uh_pip_swap.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm
-          /tmp/test_uh_pip_swap
+          # 54 scenarios in four parts side by side, each with its own files; a failure of any fails the step
+          pids=
+          for i in 0 1 2 3; do
+            { gcc -DPART=$i -DPARTS=4 -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wno-format-truncation -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_swap$i uhyliant/waybeam/tests/test_uh_pip_swap.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm && /tmp/test_uh_pip_swap$i; } &
+            pids="$pids $!"
+          done
+          for p in $pids; do wait "$p"; done
       - name: Camera 2's picture settings, how much is asked of the device (uh_usbctl.c itself with a played device)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_usbctl uhyliant/waybeam/tests/test_uh_usbctl.c uhyliant/waybeam/src/uh_usbctl_core.c -lpthread
