@@ -973,7 +973,12 @@ look_every() {
 	# → E: the mailbox's pace, by state and never by the number of stations
 	local d
 	E=60
-	[ "${ALIVE:-0}" -gt 0 ] && return 0
+	if [ "${ALIVE:-0}" -gt 0 ]; then
+		# a station is connected: on the ground the mailbox is looked into often (the cloud's «ask who goes now» is
+		# heard in seconds); in a flight, or when it cannot be told, at the calm pace
+		gone_ground && E=10
+		return 0
+	fi
 	clock
 	first "$SINCE"
 	is_num "$L" || L=0
@@ -1108,7 +1113,7 @@ look_ask() {
 }
 
 look_take() {
-	local json had wsent now gone tail bound g n flew
+	local json had wsent now gone tail bound g n flew ask
 	[ -e "$LOOK_ANS" ] || return 0
 	json=$(tr -d '\n\r ' <"$LOOK_ANS" | head -c 32768)
 	had=$(sed -n 's/^have=//p' "$LOOK_ASK" 2>/dev/null)
@@ -1119,9 +1124,10 @@ look_take() {
 	# The answer's own end, in whatever order the cloud writes it: …] ,"bound":true|false ,"gone":[…] }. Taken off the
 	# end one by one, so a letter's text (somebody else's words) is never looked into.
 	tail=${json%\}}
-	bound='' gone=''
-	for n in 1 2; do
+	bound='' gone='' ask=''
+	for n in 1 2 3; do
 		case "$tail" in
+		*',"ask":true') ask=1 tail=${tail%',"ask":true'} ;;
 		*',"bound":true') bound=1 tail=${tail%',"bound":true'} ;;
 		*',"bound":false') bound=0 tail=${tail%',"bound":false'} ;;
 		*',"gone":['*']')
@@ -1145,6 +1151,8 @@ look_take() {
 		echo "${1:-$now} $now ${3:-$now} -1 ${5:-0}" >"$LOOK"
 	else
 		echo "${1:-$now} $now ${3:--100000} ${4:--1} ${5:-0}" >"$LOOK"
+		# a station left the camera's group: the next look says what the camera holds and is told who goes
+		[ "$ask" = 1 ] && look_due
 	fi
 	if [ "$wsent" = 1 ]; then
 		# one use, ten minutes: taken or not, it is spent
@@ -1159,6 +1167,12 @@ look_take() {
 	letters_take "$json"
 	{ [ "$had" = 1 ] && [ "$flew" != 1 ]; } || return 0
 	gone=$(echo "$gone" | tr ',' '\n' | tr -d '"' | grep -E '^[0-9a-f]{10}$')
+	# SSH keys with no station's name (written the way before the tunnels): nobody can tell whose they are, so a
+	# station that left the group may hold one. A camera of a group in the cloud keeps only named ones, as soon as it
+	# has any: every station of the group writes its key with its name at its next preparation. On the ground only.
+	if [ -e "$BOUND" ] && { [ -e "$CLOSED" ] || gone_ground; } && $UHKEYS named >/dev/null 2>&1; then
+		$UHKEYS hangup >/dev/null 2>&1
+	fi
 	if [ -n "$gone" ]; then
 		# armed while the cloud was answering: nothing is done, asked again after landing
 		if [ -e "$CLOSED" ] || gone_ground; then
@@ -1223,6 +1237,7 @@ take_away() {
 		rm -f "$NOTE.$n"
 		grep -qx "owner=$n" "$BOOT_AGENT" 2>/dev/null && rm -f "$BOOT_AGENT"
 	done
+	$UHKEYS named >/dev/null 2>&1 # (see look_take)
 	: >"$RENEW"
 	look_due
 	logger -t uhwg "no longer in the group, taken away: $*"

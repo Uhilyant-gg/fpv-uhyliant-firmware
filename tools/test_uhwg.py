@@ -132,6 +132,7 @@ class Meet:
         # the mailbox (box.js): every look as (id, body); what it answers
         self.looks, self.letters, self.gone, self.words = [], [], set(), set()
         self.force_gone = None  # a faulty cloud: these, whatever the camera said
+        self.ask = False  # a station left the camera's group: «ask now», until a look says what the camera holds
         self.gone_first = False
         self.public = {CAMERA_ID: "198.51.100.20", HUB_ID: "203.0.113.5"}
         meet = self
@@ -173,6 +174,10 @@ class Meet:
                     return self._send(403, {"error": "id"})
                 meet.looks.append((parts[3], body))
                 answer = {"ip": "198.51.100.20", "letters": [x for x in meet.letters if x["from"] in body.get("want", [])]}
+                if "have" in body:
+                    meet.ask = False
+                elif meet.ask:
+                    answer["ask"] = True
                 # the order of the real service (box.js): «bound», then «gone»; gone_first = the other way round.
                 # Who goes as the service decides it (group.js whoGoes): nobody while «fly», and only when somebody
                 # with a tunnel end stays.
@@ -1091,7 +1096,8 @@ class UhwgTest(unittest.TestCase):
         self.assertEqual(len(self.meet.looks), looks + 5)
         self.assertGreaterEqual(len(self.tried(ST1)), len(tried) + 12, "a pass every second")
         self.assertEqual(self.state("endpoint"), "192.0.2.1:51847", "the hub, alive, is left alone")
-        # back: nothing more is tried, and the mailbox goes to its quiet pace (60 s with a station connected)
+        # back: nothing more is tried, and the mailbox goes to its quiet pace (with a station connected: 10 s on the
+        # ground, 60 s in a flight)
         self.station_rx(**{ST1: 5000})
         self.run_uhwg("watch-turn", clock=119)
         tried, looks = len(self.tried(ST1)), len(self.meet.looks)
@@ -1100,7 +1106,7 @@ class UhwgTest(unittest.TestCase):
             self.put("rx", str(t))
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(len(self.tried(ST1)), tried)
-        self.assertLessEqual(len(self.meet.looks), looks + 1)
+        self.assertLessEqual(len(self.meet.looks), looks + 6)
 
     def test_the_camera_takes_away_who_is_no_longer_in_its_group(self):
         """One act: the tunnel, the SSH key, the agent's control slot, the note, the boot agent's file. Never armed."""
@@ -1658,6 +1664,73 @@ class UhwgTest(unittest.TestCase):
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(self.peers_now(), {}, "within seconds of the landing")
         self.assertNotIn("fly", self.said()[-1])
+
+    def test_the_clouds_ask_now_is_answered_within_one_look_on_the_ground(self):
+        """A station is taken out of the group while it is connected: the cloud marks the camera's mailbox, the camera
+        looks into it every 10 s on the ground and asks who goes at once."""
+        self.one_station()
+        self.put("etc/uhyliant/box.bound", "")
+        rx = 1000
+        for t in range(100, 400):
+            rx += 100
+            self.station_rx(**{ST1: rx})
+            self.fc(0, t)
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(set(self.peers_now()), {ST1})
+        looks = len(self.meet.looks)
+        self.assertGreaterEqual(looks, 25, "every 10 s while a station is connected, on the ground")
+        self.meet.gone, self.meet.ask = {N1}, True
+        gone_at = None
+        for t in range(400, 430):
+            rx += 100
+            self.station_rx(**{ST1: rx})
+            self.fc(0, t)
+            self.run_uhwg("watch-turn", clock=t)
+            if gone_at is None and not self.peers_now():
+                gone_at = t
+        self.assertIsNotNone(gone_at)
+        self.assertLessEqual(gone_at - 400, 16, "one look to hear it, the next one to ask")
+        self.assertFalse(self.meet.ask)
+
+    def test_in_flight_the_mailbox_keeps_its_calm_pace_and_ask_now_takes_nobody(self):
+        self.one_station()
+        self.put("etc/uhyliant/box.bound", "")
+        self.meet.gone, self.meet.ask = {N1}, True
+        rx = 1000
+        for t in range(100, 400):
+            rx += 100
+            self.station_rx(**{ST1: rx})
+            self.fc(1, t)
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(set(self.peers_now()), {ST1})
+        self.assertLessEqual(len(self.meet.looks), 12, "every 60 s, and what it holds every 2 min")
+        self.assertTrue(all(b.get("fly") for b in self.said()))
+
+    def test_keys_with_no_name_go_from_a_camera_of_a_cloud_group_once_it_has_named_ones(self):
+        self.one_station()
+        keys = self.root / "etc/uhyliant/station_keys"
+        named = f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAhub uh-{HN}\n"
+        keys.write_text(named + "ssh-ed25519 AAAAold stationkey\nssh-ed25519 AAAAbare\n")
+        # not a cloud group's camera: untouched
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertIn("AAAAold", keys.read_text())
+        # armed: untouched
+        self.put("etc/uhyliant/box.bound", "")
+        self.fc(1, 300)
+        self.run_uhwg("look", clock=300)
+        self.assertIn("AAAAold", keys.read_text())
+        self.fc(0, 500)
+        self.run_uhwg("look", clock=500)
+        self.assertEqual(keys.read_text(), named)
+        self.assertEqual((self.root / "etc/dropbear/authorized_keys").read_text(), named)
+        self.assertEqual(set(self.peers_now()), {ST1}, "nobody was taken away")
+        self.fc(0, 501)
+        self.run_uhwg("watch-turn", clock=501)
+        # only keys with no name: they stay (the camera's last way in), and are still said
+        keys.write_text("ssh-ed25519 AAAAold stationkey\n")
+        self.run_uhwg("look", clock=700)
+        self.assertEqual(keys.read_text(), "ssh-ed25519 AAAAold stationkey\n")
 
     def test_the_cloud_taking_the_camera_is_kept_and_forgotten_with_the_group(self):
         self.one_station()

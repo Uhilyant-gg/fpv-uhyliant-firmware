@@ -2,6 +2,10 @@
 # FPV Uhyliant: the keys that may log in over SSH (no passwords exist on this camera).
 #   uhkeys add "<public key line>"     a station's key (kept in /etc/uhyliant/station_keys)
 #   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment)
+#   uhkeys named                       only the station keys that bear a station's name (« uh-<node>») stay: one
+#                                      with no name was written the older way and nobody can tell whose it is (uhwg,
+#                                      when a station is taken out of the group). Nothing is done when no named key
+#                                      would be left (exit 2): the camera must not lose its last way in. Exit 4: none to drop.
 #   uhkeys hangup                      the SSH sessions that are open now are closed (uhwg, after a station was taken
 #                                      out of the camera's group: dropbear does not say whose session is whose, so
 #                                      every one goes; the listener stays and the others log in again)
@@ -58,6 +62,15 @@ remove)
 	grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
 	apply empty
 	;;
+named)
+	[ -f "$STATION" ] || exit 2
+	NAMED=' uh-[0-9a-f]{10}( |$)'
+	grep -E "$LINE" "$STATION" | grep -qE "$NAMED" || exit 2
+	grep -E "$LINE" "$STATION" | grep -qvE "$NAMED" || exit 4 # every key bears a name already
+	grep -E "$LINE" "$STATION" | grep -E "$NAMED" | keep "$STATION" 600 || { failed station_keys; exit 1; }
+	logger -t uhkeys "the keys with no station's name are gone"
+	apply
+	;;
 hangup)
 	main=$(cat "$R/var/run/dropbear.pid" 2>/dev/null)
 	[ -n "$main" ] || exit 0 # which one is the listener is not known: nobody is touched
@@ -68,5 +81,5 @@ hangup)
 	;;
 list) cat "$AUTH" 2>/dev/null ;;
 apply) apply ;;
-*) echo "usage: uhkeys add|remove|hangup|list|apply" >&2; exit 1 ;;
+*) echo "usage: uhkeys add|remove|named|hangup|list|apply" >&2; exit 1 ;;
 esac
