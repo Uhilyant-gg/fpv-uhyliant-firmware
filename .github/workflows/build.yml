@@ -44,6 +44,10 @@ jobs:
         run: |
           gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wno-format-truncation -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_swap uhyliant/waybeam/tests/test_uh_pip_swap.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm
           /tmp/test_uh_pip_swap
+      - name: Camera 2's picture settings, how much is asked of the device (uh_usbctl.c itself with a played device)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_usbctl uhyliant/waybeam/tests/test_uh_usbctl.c uhyliant/waybeam/src/uh_usbctl_core.c -lpthread
+          /tmp/test_uh_usbctl
       - name: A started USB device kept started (uhuvchold and the video service's side, two real processes)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all '-DUH_USBKEEP_SOCK="/tmp/uhuvchold-test.sock"' -Iuhyliant/waybeam/include -o /tmp/test_uh_usbkeep uhyliant/waybeam/tests/test_uh_usbkeep.c
