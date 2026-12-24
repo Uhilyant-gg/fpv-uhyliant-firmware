@@ -67,7 +67,7 @@ static void test_query(void)
 static void test_settings_file(void)
 {
 	const char *path = "/tmp/uhpip-test.conf";
-	UhPipSettings a = {1, UH_USB_PRESET_STEP, "0bda:5830", 1, 5, 1, 300, 1229, 1946}, b;
+	UhPipSettings a = {1, UH_USB_PRESET_STEP, "0bda:5830", 1, 5, 1, 300, 1229, 1946, 0}, b;
 	char line[64];
 	CHECK(uh_pip_settings_save(path, &a) == 0);
 	/* only preset, «Авто»'s limits and dev are written */

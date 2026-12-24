@@ -25,9 +25,9 @@ typedef struct {
 	              * read, encoded or sent; the device and every setting stay. Not saved: 0 at start */
 	uint32_t amin, amax; /* «Авто»'s bitrate limits from the station, kbit/s (owner 2026-12-17: «Авто 1» / «Авто 2»);
 	                      * amax 0 = the firmware's own tuning; saved */
+	uint32_t kbps;       /* UH_USB_PRESET_STEP's bitrate, kbit/s (the station's step, editable there); saved */
 	uint32_t cap;        /* the agent's share of the channel for «Авто», kbit/s (0 = none): under the station's limits,
 	                      * never written into them; gone UH_PIP_CAP_US after the agent's last word. Not saved */
-	uint32_t kbps;       /* UH_USB_PRESET_STEP's bitrate, kbit/s (the station's step, editable there); saved */
 } UhPipSettings;
 
 typedef struct {
