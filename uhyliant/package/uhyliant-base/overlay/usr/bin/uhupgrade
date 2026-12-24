@@ -564,6 +564,18 @@ restart() { # restart WHY
 	reboot
 }
 
+# The USB bus goes quiet as before any other restart of the running image (its own S60uhuvc): `reboot -f` runs no stop
+# scripts, and a USB camera left in the middle may not wake after the start. At most 5 s, whatever the bus does.
+usb_quiet() {
+	[ -f "$ETC/init.d/S60uhuvc" ] || return 0
+	sh "$ETC/init.d/S60uhuvc" stop >/dev/null 2>&1 &
+	q_pid=$!
+	for q_i in 1 2 3 4 5; do
+		$SLEEP 1
+		kill -0 $q_pid 2>/dev/null || break
+	done
+}
+
 # ---------------------------------------------------------------- an update of a camera with two copies
 
 # set_good a|b TEXT
@@ -731,6 +743,7 @@ migrate_go() {
 	fi
 	hold_while_armed
 	sync
+	usb_quiet
 	reboot -f
 	$SLEEP 60
 }
@@ -778,8 +791,10 @@ leave() {
 	env_ok "$WORK/env.now" || die env "the loader's settings cannot be read; nothing was written"
 	l_was=$(env_get "$WORK/env.now" uh_was)
 	[ -n "$l_was" ] || die env "the loader's first settings are not known; nothing was written"
-	# uh_was stays: the next start's guard sees by it that one copy is meant.
-	{ env_lines "$WORK/env.now" | not_ours && echo "uh_was=$l_was" && echo "bootcmd=$l_was"; } | env_make "$WORK/env.new" ||
+	# uh_was stays: the next start's guard sees by it that one copy is meant. The loader reads «kernsize» bytes of the
+	# kernel: a size written for a smaller one (the programmer's) would cut this one short.
+	l_size=$(printf '0x%x' $KERNEL_SIZE)
+	{ env_lines "$WORK/env.now" | not_ours | sed "s/^kernsize=.*/kernsize=$l_size/" && echo "uh_was=$l_was" && echo "bootcmd=$l_was"; } | env_make "$WORK/env.new" ||
 		die env "the loader's old settings cannot be made; nothing was written"
 	blob_make "$(settings_mount)" "$WORK/blob" || die settings "the settings cannot be copied; nothing was written"
 	ones $BLOCK >"$WORK/blank"

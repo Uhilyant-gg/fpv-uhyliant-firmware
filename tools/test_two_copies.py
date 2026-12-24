@@ -322,6 +322,24 @@ class TwoCopies(unittest.TestCase):
         self.assertEqual(camera.status()["layout"], "one")
         self.assertEqual(camera.settings().get("etc/uhyliant/wg.key"), KEPT["etc/uhyliant/wg.key"])
 
+    def test_a_kernel_size_written_for_a_smaller_kernel_does_not_cut_the_next_one(self):
+        """The programmer wrote «kernsize» for the kernel of that day; two copies do not need it, one copy again does."""
+        small = Image.make("2.1.47", knows=False, kernel=1_990_000)
+        self.bench.images.append(small)
+        self.addCleanup(self.bench.images.remove, small)
+        camera = self.bench.camera()
+        self.addCleanup(shutil.rmtree, camera.where, True)
+        camera.one_copy(small, dict(KEPT, **{KEYS: "ssh-ed25519 the station\n"}), dict(STOCK_ENV, kernsize="0x1f0000"))
+        self.assertEqual(camera.run_up(), ["up:2.1.47"])
+        for package, runs in (("2.1.49", "2.1.47"), ("2.1.49", "2.1.49"), ("2.1.50", "2.1.50")):
+            camera.tool("install", self.packages[package])
+            self.assertEqual(camera.run_up(), [f"up:{runs}"], camera.said)
+        camera.tool("leave")
+        self.assertIn("done=one-copy", camera.said)
+        self.assertEqual(camera.run_up(), ["up:2.1.50"])
+        self.assertEqual(read_env(camera.read(ENV, BLOCK))["kernsize"], "0x200000")
+        self.assertEqual(camera.settings()["etc/uhyliant/wg.key"], KEPT["etc/uhyliant/wg.key"])
+
     def test_one_copy_with_an_old_record_of_two_takes_its_settings(self):
         """The same camera one start later, or a change to two copies cut while uh_copy was written."""
         camera = self.camera(self.two)
@@ -352,6 +370,18 @@ class TwoCopies(unittest.TestCase):
         self.assertTrue(all(at >= B_KERNEL for at, _ in camera.operations()), "the running copy is not touched")
         self.assertEqual(camera.run_up(), ["up:2.1.49"])
         self.assertEqual(camera.settings()["etc/uhyliant/wg.key"], KEPT["etc/uhyliant/wg.key"])
+
+    def test_the_usb_bus_goes_quiet_before_the_change_restarts_the_camera(self):
+        """`reboot -f` runs no stop scripts; a bus that never answers holds nothing up."""
+        for name, script in (("quiet", 'echo "usb $1" >>"$UHC/events"\n'), ("stuck", "exec /bin/sleep 20\n")):
+            with self.subTest(name):
+                camera = self.camera(self.asked)
+                scripts = camera.root / "etc/init.d"
+                scripts.mkdir()
+                (scripts / "S60uhuvc").write_text(script)
+                camera.tool("install", self.packages["2.1.49"])
+                self.assertIn("done=reboot", camera.said)
+                self.assertEqual(camera.events(), ["usb", "stop", "reboot"] if name == "quiet" else ["reboot"])
 
     def test_after_a_change_to_two_copies_that_failed_the_old_firmware_updates_again(self):
         """2.1.48 comes back after three starts nobody confirmed; the next «Оновити» works without another question."""
