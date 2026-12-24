@@ -113,7 +113,7 @@ jobs:
       - name: USB camera MJPG core on ARM with NEON (the same bytes as the plain C, under qemu)
         run: |
           A="-std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include"
-          P="-Duh_mjpeg_new=plain_new -Duh_mjpeg_free=plain_free -Duh_mjpeg_decode=plain_decode -Duh_mjpeg_gov_start=plain_gov_start -Duh_mjpeg_gov_look=plain_gov_look -Duh_mjpeg_even_fps=plain_even_fps"
+          P="-Duh_mjpeg_new=plain_new -Duh_mjpeg_free=plain_free -Duh_mjpeg_decode=plain_decode -Duh_mjpeg_gov_start=plain_gov_start -Duh_mjpeg_gov_look=plain_gov_look -Duh_mjpeg_even_fps=plain_even_fps -Duh_heat_level=plain_heat_level -Duh_heat_raw_fps=plain_heat_raw_fps"
           arm-linux-gnueabihf-gcc $A -DUH_MJPEG_PLAIN_C $P -c -o /tmp/mjpeg_plain.o uhyliant/waybeam/src/uh_mjpeg_core.c
           arm-linux-gnueabihf-gcc $A -DUH_MJPEG_TWIN -o /tmp/test_uh_mjpeg_core_arm uhyliant/waybeam/tests/test_uh_mjpeg_core.c uhyliant/waybeam/src/uh_mjpeg_core.c /tmp/mjpeg_plain.o -lm
           arm-linux-gnueabihf-gcc $A -S -o - uhyliant/waybeam/src/uh_mjpeg_core.c | grep -q 'vqdmulh' || { echo 'NEON transform not built'; exit 1; }
