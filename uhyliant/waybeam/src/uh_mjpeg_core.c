@@ -893,7 +893,7 @@ void uh_mjpeg_gov_start(UhMjpegGov *g)
 	g->wait = UH_MJPEG_UP_FIRST_S;
 }
 
-static int heat_level(int was, int temp)
+int uh_heat_level(int was, int temp)
 {
 	static const int AT[4] = {0, UH_MJPEG_WARM_C, UH_MJPEG_HOT_C, UH_MJPEG_STOP_C};
 	if (temp <= 0)
@@ -905,12 +905,23 @@ static int heat_level(int was, int temp)
 	return was;
 }
 
+uint32_t uh_heat_raw_fps(int level, uint32_t want)
+{
+	if (level >= 3)
+		return 0;
+	return level == 2 && want > UH_MJPEG_HOT_FPS ? UH_MJPEG_HOT_FPS : want;
+}
+
 /* Steady by design (bench 2.1.49: 747 changes of rate and bitrate in 43 min, the picture jerked; the camera's own
  * service programs load the core in bursts every second). The rest of the core is taken smoothed over some seconds;
  * the rate moves only by a real step (UH_MJPEG_BAND_*), down after the lower level held UH_MJPEG_DOWN_S looks, up
  * after the higher one held UH_MJPEG_UP_S. At once, as before: a core that is full (two looks), the heat's levels,
- * a preset or link that wants fewer, a pause. The decoding thread is niced: the main video has the core first in
- * every one of these seconds anyway. */
+ * a preset or link that wants fewer. The decoding thread is niced: the main video has the core first in every one of
+ * these seconds anyway, so UH_MJPEG_FPS_MIN pictures go on whatever the load is.
+ *
+ * Judged by now, not by a minute ago (owner 2026-12-24; bench 2.1.50): once the load it fell for is gone
+ * (UH_MJPEG_GONE % less: the start, a link that came back), nothing of it is remembered and the way up is quick. The
+ * way up is careful only while the others' load stays as it was, so that our own pictures would fill the core again. */
 static uint32_t band_down(uint32_t fps)
 {
 	return fps / 8 > UH_MJPEG_BAND_MIN ? fps / 8 : UH_MJPEG_BAND_MIN;
@@ -921,12 +932,24 @@ static uint32_t band_up(uint32_t fps)
 	return fps < 12 ? 3 : fps / 4;
 }
 
+/* The busiest of the last seconds. */
+static double busiest(const UhMjpegGov *g)
+{
+	int n = g->wait > UH_MJPEG_UP_FIRST_S ? UH_MJPEG_PEAK_S : UH_MJPEG_PEAK_FIRST_S;
+	double most = 0;
+	for (int i = 0; i < n && i < g->late_n; i++) {
+		double v = g->late[(g->late_at + UH_MJPEG_PEAK_S - 1 - i) % UH_MJPEG_PEAK_S];
+		most = v > most ? v : most;
+	}
+	return most;
+}
+
 static void gov_step(UhMjpegGov *g, const UhMjpegLook *l)
 {
 	static const uint32_t HEAT_FPS[4] = {1000, UH_MJPEG_WARM_FPS, UH_MJPEG_HOT_FPS, 0};
 	double carry = 1000, up = 1000;
-	uint32_t cap, target, room;
-	int by_heat, full_now = 0;
+	uint32_t cap, least, target, room, step;
+	int full_now = 0;
 
 	if (l->tried) {
 		double ms = (double)l->cpu_ms / l->tried;
@@ -936,33 +959,44 @@ static void gov_step(UhMjpegGov *g, const UhMjpegLook *l)
 		double now = l->busy - 100.0 * l->cpu_ms / l->ms;
 		if (now < 0)
 			now = 0;
-		/* a core full for two looks counts as it is; anything else is one of the last seconds, an eighth of the sum */
+		/* a core full for two looks counts as it is; anything else is one of the last seconds, an eighth of the sum
+		 * (a quarter on the quick way up) */
 		full_now = l->busy >= 97 && g->full;
-		g->others = g->others < 0 || full_now ? now : g->others + (now - g->others) / 8;
-		/* …and its busiest second, forgotten slowly: the way up stops where such a second would fill the core */
-		g->peak = now > g->peak - UH_MJPEG_PEAK_FADE ? now : g->peak - UH_MJPEG_PEAK_FADE;
+		g->others = g->others < 0 || full_now ? now
+			: g->others + (now - g->others) / (now < g->others && g->wait == UH_MJPEG_UP_FIRST_S ? 4 : 8);
+		g->late[g->late_at] = (float)now;
+		g->late_at = (g->late_at + 1) % UH_MJPEG_PEAK_S;
+		if (g->late_n < UH_MJPEG_PEAK_S)
+			g->late_n++;
+		g->peak = busiest(g); /* the way up stops where such a second would fill the core */
 		g->full = l->busy >= 97;
+		if (g->wait > UH_MJPEG_UP_FIRST_S && g->others <= g->fell - UH_MJPEG_GONE) {
+			g->wait = UH_MJPEG_UP_FIRST_S; /* the load we fell for is gone: it was somebody else's */
+			g->top = 0;
+			g->peak = busiest(g);
+		}
 	}
 	if (g->ms > 0 && g->others >= 0) {
 		carry = (UH_MJPEG_BUSY_MAX - g->others) * 10.0 / g->ms;
 		up = (UH_MJPEG_PEAK_MAX - g->peak) * 10.0 / g->ms;
 	}
-	g->heat = heat_level(g->heat, l->temp);
-	by_heat = HEAT_FPS[g->heat] < l->want;
-	cap = by_heat ? HEAT_FPS[g->heat] : l->want;
+	g->heat = uh_heat_level(g->heat, l->temp);
+	cap = HEAT_FPS[g->heat] < l->want ? HEAT_FPS[g->heat] : l->want;
+	least = cap < UH_MJPEG_FPS_MIN ? cap : UH_MJPEG_FPS_MIN;
 	target = carry <= 0 ? 0 : (carry < cap ? (uint32_t)carry : cap);
-	g->over = target < UH_MJPEG_FPS_MIN && target < l->want ? g->over + 1 : 0;
-	if (g->over) /* the least while it may pass, then a pause; the heat's pause at once; out of a pause only with room */
-		target = g->over > UH_MJPEG_OVER_S || !cap || !g->fps ? 0 : (cap < UH_MJPEG_FPS_MIN ? cap : UH_MJPEG_FPS_MIN);
+	if (target < least)
+		target = least; /* never none for the processor's sake */
 	g->why = target >= l->want ? UH_MJPEG_FREE : (target < cap ? UH_MJPEG_CPU : UH_MJPEG_HEAT);
 	if (g->fps > cap) { /* the heat, the preset or the link want fewer: at once */
+		if (g->fps > l->want && l->want <= HEAT_FPS[g->heat] && !g->kept)
+			g->kept = g->fps; /* (not the processor's doing: it could carry this) */
 		g->fps = cap;
 		g->good = g->low = 0;
 	}
 	if (target < g->fps) {
 		g->good = 0;
-		/* at once: a full core, a pause, the least before a pause. Else only a real step that held */
-		if (!full_now && target && !g->over) {
+		/* at once: a full core. Else only a real step that held */
+		if (!full_now) {
 			if (g->fps - target < band_down(g->fps)) {
 				g->low = 0;
 				return;
@@ -971,11 +1005,13 @@ static void gov_step(UhMjpegGov *g, const UhMjpegLook *l)
 				return;
 		}
 		g->low = 0;
-		g->wait = UH_MJPEG_UP_S; /* it was too much: the way up is slow from now on */
+		g->wait = UH_MJPEG_UP_S; /* it was too much: the way up is slow while the others' load stays like this */
+		g->fell = g->others;
 		if (full_now && g->fps > UH_MJPEG_FPS_MIN) { /* …and ends under the rate that filled the core, for a while */
 			g->top = g->fps - band_up(g->fps);
 			g->top_age = 0;
 		}
+		g->kept = 0;
 		g->fps = target;
 		return;
 	}
@@ -989,26 +1025,37 @@ static void gov_step(UhMjpegGov *g, const UhMjpegLook *l)
 	}
 	if (g->top && room > g->top && g->top < cap)
 		room = g->top > g->fps ? g->top : g->fps;
+	if (g->kept && l->want > g->fps) { /* the link or the preset wants more again */
+		uint32_t back = g->kept < room ? g->kept : room;
+		if (l->want >= g->kept)
+			g->kept = 0;
+		if (back > g->fps) {
+			g->fps = back;
+			g->good = 0;
+			return;
+		}
+	}
+	if (g->fps < least) { /* the overheated chip has cooled down */
+		g->fps = least;
+		g->good = 0;
+		return;
+	}
 	if (room <= g->fps) {
 		g->good = 0;
 		return;
 	}
 	target = room;
-	if (!g->fps && target < UH_MJPEG_FPS_MIN + 3 && target < cap) {
-		g->good = 0; /* out of a pause only with some room to spare */
-		return;
-	}
-	if (g->fps && target < cap && target - g->fps < band_up(g->fps)) {
+	if (target < cap && target - g->fps < band_up(g->fps)) {
 		g->good = 0; /* not a step's worth of room */
 		return;
 	}
-	if (++g->good < (g->fps ? g->wait : UH_MJPEG_BACK_S))
+	if (++g->good < g->wait)
 		return;
 	g->good = 0;
-	cap = g->fps + band_up(g->fps);
-	g->fps = target < cap ? target : cap;
-	if (g->fps < UH_MJPEG_FPS_MIN && target >= UH_MJPEG_FPS_MIN)
-		g->fps = UH_MJPEG_FPS_MIN;
+	step = band_up(g->fps);
+	if (g->wait == UH_MJPEG_UP_FIRST_S && step < g->fps)
+		step = g->fps;
+	g->fps = target < g->fps + step ? target : g->fps + step;
 }
 
 void uh_mjpeg_gov_look(UhMjpegGov *g, const UhMjpegLook *l)

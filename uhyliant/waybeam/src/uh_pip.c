@@ -12,6 +12,9 @@
  * (nice) and only as often as the core has room for (uh_mjpeg_gov): a picture nobody wants is not decoded, a broken
  * one never reaches the encoder.
  *
+ * A busy processor and a weak link slow camera 2 down, to 5 pictures a second at the least, and never stop it (owner
+ * 2026-12-24: «замість паузи сповільнити»). The one stop left is an overheated chip (UH_MJPEG_STOP_C), for any device.
+ *
  * Devices are swapped while the camera runs (owner 2026-12-22: a capture card, then a USB camera, then the card again,
  * «оприділяти автоматично»): the one pulled out is let go at once with everything known of it, the next one is found
  * within UH_PIP_SCAN_MS and starts from nothing. A device that is there and gives no picture (still starting, or stuck)
@@ -75,6 +78,9 @@
 #ifndef UH_PIP_CONF /* (the host test keeps its own) */
 #define UH_PIP_CONF "/etc/uhpip.conf"
 #endif
+#ifndef UH_PIP_RUN
+#define UH_PIP_RUN "/tmp/uhpip.run" /* the station's unsaved wishes, for this service's own restart (uh_pip_run_load) */
+#endif
 #ifndef UH_PIP_USB_STATE
 #define UH_PIP_USB_STATE "/tmp/uhusb" /* uhusb: a device is plugged in and the kernel cannot reach it */
 #endif
@@ -87,6 +93,7 @@
 #define UH_PIP_REFUSED_TIMES 8 /* a format not taken is asked for again every UH_PIP_SCAN_MS this many times… */
 #define UH_PIP_REFUSED_US 10000000u /* …and then only this often: it is not starting, it does not answer */
 #define UH_PIP_STREAM_RETRY_US 30000000u /* the own stream's encoder could not start: tried again after this */
+#define UH_PIP_OUTPUT_US 500000u /* …but only this long when the main video has not opened its output yet */
 #define UH_PIP_IDLE_LOOK_US 1000000u /* nobody watches: one picture of the started device is let through this often */
 #define UH_PIP_GIVEN_UP_US 60000000ull /* uhusb gave up on a device: it is asked this seldom (no CPU spent on it) */
 #define UH_PIP_DEAD_TIMES 3 /* answers that are no answers (-71 and the like, or none) in a row: told to uhusb… */
@@ -138,6 +145,7 @@ typedef struct {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static UhPipStatus g_st;        /* settings + status, under g_lock */
 static int g_loaded;
+static uint32_t g_run_taken;    /* the uptime at which UH_PIP_RUN was taken, s (0 = it was not) */
 static int g_routes;
 static pthread_t g_worker;
 static int g_worker_started;
@@ -303,7 +311,7 @@ static void mjpg_look(Mjpg *m, uint64_t now, uint32_t want)
 	if ((m->gov.fps == 0) != m->told_paused) {
 		m->told_paused = m->gov.fps == 0;
 		fprintf(stderr, "[uh_pip] MJPG %s: %.1f ms a picture, the rest of the core %.0f %%, chip %d C\n",
-			m->told_paused ? "paused for the main video" : "again", m->gov.ms, m->gov.others, l.temp);
+			m->told_paused ? "stopped, the chip is overheated" : "again", m->gov.ms, m->gov.others, l.temp);
 	}
 	pthread_mutex_lock(&g_lock);
 	g_st.mjpg.fps = m->gov.fps;
@@ -1253,6 +1261,8 @@ static void *worker(void *arg)
 	uint64_t refused_at = 0;     /* a format not taken is asked for again then */
 	int stuck = 0;               /* no device, and one that does not answer the kernel (usb_stuck) */
 	int kept_asked = 0;          /* uhuvchold was asked for the stream the last video service left */
+	int heat = 0;                /* the chip's heat level for a device with a raw picture (uh_heat_level)… */
+	uint64_t heat_at = 0;        /* …looked at then */
 	uint64_t given_up = 0;       /* uhusb gave up on the device (usb_stuck 2): not asked again before then */
 	(void)arg;
 	memset(&mj, 0, sizeof(mj));
@@ -1342,14 +1352,18 @@ static void *worker(void *arg)
 
 		/* the own stream's quality: the station's preset, the agent's link level, the device's own size */
 		UhUsbStream q;
+		const char *slow;
 		uint32_t src_h = u.image_h ? u.image_h : u.h;
 		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP */
 		int mjpg = u.fourcc == V4L2_PIX_FMT_MJPEG;
 		if (mjpg) { /* the decoder itself gives the whole picture or half of it; too big ones always half */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.half ? u.w / 2 : u.w,
 				u.half ? src_h / 2 : src_h, u.fps, !u.half, &q);
+			slow = set.level == 0 ? "link" : "";
 			if (mj.dec) {
 				mjpg_look(&mj, now, q.fps);
+				if (mj.gov.why != UH_MJPEG_FREE)
+					slow = mj.gov.why == UH_MJPEG_HEAT ? "heat" : "cpu";
 				if (!mj.gov.fps)
 					q.paused = 1;
 				else if (mj.gov.fps < q.fps)
@@ -1360,8 +1374,22 @@ static void *worker(void *arg)
 				mjpg_stop(&mj); /* another device, with a raw picture: as ever */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.w, src_h, u.fps,
 				!raw_only && uh_thermal_can_scale(), &q);
+			slow = set.level == 0 ? "link" : "";
+			if (now - heat_at >= 1000000u) {
+				heat_at = now;
+				heat = uh_heat_level(heat, chip_temp());
+			}
+			uint32_t may = uh_heat_raw_fps(heat, q.fps);
+			if (may < q.fps) {
+				slow = "heat";
+				q.paused = !may;
+				q.fps = may ? may : q.fps;
+			}
 		}
 		uh_thermal_set_port_delta(set.pdelta);
+		pthread_mutex_lock(&g_lock);
+		g_st.slow = slow;
+		pthread_mutex_unlock(&g_lock);
 		/* only as its own stream, only while the station asks for it; held (the station is not flying): nothing
 		 * read, encoded or sent, the device stays chosen */
 		want = set.stream && !set.hold && u.fd >= 0 && u.fourcc;
@@ -1395,11 +1423,15 @@ static void *worker(void *arg)
 			char e[24] = "";
 			uh_thermal_quality(q.kbps, q.fps, q.paused);
 			if (uh_thermal_open(mjpg ? 0 : u.w, src_h, q.w, q.h, u.fps ? u.fps : 25, e, sizeof(e)) != 0) {
-				/* not composed instead (removed): the station shows «не надсилає» with this reason */
-				fprintf(stderr, "[uh_pip] own stream not possible (%s): nothing sent, tried again in %u s\n",
-					e, UH_PIP_STREAM_RETRY_US / 1000000u);
-				set_stream_error(e[0] ? e : "encoder");
-				stream_retry = now + UH_PIP_STREAM_RETRY_US;
+				if (!strcmp(e, "no-output")) { /* camera 2 was quicker than the main video: it waits for it */
+					stream_retry = now + UH_PIP_OUTPUT_US;
+				} else {
+					/* not composed instead (removed): the station shows «не надсилає» with this reason */
+					fprintf(stderr, "[uh_pip] own stream not possible (%s): nothing sent, tried again in %u s\n",
+						e, UH_PIP_STREAM_RETRY_US / 1000000u);
+					set_stream_error(e[0] ? e : "encoder");
+					stream_retry = now + UH_PIP_STREAM_RETRY_US;
+				}
 			} else {
 				enc_w = q.w;
 				enc_h = q.h;
@@ -1594,6 +1626,8 @@ static int handle_pip(int fd, const HttpRequest *req, void *ctx)
 	changed = uh_pip_apply_query(req->query, &g_st.set, err, sizeof(err));
 	if (changed == 1 && uh_pip_settings_save(UH_PIP_CONF, &g_st.set) != 0)
 		fprintf(stderr, "[uh_pip] could not save %s\n", UH_PIP_CONF);
+	if (changed > 0)
+		(void)uh_pip_run_save(UH_PIP_RUN, &g_st.set, g_run_taken);
 	if (changed >= 0 && uh_pip_status_json(json, sizeof(json), &g_st) < 0)
 		snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"status\"}");
 	pthread_mutex_unlock(&g_lock);
@@ -1611,6 +1645,12 @@ void uh_pip_start(void)
 	if (!g_loaded) {
 		uh_pip_defaults(&g_st.set);
 		(void)uh_pip_settings_load(UH_PIP_CONF, &g_st.set);
+		uint32_t up = (uint32_t)(now_us() / 1000000u);
+		if (uh_pip_run_load(UH_PIP_RUN, &g_st.set, up)) {
+			g_run_taken = up ? up : 1;
+			(void)uh_pip_run_save(UH_PIP_RUN, &g_st.set, g_run_taken);
+			fprintf(stderr, "[uh_pip] the video service started again: camera 2 goes on as the station asked before\n");
+		}
 		g_loaded = 1;
 	}
 	pthread_mutex_unlock(&g_lock);

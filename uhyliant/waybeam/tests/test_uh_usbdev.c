@@ -336,13 +336,19 @@ static void test_auto_yields_first(void)
 	/* a thermal core's 9 frames stay 9; no scaler: the frames still stay (owner: smooth over sharp) */
 	uh_usb_stream_params(UH_USB_PRESET_AUTO, 1, 720, 576, 25, 0, &s);
 	assert(s.fps == 25 && s.w == 720);
-	uh_usb_stream_params(UH_USB_PRESET_AUTO, 0, 720, 576, 25, 1, &s); /* then a pause */
-	assert(s.paused);
-	/* a preset chosen by hand stays, paused only on a very bad link */
+	uh_usb_stream_params(UH_USB_PRESET_AUTO, 0, 720, 576, 25, 1, &s); /* then the crawl, never a pause (owner 2026-12-24) */
+	assert(!s.paused && s.fps == UH_USB_CRAWL_FPS && s.kbps == UH_USB_CRAWL_KBPS && s.w == 352 && s.h == 288);
+	uh_usb_stream_params(UH_USB_PRESET_AUTO, 0, 256, 192, 3, 1, &s); /* a device slower than that: its own */
+	assert(!s.paused && s.fps == 3 && s.w == 256);
+	/* a preset chosen by hand stays, slowed only on a very bad link: its picture's size too (no new encoder) */
 	uh_usb_stream_params(UH_USB_PRESET_MAX, 1, 720, 576, 25, 1, &s);
 	assert(!s.paused && s.kbps == 1000);
 	uh_usb_stream_params(UH_USB_PRESET_MAX, 0, 720, 576, 25, 1, &s);
-	assert(s.paused);
+	assert(!s.paused && s.fps == 5 && s.kbps == 64 && s.w == 720);
+	/* whole pictures: as the encoder makes them at its rate, by time when few come */
+	assert(!uh_usb_key_due(25, 25, 9000000) && !uh_usb_key_due(25, 13, 9000000) && !uh_usb_key_due(9, 5, 9000000));
+	assert(!uh_usb_key_due(25, 5, 1900000) && uh_usb_key_due(25, 5, 2000000) && uh_usb_key_due(25, 8, 2100000));
+	assert(!uh_usb_key_due(25, 0, 9000000));
 }
 
 static uint32_t step_of(const char *name)
@@ -380,11 +386,11 @@ static void test_steps(void)
 	/* a 256x192 thermal core at 9 frames: never halved, its own 9 */
 	step("k100", 3, 256, 192, 9, &s);
 	assert(s.kbps == 100 && s.fps == 9 && s.w == 256 && s.h == 192);
-	/* by hand: the link level pauses it only at 0 */
+	/* by hand: the link level slows it only at 0 */
 	step("k1946", 1, 720, 576, 25, &s);
 	assert(!s.paused && s.kbps == 1946);
 	step("k1946", 0, 720, 576, 25, &s);
-	assert(s.paused);
+	assert(!s.paused && s.fps == 5 && s.kbps == 64 && s.w == 720 && s.h == 576);
 	/* a step with no bitrate: 1 Mbit/s */
 	uh_usb_stream_params(UH_USB_PRESET_STEP, 3, 720, 576, 25, 1, &s);
 	assert(s.kbps == UH_USB_STEP_KBPS_DEFAULT);
@@ -401,7 +407,7 @@ static void test_auto_limits(void)
 	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 1, 100, 1229, 720, 576, 25, 1, &s);
 	assert(s.kbps == 307 && s.w == 352 && s.h == 288 && s.fps == 25);
 	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 0, 100, 1229, 720, 576, 25, 1, &s);
-	assert(s.paused);
+	assert(!s.paused && s.fps == 5 && s.kbps == 64 && s.w == 352 && s.h == 288); /* the size of the step above */
 	/* never under the lowest; under 0,2 at most 15 frames */
 	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 1, 600, 1229, 720, 576, 25, 1, &s);
 	assert(s.kbps == 600);

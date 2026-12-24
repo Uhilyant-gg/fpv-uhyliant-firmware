@@ -96,6 +96,35 @@ static void test_settings_file(void)
 		CHECK(b.stream == 0 && b.hold == 0);
 	}
 	remove(path);
+	/* the station's unsaved wishes over the video service's own restart */
+	uh_pip_defaults(&b);
+	CHECK(uh_pip_run_load(path, &b, 500) == 0 && b.stream == 0);
+	{
+		UhPipSettings w;
+		uh_pip_defaults(&w);
+		w.stream = 1;
+		w.pdelta = -3;
+		w.level = 0;
+		CHECK(uh_pip_run_save(path, &w, 0) == 0);
+		b.preset = UH_USB_PRESET_MAX; /* the saved settings are not touched */
+		CHECK(uh_pip_run_load(path, &b, 20) == 1 && b.stream == 1 && b.pdelta == -3 && b.level == 0 && b.hold == 0 &&
+		      b.preset == UH_USB_PRESET_MAX);
+		CHECK(uh_pip_run_save(path, &w, 500) == 0); /* taken at 500 s: a service that dies again waits for the station */
+		uh_pip_defaults(&b);
+		CHECK(uh_pip_run_load(path, &b, 530) == 0 && b.stream == 0 && b.pdelta == 1);
+		CHECK(uh_pip_run_load(path, &b, 500 + UH_PIP_RUN_S) == 1 && b.stream == 1);
+		w.stream = 0;
+		CHECK(uh_pip_run_save(path, &w, 0) == 0 && uh_pip_run_load(path, &b, 900) == 0);
+	}
+	{ /* a torn or strange file: nothing but what is known, never a crash */
+		FILE *f = fopen(path, "w");
+		fputs("taken=x\nstream=1\npdelta=0\nlevel=9\npreset=max\nho", f);
+		fclose(f);
+		uh_pip_defaults(&b);
+		CHECK(uh_pip_run_load(path, &b, 500) == 1 && b.stream == 1 && b.pdelta == 1 && b.level == UH_USB_LEVEL_TOP &&
+		      b.preset == UH_USB_PRESET_AUTO);
+	}
+	remove(path);
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == -1 && b.preset == UH_USB_PRESET_AUTO);
 }
@@ -169,7 +198,7 @@ static void test_status_json(void)
 		"\"amin\":0,\"amax\":0,\"dev\":\"ffff:ffff\",\"level\":3,\"hold\":false") != NULL);
 	st.set.hold = 1;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400 && strstr(buf, "\"hold\":true"));
-	CHECK(buf[strlen(buf) - 1] == '}' && buf[strlen(buf) - 2] == ']');
+	CHECK(strlen(buf) > 14 && !strcmp(buf + strlen(buf) - 12, "],\"slow\":\"\"}"));
 	/* MJPG: what the CPU gives it and what the devices offer come after, never past the bridge's limit */
 	st.mjpg = (UhPipMjpg){.on = 1, .half = 1, .fps = 25, .ms = 999.9, .bad = 4000000000u, .why = "heat"};
 	for (int i = 0; i < UH_PIP_DEVS; i++)
@@ -178,11 +207,12 @@ static void test_status_json(void)
 	CHECK(buf[strlen(buf) - 1] == '}');
 	st.ndevs = 1;
 	st.mjpg = (UhPipMjpg){.on = 1, .fps = 12, .ms = 9.04, .bad = 3, .why = "cpu"};
+	st.slow = "cpu";
 	strcpy(st.devs[0].id, "32c9:2004");
 	strcpy(st.devs[0].offers, "MJPG 640x512@50");
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) == (int)strlen(buf));
 	CHECK(strstr(buf, "],\"mjpg\":{\"half\":false,\"fps\":12,\"ms\":9.0,\"bad\":3,\"why\":\"cpu\"},"
-		"\"offers\":{\"32c9:2004\":\"MJPG 640x512@50\"}}") != NULL);
+		"\"slow\":\"cpu\",\"offers\":{\"32c9:2004\":\"MJPG 640x512@50\"}}") != NULL);
 	/* two of them, one with nothing to say */
 	st.ndevs = 3;
 	st.devs[1].offers[0] = '\0';
