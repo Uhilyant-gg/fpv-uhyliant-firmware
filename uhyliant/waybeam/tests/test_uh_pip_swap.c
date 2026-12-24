@@ -1077,7 +1077,19 @@ static void core_killed_once(void)
 {
 	CHECK(core.stops == 1 && core.dead, "stopped %u times", core.stops);
 	CHECK(fragile_says(&core), "a device that went deaf after the stop is not noted");
-	CHECK(note_says("id=32c9:2004\n"), "uhusb is not told of it");
+	CHECK(note_says("id=32c9:2005\n"), "uhusb is not told of it");
+}
+/* a thermal core that is NOT in the built-in table: the general rule, with the file's memory */
+static void unknown_core(void) { core.pid = 0x2005; }
+/* the owner's thermal camera is in the built-in table (bench 2026-12-23): never stopped, with an empty /etc too */
+static void table_device_never_stopped(void)
+{
+	CHECK(!core.stops && core.starts == 1 && core.streaming && !core.dead, "a device of the built-in table was stopped (%u times)",
+		core.stops);
+	CHECK(!fragile_says(&core), "the file was written for a device the image knows already");
+	CHECK(says("\"error\":\"usb-stream\""), "%s", g_json);
+	CHECK(note_says(NULL), "uhusb was told of a device that answers");
+	CHECK(core.pings >= 5, "it was not even asked «your status» (%u)", core.pings);
 }
 static void core_marked_never_again(void)
 {
@@ -1089,7 +1101,7 @@ static void core_noted_before(void)
 {
 	FILE *f = (fopen)(UH_PIP_FRAGILE, "w");
 	if (f) {
-		fputs("1234:5678\n32c9:2004\n", f);
+		fputs("1234:5678\n32c9:2005\n", f);
 		fclose(f);
 	}
 }
@@ -1282,13 +1294,19 @@ int main(void)
 	core.pause_at = 3 * SEC;
 	core.pause_for = 100000 * (uint64_t)SEC;
 	RUN("S1: a restart followed by deafness: noted, told to uhusb; after its power never stopped by this rule again",
-		{AT(0), on_ground}, {AT(0), core_in}, {AT(0), stream_on}, {AT(2.5), core_shows}, {AT(80), core_killed_once},
+		{AT(0), unknown_core}, {AT(0), on_ground}, {AT(0), core_in}, {AT(0), stream_on}, {AT(2.5), core_shows}, {AT(80), core_killed_once},
 		{AT(81), core_power}, {AT(83.5), core_shows}, {AT(700), core_marked_never_again}, {AT(701), end});
 	core.fragile = 1;
 	core.pause_at = 3 * SEC;
 	core.pause_for = 100000 * (uint64_t)SEC;
-	RUN("S1: noted as fragile before (the note survives restarts): never stopped", {AT(0), core_noted_before},
+	RUN("S1: noted as fragile before (the note survives restarts): never stopped", {AT(0), unknown_core}, {AT(0), core_noted_before},
 		{AT(0), on_ground}, {AT(0), core_in}, {AT(0), stream_on}, {AT(2.5), core_shows}, {AT(600), core_marked_never_again},
+		{AT(601), end});
+	core.fragile = 1;
+	core.pause_at = 3 * SEC;
+	core.pause_for = 100000 * (uint64_t)SEC;
+	RUN("S1: a device of the built-in table (32c9:2004) answers and stays quiet on the ground for 10 minutes: never stopped",
+		{AT(0), on_ground}, {AT(0), core_in}, {AT(0), stream_on}, {AT(2.5), core_shows}, {AT(600), table_device_never_stopped},
 		{AT(601), end});
 	core.broken = 1;
 	RUN("broken pictures, another MJPG camera", {AT(0), core_in}, {AT(0), stream_on}, {AT(12), broken_told},

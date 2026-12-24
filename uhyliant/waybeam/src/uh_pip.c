@@ -39,7 +39,8 @@
  * did not survive a stop once: its id is written to UH_PIP_FRAGILE (on the flash) BEFORE its first such restart and
  * taken out again only when it gives a picture or answers «your status» after it. One that went deaf or left the bus
  * after the stop stays there for good, whatever happened to this process meanwhile: the owner's thermal camera, which
- * answers nothing once it was stopped, is stopped by this rule once and never again.
+ * answers nothing once it was stopped, would be stopped by this rule once and never again — and is not stopped even
+ * once: what a bench proved is in the image itself (UH_PIP_NO_STOP).
  *
  * What still stops a started device here: the station chose another one; it left the bus; a real read error; a
  * stream kept from the last start that is another device's or in a format the own stream cannot take; and the
@@ -1014,10 +1015,22 @@ static int fragile_read(char ids[UH_PIP_FRAGILE_MAX][10])
 	return n;
 }
 
+/* Devices PROVEN not to survive a stop of their stream: a quirk table like the kernel's own, part of the image (an
+ * update or a wiped /etc keeps it). One in it is treated as one in UH_PIP_FRAGILE, and nothing takes it off: the rule
+ * above never stops it. Every other device keeps the general rule. Add one only with the bench that proved it. */
+static const char *const UH_PIP_NO_STOP[] = {
+	"32c9:2004", /* the owner's thermal camera («ircam-composite»), bench of 2026-12-23 (2.1.49, and fault A of 2.1.50):
+	              * after one STREAMOFF it answers nothing (-71, -110) until its own power is cut */
+};
+
 static int fragile_known(const char *id)
 {
 	char ids[UH_PIP_FRAGILE_MAX][10];
-	int n = fragile_read(ids);
+	int n;
+	for (unsigned i = 0; i < sizeof(UH_PIP_NO_STOP) / sizeof(UH_PIP_NO_STOP[0]); i++)
+		if (!strcmp(UH_PIP_NO_STOP[i], id))
+			return 1;
+	n = fragile_read(ids);
 	for (int i = 0; i < n; i++)
 		if (!strcmp(ids[i], id))
 			return 1;
@@ -1132,8 +1145,8 @@ static int quiet_may_restart(Quiet *q, const Usb *u, uint64_t now, uint64_t *due
 		return 0;
 	if (!q->trial && fragile_known(u->id)) {
 		if (!q->told_fragile && now - q->last_pic >= UH_PIP_RESTART_US)
-			fprintf(stderr, "[uh_pip] %s did not survive a stop of its stream once (%s): only waited for\n", u->id,
-				UH_PIP_FRAGILE);
+			fprintf(stderr, "[uh_pip] %s is known not to survive a stop of its stream (the built-in table, or %s): only waited for\n",
+				u->id, UH_PIP_FRAGILE);
 		q->told_fragile = q->told_fragile || now - q->last_pic >= UH_PIP_RESTART_US;
 		return 0;
 	}
