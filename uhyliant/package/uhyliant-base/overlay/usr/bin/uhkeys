@@ -15,8 +15,8 @@
 #   uhkeys list                        what may log in now
 #   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
-# log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, unless the last key was
-# just removed on purpose.
+# log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, and the last
+# key that may log in is never removed.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
