@@ -925,6 +925,19 @@ static void slow_for_heat(void)
 	CHECK(E.open && !E.paused && E.fps <= 9 && says("\"slow\":\"heat\""), "%u fps, paused %d: %s", E.fps, E.paused, g_json);
 }
 static void stopped_for_heat(void) { CHECK(E.paused && says("\"slow\":\"heat\""), "%u fps: %s", E.fps, g_json); }
+/* The agent's share of the channel (owner 2026-12-24: the camera on the full screen first, the small one gives way). */
+static void share_small(void) { ask("level=3&cap=400"); look(); }
+static void share_least(void) { ask("level=3&cap=64"); look(); }
+static void share_big(void) { ask("level=3&cap=1500"); look(); }
+static void an_older_agent(void) { ask("level=3"); }
+static void auto_6(void) { ask("preset=auto&amin=100&amax=6144"); look(); }
+static void at_400(void) { CHECK(E.kbps == 400 && E.fps == 25 && E.pictures && says("\"cap\":400,\"full\":3037"), "%s", g_json); }
+static void at_64(void)
+{
+	CHECK(E.kbps == 64 && E.fps == 5 && E.pictures && says("\"slow\":\"link\"") && says("\"paused\":false"), "%s", g_json);
+}
+static void at_1500(void) { CHECK(E.kbps == 1500 && E.fps == 25 && says("\"slow\":\"\""), "%s", g_json); }
+static void unshared(void) { CHECK(E.kbps == 6144 && says("\"cap\":0,"), "%u kbit/s: %s", E.kbps, g_json); }
 static void output_late(void) { E.no_output = 1; }
 static void output_there(void) { E.no_output = 0; look(); }
 static void encoder_quietly_waits(void) { CHECK(!E.open && says("\"error\":\"\",\"w\""), "%s", g_json); }
@@ -1366,6 +1379,12 @@ int main(void)
 		{AT(62), same_encoder}, {AT(62), link_good}, {AT(64), full_rate}, {AT(65), end});
 	RUN("a very bad link: a capture card crawls too", {AT(0), card_in}, {AT(0), stream_on}, {AT(5), full_rate},
 		{AT(5), link_dead}, {AT(7), crawls}, {AT(100), crawls}, {AT(100), link_good}, {AT(102), full_rate}, {AT(103), end});
+	RUN("the agent's share: only the bitrate moves, the encoder is never opened anew", {AT(0), card_in}, {AT(0), auto_6},
+		{AT(0), stream_on}, {AT(5), share_big}, {AT(6), at_1500}, {AT(6), opens_noted}, {AT(6), share_small}, {AT(7), at_400},
+		{AT(7), share_least}, {AT(9), at_64}, {AT(9), share_big}, {AT(10), at_1500}, {AT(10), same_encoder},
+		{AT(10), share_small}, {AT(12), an_older_agent}, {AT(13), unshared}, {AT(14), end});
+	RUN("the agent died: its last share is gone 15 s later", {AT(0), card_in}, {AT(0), auto_6}, {AT(0), stream_on},
+		{AT(5), share_small}, {AT(10), share_small}, {AT(24), at_400}, {AT(26), unshared}, {AT(27), end});
 	RUN("a full processor for two minutes: 5 pictures a second all the time, all of them soon after", {AT(0), core_in},
 		{AT(0), stream_on}, {AT(20), full_rate}, {AT(20), core_full}, {AT(28), least}, {AT(140), least},
 		{AT(140), core_free}, {AT(160), full_rate}, {AT(161), end});

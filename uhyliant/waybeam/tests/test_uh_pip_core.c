@@ -113,6 +113,9 @@ static void test_settings_file(void)
 		uh_pip_defaults(&b);
 		CHECK(uh_pip_run_load(path, &b, 530) == 0 && b.stream == 0 && b.pdelta == 1);
 		CHECK(uh_pip_run_load(path, &b, 500 + UH_PIP_RUN_S) == 1 && b.stream == 1);
+		w.level = 3;
+		w.cap = 500; /* the agent's share comes back with the rest */
+		CHECK(uh_pip_run_save(path, &w, 0) == 0 && uh_pip_run_load(path, &b, 900) == 1 && b.cap == 500 && b.level == 3);
 		w.stream = 0;
 		CHECK(uh_pip_run_save(path, &w, 0) == 0 && uh_pip_run_load(path, &b, 900) == 0);
 	}
@@ -125,6 +128,22 @@ static void test_settings_file(void)
 		      b.preset == UH_USB_PRESET_AUTO);
 	}
 	remove(path);
+	/* the agent's share: never in the saved settings, dropped by an agent that knows none */
+	{
+		char err[64];
+		uh_pip_defaults(&b);
+		CHECK(uh_pip_apply_query("preset=auto&amin=100&amax=6144", &b, err, sizeof(err)) == 1);
+		CHECK(uh_pip_apply_query("level=3&cap=500", &b, err, sizeof(err)) == 2 && b.cap == 500 && b.amax == 6144);
+		CHECK(uh_pip_apply_query("stream=1", &b, err, sizeof(err)) == 2 && b.cap == 500);
+		CHECK(uh_pip_apply_query("amax=1229", &b, err, sizeof(err)) == 1 && b.cap == 500 && b.amax == 1229);
+		CHECK(uh_pip_apply_query("level=3&cap=20", &b, err, sizeof(err)) == -1 && b.cap == 500);
+		CHECK(uh_pip_apply_query("level=3", &b, err, sizeof(err)) == 2 && b.cap == 0);
+		b.cap = 700;
+		CHECK(uh_pip_settings_save(path, &b) == 0);
+		uh_pip_defaults(&b);
+		CHECK(uh_pip_settings_load(path, &b) == 0 && b.cap == 0 && b.amax == 1229);
+		remove(path);
+	}
 	uh_pip_defaults(&b);
 	CHECK(uh_pip_settings_load(path, &b) == -1 && b.preset == UH_USB_PRESET_AUTO);
 }
@@ -191,11 +210,12 @@ static void test_status_json(void)
 	strcpy(st.usb.id, "ffff:ffff"); st.usb.kind = UH_USB_GRABBER;
 	strcpy(st.set.dev, "ffff:ffff"); st.stream_w = st.stream_h = 65535; st.stream_fps_set = 30;
 	st.set.pdelta = -1000;
+	st.set.cap = st.full = 20000;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400);
 	CHECK(strstr(buf, "\"devices\":[{\"id\":\"ffff:ffff\"") != NULL && strstr(buf, "\"kind\":\"thermal\"") != NULL);
 	CHECK(strstr(buf, "\"kind\":\"grabber\",\"id\":\"ffff:ffff\"") != NULL);
 	CHECK(strstr(buf, "\"preset\":\"auto\",\"ladder\":true,\"anyKbps\":true,"
-		"\"amin\":0,\"amax\":0,\"dev\":\"ffff:ffff\",\"level\":3,\"hold\":false") != NULL);
+		"\"amin\":0,\"amax\":0,\"dev\":\"ffff:ffff\",\"level\":3,\"cap\":20000,\"full\":20000,\"hold\":false") != NULL);
 	st.set.hold = 1;
 	CHECK(uh_pip_status_json(buf, sizeof(buf), &st) > 0 && strlen(buf) < 1400 && strstr(buf, "\"hold\":true"));
 	CHECK(strlen(buf) > 14 && !strcmp(buf + strlen(buf) - 12, "],\"slow\":\"\"}"));

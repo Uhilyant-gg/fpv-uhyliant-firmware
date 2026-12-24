@@ -25,6 +25,8 @@ typedef struct {
 	              * read, encoded or sent; the device and every setting stay. Not saved: 0 at start */
 	uint32_t amin, amax; /* «Авто»'s bitrate limits from the station, kbit/s (owner 2026-12-17: «Авто 1» / «Авто 2»);
 	                      * amax 0 = the firmware's own tuning; saved */
+	uint32_t cap;        /* the agent's share of the channel for «Авто», kbit/s (0 = none): under the station's limits,
+	                      * never written into them; gone UH_PIP_CAP_US after the agent's last word. Not saved */
 	uint32_t kbps;       /* UH_USB_PRESET_STEP's bitrate, kbit/s (the station's step, editable there); saved */
 } UhPipSettings;
 
@@ -78,12 +80,17 @@ typedef struct {
 	double stream_fps, stream_kbps_real, stream_ms;
 	uint32_t stream_errors;   /* pictures the encoder did not take */
 	uint32_t stream_w, stream_h, stream_fps_set; /* the own stream's picture and frames (its preset, the link) */
+	uint32_t full;            /* what camera 2 can use with no share and a good link, kbit/s (uh_usb_stream_full) */
 	int stream_paused;        /* no pictures now: the chip is overheated (the only reason, owner 2026-12-24) */
 	const char *slow;         /* why it is slowed (or, paused, stopped): "link", "cpu", "heat", "" / NULL = it is not */
 	int ndevs;
 	UhPipDev devs[UH_PIP_DEVS];
 	UhPipMjpg mjpg;
 } UhPipStatus;
+
+/* The agent says camera 2's share (cap) every 5 s. An agent that died, or an older one that knows no cap, must not leave
+ * camera 2 on an old share: it is dropped this long after the last «cap=», and at once by a «level=» without it. */
+#define UH_PIP_CAP_US 15000000u
 
 void uh_pip_defaults(UhPipSettings *s);
 /* Clamp to the allowed values. */
@@ -100,7 +107,7 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 int uh_pip_settings_load(const char *path, UhPipSettings *s);
 int uh_pip_settings_save(const char *path, const UhPipSettings *s);
 
-/* What the station asked for and is kept nowhere (stream, hold, pdelta, level), for the video service's own restart in
+/* What the station asked for and is kept nowhere (stream, hold, pdelta, level, cap), for the video service's own restart in
  * the same run of the camera (path in /tmp: gone at a reboot): camera 2 starts with camera 1 instead of waiting for the
  * station to find out and ask again (bench 2.1.50: 16 s and 32 s). now_s = the camera's uptime. load: 1 = taken; 0 =
  * nothing kept, or it was taken less than UH_PIP_RUN_S ago: a video service that keeps dying waits for the station, as
