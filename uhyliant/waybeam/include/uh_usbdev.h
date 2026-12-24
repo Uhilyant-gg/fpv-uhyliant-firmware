@@ -121,6 +121,14 @@ void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h,
 #define UH_USB_AUTO_KBPS_MAX 20000
 void uh_usb_stream_params_lim(int preset, uint32_t step_kbps, int level, uint32_t amin, uint32_t amax, uint32_t src_w,
 	uint32_t src_h, uint32_t src_fps, int can_scale, UhUsbStream *out);
+/* The agent's share of the channel (cap, kbit/s; 0 = none) onto «Авто»'s stream *s: only its bitrate and frames, never the
+ * picture's size, so a new share never opens the encoder anew. A share of UH_USB_CRAWL_KBPS is the crawl. A step chosen
+ * by hand is not touched. */
+void uh_usb_stream_cap(int preset, uint32_t cap, UhUsbStream *s);
+/* What camera 2 can use at its best, kbit/s: a step's bitrate; «Авто»: its highest, but no more than this picture needs
+ * (a 256x192 thermal has no use for megabits: the rest is the main video's). */
+uint32_t uh_usb_stream_full(int preset, uint32_t step_kbps, uint32_t amin, uint32_t amax, uint32_t src_w, uint32_t src_h,
+	uint32_t src_fps);
 /* "auto", "min", "bal", "max" ↔ UH_USB_PRESET_*, "k<kbit/s>" → UH_USB_PRESET_STEP with *kbps (may be NULL); -1 for
  * anything else. */
 int uh_usb_preset_parse(const char *v, uint32_t *kbps);

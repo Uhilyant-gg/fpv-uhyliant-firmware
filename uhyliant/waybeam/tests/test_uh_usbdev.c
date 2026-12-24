@@ -425,6 +425,45 @@ static void test_auto_limits(void)
 	assert(s.kbps == 100);
 }
 
+/* The agent's share of the channel (owner 2026-12-24: the camera on the full screen first). */
+static UhUsbStream shared(int preset, uint32_t step, int level, uint32_t amax, uint32_t cap)
+{
+	UhUsbStream s;
+	uh_usb_stream_params_lim(preset, step, level, 100, amax, 720, 576, 25, 1, &s);
+	uh_usb_stream_cap(preset, cap, &s);
+	return s;
+}
+
+static void test_the_agents_share(void)
+{
+	UhUsbStream s = shared(UH_USB_PRESET_AUTO, 0, 3, 6144, 0), whole = s;
+	assert(s.kbps == 6144 && s.fps == 25);
+	/* only the bitrate and the frames: a picture of another size would open the encoder anew at every swap */
+	static const struct { uint32_t cap, kbps, fps; } T[] = {
+		{9000, 6144, 25}, {3000, 3000, 25}, {500, 500, 25}, {199, 199, 15}, {100, 100, 15}, {64, 64, 5}};
+	for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+		s = shared(UH_USB_PRESET_AUTO, 0, 3, 6144, T[i].cap);
+		assert(s.kbps == T[i].kbps && s.fps == T[i].fps && s.w == whole.w && s.h == whole.h && !s.paused);
+	}
+	/* the share wins over the station's lowest; the link's crawl stays; a step by hand is not touched */
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 3, 1000, 6144, 720, 576, 25, 1, &s);
+	uh_usb_stream_cap(UH_USB_PRESET_AUTO, 300, &s);
+	assert(s.kbps == 300);
+	s = shared(UH_USB_PRESET_AUTO, 0, 0, 6144, 3000);
+	assert(s.kbps == 64 && s.fps == 5);
+	s = shared(UH_USB_PRESET_STEP, 2560, 3, 6144, 300);
+	assert(s.kbps == 2560 && s.fps == 25);
+	/* what it can use at most: no more than the picture needs */
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 256, 192, 25) == 360);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 256, 192, 9) == 350);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 720, 576, 25) == 3037);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 1229, 720, 576, 25) == 1229);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 1000, 6144, 256, 192, 25) == 1000);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 640, 512, 50) == 2400); /* 50 a second: sent at 25 */
+	assert(uh_usb_stream_full(UH_USB_PRESET_STEP, 4096, 100, 6144, 256, 192, 25) == 4096);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 0, 0, 720, 576, 25) >= 350);
+}
+
 static void test_y16(void)
 {
 	static uint16_t src[64 * 48];
@@ -553,6 +592,7 @@ int main(void)
 	test_auto_yields_first();
 	test_steps();
 	test_auto_limits();
+	test_the_agents_share();
 	test_y16();
 	puts("uh_usbdev: all passed");
 	return 0;

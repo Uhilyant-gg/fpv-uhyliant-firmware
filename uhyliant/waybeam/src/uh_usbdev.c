@@ -394,6 +394,36 @@ void uh_usb_stream_params_lim(int preset, uint32_t step_kbps, int level, uint32_
 		crawl(out);
 }
 
+void uh_usb_stream_cap(int preset, uint32_t cap, UhUsbStream *s)
+{
+	if (!cap || preset != UH_USB_PRESET_AUTO || cap >= s->kbps)
+		return;
+	s->kbps = clamp_kbps(cap);
+	if (s->kbps <= UH_USB_CRAWL_KBPS && s->fps > UH_USB_CRAWL_FPS)
+		s->fps = UH_USB_CRAWL_FPS;
+	else if (s->kbps < LADDER_FEW_FPS_BELOW && s->fps > LADDER_FEW_FPS)
+		s->fps = LADDER_FEW_FPS;
+}
+
+#define NEED_KBPS_LEAST 350 /* the smallest thermal picture has its details too */
+uint32_t uh_usb_stream_full(int preset, uint32_t step_kbps, uint32_t amin, uint32_t amax, uint32_t src_w, uint32_t src_h,
+	uint32_t src_fps)
+{
+	UhUsbStream q;
+	uint32_t need;
+	uh_usb_stream_params_lim(preset, step_kbps, UH_USB_LEVEL_TOP, amin, amax, src_w, src_h, src_fps, 0, &q);
+	if (preset != UH_USB_PRESET_AUTO || !src_w || !src_h)
+		return q.kbps;
+	if (!src_fps || src_fps > 30)
+		src_fps = 25;
+	need = (uint32_t)((uint64_t)src_w * src_h * src_fps * 3 / 10 / 1024); /* 0.3 bit a pixel: H.265 gains little over it */
+	if (need < NEED_KBPS_LEAST)
+		need = NEED_KBPS_LEAST;
+	if (need < amin)
+		need = amin;
+	return q.kbps < need ? q.kbps : need;
+}
+
 int uh_usb_preset_parse(const char *v, uint32_t *kbps)
 {
 	static const char *N[] = {"auto", "min", "bal", "max"};
