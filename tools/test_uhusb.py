@@ -35,7 +35,7 @@ class Usb(unittest.TestCase):
             "modprobe": 'echo "modprobe $*" >>"$UHT/calls"\n',
             "killall": 'echo "killall $*" >>"$UHT/calls"\n',
             "start-stop-daemon": 'echo "start $*" >>"$UHT/calls"\n',
-            "dmesg": 'cat "$UHT/dmesg"\n',
+            "dmesg": 'echo x >>"$UHT/dmesg.calls"\ncat "$UHT/dmesg"\n',
             # the port's power: «no switch» (3) unless the test's hub has one
             # and its reset: refused (2) unless the test's device takes it
             "uhuvchold": 'echo "uhuvchold $*" >>"$UHT/calls"\n'
@@ -121,6 +121,9 @@ class Usb(unittest.TestCase):
             UHU_STATE=(self.root / "uhusb").as_posix(),
             UHU_SLEEP="uhu-sleep",
             UHU_DEAD=(self.root / "uhpip.dead").as_posix(),
+            UHU_COUNT=(self.root / "uhusb.n").as_posix(),
+            UHU_QUIET=(self.root / "uhpip.quiet").as_posix(),
+            UHU_GROUND=(self.root / "uhusb.ground").as_posix(),
             UH_LIB=(OVERLAY / "usr/share/uhyliant/uh.sh").as_posix(),
             **more,
         )
@@ -170,9 +173,129 @@ class Usb(unittest.TestCase):
             elif off:
                 pauses.append(off)
                 off = 0
-        self.assertEqual(pauses[:4], [3, 10, 30, 60])
-        self.assertLessEqual(self.resets(), 12)
-        self.assertGreaterEqual(self.resets(), 6)
+        # bench 2.1.50, fault D: it went on every 2-4 minutes for ever. Four tries, then the word, once
+        self.assertEqual(pauses, [3, 10, 30, 60])
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def gone_for_good(self):
+        """A camera that left the bus, and every try for it was made."""
+        for n in range(6, 14):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.resets(), 4)
+
+    def looked_at_the_kernel(self):
+        path = self.root / "dmesg.calls"
+        return len(path.read_text().split()) if path.exists() else 0
+
+    def test_given_up_on_a_camera_off_the_bus_nothing_more_is_done_or_said_or_read(self):
+        self.gone_for_good()
+        calls, state, looks = self.calls(), self.state(), self.looked_at_the_kernel()
+        for n in range(14, 50):  # 15 minutes more, the kernel's log moving on
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.calls(), calls, "something was done or logged after the word")
+        self.assertEqual(self.state(), state)
+        self.assertEqual(self.looked_at_the_kernel(), looks, "the kernel's log was read for a given-up camera")
+
+    def test_deaf_on_the_bus_then_off_it_the_tries_are_counted_together_and_end(self):
+        """The bench's own case: the deaf thermal camera fell off the bus after the first tries for it."""
+        self.camera(True)
+        (self.root / "uhpip.dead").write_text("id=32c9:2004\n")
+        self.tick(14)  # two tries for a deaf device on the bus
+        self.assertIn("tries=2", self.state())
+        self.camera(False)
+        (self.root / "uhpip.dead").unlink()
+        for n in range(6, 40):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertIn("state=power", self.state())
+        self.assertLessEqual(self.calls().count("USB port started again"), 4)
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def test_silent_after_our_own_restart_of_the_port_is_not_unplugged_the_word_still_comes(self):
+        """The end of the bench: after a restart the kernel says only that its own hub went with the controller."""
+        own = "usb usb1-port1: unable to enumerate USB device\nSstar-ehci-1 soc:Sstar-ehci-1: remove, state 1\nusb usb1: USB disconnect, device number 1\n"
+        self.tick(2)
+        self.assertEqual(self.resets(), 1)
+        self.kernel(FAILED.format(n=5) + own)
+        self.tick(60)
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def test_a_camera_really_unplugged_is_still_forgotten(self):
+        self.tick(2)
+        self.kernel(FAILED.format(n=5) + "usb 1-1: New USB device found, idVendor=32c9\nusb 1-1: USB disconnect, device number 6\n")
+        self.tick(30)
+        self.assertEqual(self.resets(), 1)
+        self.assertEqual(self.state(), "")
+
+    def test_given_up_off_the_bus_and_powered_anew_it_is_back_by_itself_with_no_restart(self):
+        self.gone_for_good()
+        self.camera(True)
+        self.tick()
+        self.assertIn("state=ok", self.state())
+        self.assertIn("back after 4", self.calls())
+        self.tick(5)
+        self.assertEqual(self.resets(), 4)
+
+    def test_given_up_off_the_bus_then_armed_the_calm_word_and_still_nothing_done(self):
+        self.gone_for_good()
+        calls = self.calls()
+        for armed in (1, "u"):
+            self.station(armed)
+            self.tick(3)
+            self.assertIn("state=later", self.state(), armed)
+            self.assertNotIn("state=power", self.state(), armed)
+        (self.root / "uh_station").unlink()
+        self.tick(3)
+        self.assertIn("state=later", self.state(), "no station at all is flight too")
+        self.station(armed=0)
+        self.tick()
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls(), calls, "something was done or logged")
+
+    def test_it_came_back_and_left_again_at_once_no_new_tries_and_the_word_is_not_said_twice(self):
+        self.gone_for_good()
+        self.camera(True)
+        self.tick(3)
+        self.camera(False)
+        for n in range(20, 24):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
+        self.assertEqual(self.calls().count("only its own power, off and on, helps now"), 1)
+
+    def test_two_good_minutes_after_it_came_back_and_a_new_trouble_gets_its_own_tries(self):
+        self.gone_for_good()
+        self.camera(True)
+        self.tick(30)
+        self.camera(False)
+        for n in range(20, 23):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertGreater(self.resets(), 4)
+
+    def test_armed_before_the_tries_are_done_it_waits_and_the_word_comes_after_the_landing(self):
+        self.tick(2)
+        self.assertEqual(self.resets(), 1)
+        self.station(armed=1)
+        for n in range(6, 20):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.resets(), 1, "the controller was started again while armed")
+        self.assertIn("state=waiting", self.state())
+        self.station(armed=0)
+        for n in range(20, 30):
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+        self.assertEqual(self.resets(), 4)
+        self.assertIn("state=power", self.state())
 
     def test_never_while_armed_or_not_known(self):
         for armed, at in ((1, 95), ("u", 95), (0, 10)):
@@ -558,6 +681,93 @@ class Usb(unittest.TestCase):
         self.tick(4)
         self.assertEqual(self.calls(), "")
         self.assertFalse((self.driver / "unbind").exists())
+
+    # --- review of #89 ------------------------------------------------------------------------------------------
+    def test_on_the_ground_too_the_controller_is_never_started_again_beside_another_device(self):
+        """A network adapter on the same hub would go with the bus: only the camera's own port is reset."""
+        self.adapter(port="1-0")
+        self.deaf()
+        self.tick(60)
+        calls = self.calls()
+        self.assertFalse((self.driver / "unbind").exists(), calls)
+        self.assertNotIn("USB port started again", calls)
+        self.assertIn("another device is on the bus: only its own port was reset", calls)
+        self.assertIn("uhuvchold reset 1 2", calls)
+        self.assertNotIn("uhuvchold reset 1 7", calls)
+        self.assertNotIn("uhuvchold power 1 1 2", calls)
+        self.assertTrue(self.state().startswith("state=power"), self.state())
+
+    def test_a_hub_beside_it_is_nobody_the_controller_is_started_again_as_before(self):
+        self.adapter(port="1-0", ids=("05e3", "0608"), klass="09")
+        (self.devices / "1-0/bDeviceClass").write_text("09\n")
+        self.deaf()
+        self.tick(6)
+        self.assertIn("USB port started again after 3 s (1)", self.calls())
+        self.assertTrue((self.driver / "unbind").exists())
+
+    def test_it_comes_back_and_is_truly_disconnected_over_and_over_the_restarts_end_for_this_power_on(self):
+        """Each true «USB disconnect» forgets the state (an unplugged camera's must be forgotten), so each round got
+        its own tries: bounded by the count since the power-on, then the word, once."""
+        n = 5
+        for _ in range(12):
+            n += 1
+            self.kernel(FAILED.format(n=n))
+            self.tick(2)  # the kernel gave up: one start of the port
+            self.camera(True)
+            self.kernel("usb 1-1: New USB device found, idVendor=32c9, idProduct=2004\n")
+            self.tick(2)
+            self.camera(False)
+            self.kernel("usb 1-1: New USB device found, idVendor=32c9\nusb 1-1: USB disconnect, device number 6\n")
+            self.tick(2)
+            self.assertEqual(self.state(), "")
+        self.assertEqual(self.resets(), 12)
+        for _ in range(10):
+            n += 1
+            self.kernel(FAILED.format(n=n))
+            self.tick(5)
+            self.camera(True)
+            self.tick(2)
+            self.camera(False)
+            self.kernel("usb 1-1: New USB device found, idVendor=32c9\nusb 1-1: USB disconnect, device number 6\n")
+            self.tick(2)
+        self.assertEqual(self.resets(), 12, "more starts of the port than the bound for one power-on")
+        n += 1
+        self.kernel(FAILED.format(n=n))
+        self.tick(5)
+        self.assertIn("state=power", self.state())
+
+    def test_waybeam_asks_whether_it_is_on_the_ground_and_only_a_known_not_armed_says_yes(self):
+        ground = self.root / "uhusb.ground"
+        self.camera(True)
+        self.tick(3)
+        self.assertFalse(ground.exists(), "said without being asked")
+        (self.root / "uhpip.quiet").write_text("id=046d:0825\n")
+        self.tick()
+        self.assertEqual(ground.read_text(), "at=100\n")
+        for armed in (1, "u"):
+            self.station(armed)
+            self.tick()
+            self.assertFalse(ground.exists(), f"armed={armed}: «on the ground» was said")
+        self.station(armed=0)
+        self.tick()
+        self.assertTrue(ground.exists())
+        self.station(armed=0, at=30)  # an old word is no word
+        self.tick()
+        self.assertFalse(ground.exists(), "a stale «not armed» was taken")
+        (self.root / "uh_station").unlink()
+        self.tick()
+        self.assertFalse(ground.exists(), "no station at all: «on the ground» was said")
+        self.station(armed=0)
+        self.station(armed=1, name="uh_station.a1b2c3")  # another station says «armed»
+        self.tick()
+        self.assertFalse(ground.exists(), "one station says «armed»")
+        (self.root / "uh_station.a1b2c3").unlink()
+        self.tick()
+        self.assertTrue(ground.exists())
+        (self.root / "uhpip.quiet").unlink()  # the question is withdrawn: so is the answer
+        self.tick()
+        self.assertFalse(ground.exists())
+        self.assertEqual(self.sh_calls(), "", "something was done to a working camera")
 
 
 if __name__ == "__main__":

@@ -148,6 +148,11 @@ static uint32_t picture_rows(uint32_t w, uint32_t h)
 	return h;
 }
 
+uint32_t uh_usb_image_rows(int kind, uint32_t w, uint32_t h)
+{
+	return kind == UH_USB_THERMAL ? picture_rows(w, h) : h;
+}
+
 /* No raw format we take: the MJPG size the CPU carries best. The biggest one up to UH_USB_MJPG_FULL_PX; only bigger
  * ones = the smallest of them, decoded at half its size. Slow sizes (under 10 pictures a second) only when there is
  * nothing faster. */
@@ -253,7 +258,7 @@ void uh_usb_classify(const UhUsbInfo *in, UhUsbChoice *out)
 	out->supported = 1;
 	if (!out->fps || out->fps > 30)
 		out->fps = 30;
-	out->image_h = out->kind == UH_USB_THERMAL ? picture_rows(out->w, out->h) : out->h;
+	out->image_h = uh_usb_image_rows(out->kind, out->w, out->h);
 	/* (the bands are cut by the hardware scaler, which takes YUYV: a grabber's MJPG goes whole) */
 	out->crop_bands = out->kind == UH_USB_GRABBER && out->fourcc != UH_FCC_MJPG;
 }
