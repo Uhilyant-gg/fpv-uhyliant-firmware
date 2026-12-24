@@ -145,6 +145,7 @@ typedef struct {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static UhPipStatus g_st;        /* settings + status, under g_lock */
 static int g_loaded;
+static uint64_t g_cap_at;       /* the agent's last word about camera 2's share (UH_PIP_CAP_US), under g_lock */
 static uint32_t g_run_taken;    /* the uptime at which UH_PIP_RUN was taken, s (0 = it was not) */
 static int g_routes;
 static pthread_t g_worker;
@@ -1275,6 +1276,10 @@ static void *worker(void *arg)
 		int want;
 
 		pthread_mutex_lock(&g_lock);
+		if (g_st.set.cap && now - g_cap_at >= UH_PIP_CAP_US && now > g_cap_at) {
+			fprintf(stderr, "[uh_pip] the agent says no share any more: camera 2 by its own limits\n");
+			g_st.set.cap = 0;
+		}
 		set = g_st.set;
 		pthread_mutex_unlock(&g_lock);
 
@@ -1359,7 +1364,8 @@ static void *worker(void *arg)
 		if (mjpg) { /* the decoder itself gives the whole picture or half of it; too big ones always half */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.half ? u.w / 2 : u.w,
 				u.half ? src_h / 2 : src_h, u.fps, !u.half, &q);
-			slow = set.level == 0 ? "link" : "";
+			uh_usb_stream_cap(set.preset, set.cap, &q);
+			slow = set.level == 0 || q.kbps <= UH_USB_CRAWL_KBPS ? "link" : "";
 			if (mj.dec) {
 				mjpg_look(&mj, now, q.fps);
 				if (mj.gov.why != UH_MJPEG_FREE)
@@ -1374,7 +1380,8 @@ static void *worker(void *arg)
 				mjpg_stop(&mj); /* another device, with a raw picture: as ever */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.w, src_h, u.fps,
 				!raw_only && uh_thermal_can_scale(), &q);
-			slow = set.level == 0 ? "link" : "";
+			uh_usb_stream_cap(set.preset, set.cap, &q);
+			slow = set.level == 0 || q.kbps <= UH_USB_CRAWL_KBPS ? "link" : "";
 			if (now - heat_at >= 1000000u) {
 				heat_at = now;
 				heat = uh_heat_level(heat, chip_temp());
@@ -1389,6 +1396,8 @@ static void *worker(void *arg)
 		uh_thermal_set_port_delta(set.pdelta);
 		pthread_mutex_lock(&g_lock);
 		g_st.slow = slow;
+		g_st.full = u.fd >= 0 && u.w ? uh_usb_stream_full(set.preset, set.kbps, set.amin, set.amax,
+			mjpg && u.half ? u.w / 2 : u.w, mjpg && u.half ? src_h / 2 : src_h, u.fps) : 0;
 		pthread_mutex_unlock(&g_lock);
 		/* only as its own stream, only while the station asks for it; held (the station is not flying): nothing
 		 * read, encoded or sent, the device stays chosen */
@@ -1624,6 +1633,8 @@ static int handle_pip(int fd, const HttpRequest *req, void *ctx)
 	g_st.stream_ms = th.ms;
 	g_st.stream_errors = th.errors;
 	changed = uh_pip_apply_query(req->query, &g_st.set, err, sizeof(err));
+	if (changed >= 0 && strstr(req->query, "cap="))
+		g_cap_at = now_us();
 	if (changed == 1 && uh_pip_settings_save(UH_PIP_CONF, &g_st.set) != 0)
 		fprintf(stderr, "[uh_pip] could not save %s\n", UH_PIP_CONF);
 	if (changed > 0)
@@ -1647,6 +1658,7 @@ void uh_pip_start(void)
 		(void)uh_pip_settings_load(UH_PIP_CONF, &g_st.set);
 		uint32_t up = (uint32_t)(now_us() / 1000000u);
 		if (uh_pip_run_load(UH_PIP_RUN, &g_st.set, up)) {
+			g_cap_at = now_us();
 			g_run_taken = up ? up : 1;
 			(void)uh_pip_run_save(UH_PIP_RUN, &g_st.set, g_run_taken);
 			fprintf(stderr, "[uh_pip] the video service started again: camera 2 goes on as the station asked before\n");
