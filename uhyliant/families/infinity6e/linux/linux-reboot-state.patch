@@ -1,0 +1,33 @@
+FPV Uhyliant: SigmaStar's reset-reason driver wired into the build (/proc/reboot_state, S03uhlastboot).
+--- a/drivers/sstar/Kconfig
++++ b/drivers/sstar/Kconfig
+@@ -40,6 +40,7 @@
+ source "drivers/sstar/padmux/Kconfig"
+ source "drivers/sstar/rtc/Kconfig"
+ source "drivers/sstar/watchdog/Kconfig"
++source "drivers/sstar/rebootstate/Kconfig"
+ source "drivers/sstar/sar/Kconfig"
+ source "drivers/sstar/sar_key/Kconfig"
+ source "drivers/sstar/mma_heap/Kconfig"
+--- a/drivers/sstar/Makefile
++++ b/drivers/sstar/Makefile
+@@ -25,6 +25,7 @@
+ obj-$(CONFIG_MS_GPIO) += gpio/
+ obj-$(CONFIG_MS_PADMUX) += padmux/
+ obj-$(CONFIG_MS_WATCHDOG) += watchdog/
++obj-$(CONFIG_REBOOT_STATE) += rebootstate/
+ obj-$(CONFIG_MS_SAR) += sar/
+ obj-$(CONFIG_MS_SARKEY) += sar_key/
+ obj-$(CONFIG_MS_IRCUT) += ircut/
+--- a/drivers/sstar/rebootstate/reboot_state.c	2026-12-07 15:09:09.457146765 +0000
++++ b/drivers/sstar/rebootstate/reboot_state.c	2026-12-07 15:09:09.464410803 +0000
+@@ -1,3 +1,4 @@
++#include <linux/module.h>
+ #include <linux/irq.h>
+ #include <linux/gfp.h>
+ #include <linux/proc_fs.h>
+@@ -137,3 +138,4 @@
+ 
+ module_init(proc_reboot_state_init);
+ 
++MODULE_LICENSE("GPL");

@@ -1,8 +1,9 @@
 """Checks a built image and writes its manifest (out/<board>/manifest.json): sizes, SHA-256, what is inside.
 
 Fails (exit 1) when the image breaks a rule the station or the camera relies on:
-  - firmware.bin fits its slot (our board: one A/B copy = 7 MiB; any board: the 16 MB chip), the kernel fits what
-    U-Boot reads (2 MiB);
+  - firmware.bin fits its slot (our board: one A/B copy of its flash, tools/boards.py; any board: the 16 MB chip), the
+    kernel fits what U-Boot reads (2 MiB, the family's);
+  - our board: the image is for the chip and the sensor the board says, a board not checked on hardware is never a release;
   - our board: os-release VERSION is ours; the Waybeam settings an update must apply (waybeam-image.conf);
     Waybeam, our agent, guard, forget, first boot, key-only SSH; no Majestic, ZeroTier, NTP, claim page,
     no password for root, no private key anywhere.
@@ -18,8 +19,10 @@ import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boards  # noqa: E402
+
 KIB = 1024
-SLOT_KIB = 7 * 1024  # one A/B copy (docs/OWN_FIRMWARE_PLAN_UA.md, section 3)
 CHIP_FIRMWARE_KIB = 16 * 1024 - 320 - 256  # OpenIPC's split limit on 16 MB
 KERNEL_READ_KIB = 2048
 
@@ -183,6 +186,28 @@ def lock_values(path: Path) -> dict:
     return out
 
 
+def check_board(board: dict, out: Path, target: Path, release: dict, version: str | None) -> list[str]:
+    """The image is really this board's: its chip, its sensor's driver, its values in our scripts, its state."""
+    errors = []
+    if version and board["STATE"] != "supported":
+        errors.append(f"{board['BOARD']} is not checked on hardware: it must not become the release {version}")
+    if (release.get("UHYLIANT_BOARD_STATE", "supported")) != board["STATE"]:
+        errors.append(f"os-release must say UHYLIANT_BOARD_STATE={board['STATE']} (none = supported)")
+    if release.get("BUILD_PLATFORM") != f"{board['SOC']}_uhyliant":
+        errors.append(f"os-release BUILD_PLATFORM must be {board['SOC']}_uhyliant: the image is for another chip")
+    packages = [p.name for p in out.glob("*.tgz")]
+    if not packages or any(not name.startswith(f"uhiles.{board['SOC']}-nor-split.") for name in packages):
+        errors.append(f"the package must be named uhiles.{board['SOC']}-nor-split…tgz: {packages}")
+    if any("NOT-CHECKED" in name for name in packages) != (board["STATE"] != "supported"):
+        errors.append("only the package of a board not checked on hardware says so in its name")
+    if not list(target.glob(f"lib/modules/*/{board['family']['VENDOR']}/sensor_{board['SENSOR']}_mipi.ko")):
+        errors.append(f"missing the driver of the board's sensor (sensor_{board['SENSOR']}_mipi.ko)")
+    for rel in boards.RENDERED:
+        if (target / rel).exists() and boards.MARK.search((target / rel).read_text(errors="replace")):
+            errors.append(f"{rel} still has a @MARK@ in place of the board's value (tools/boards.py render)")
+    return errors
+
+
 def check(
     board: str, out: Path, target: Path | None, agent_md5: str | None = None, version: str | None = None
 ) -> tuple[dict, list[str]]:
@@ -196,11 +221,23 @@ def check(
         "rootfs_size": len(firmware) - kernel,
         "packages": {p.name: {"size": p.stat().st_size, "sha256": sha256(p)} for p in sorted(out.glob("*.tgz"))},
     }
-    limit = SLOT_KIB if "uhyliant" in board else CHIP_FIRMWARE_KIB
+    model = boards.load(board) if "uhyliant" in board else None
+    if model:
+        info.update(
+            chip=model["SOC"],
+            sensor=model["SENSOR"],
+            family=model["FAMILY"],
+            flash_mb=int(model["FLASH_MB"]),
+            ram_mb=int(model["RAM_MB"]),
+            state=model["STATE"],
+        )
+    limit = boards.SLOT_KIB[int(model["FLASH_MB"])] if model else CHIP_FIRMWARE_KIB
+    kernel_read = int(model["family"]["KERNEL_READ_KIB"]) if model else KERNEL_READ_KIB
+    without = model["WITHOUT"].split(",") if model else []
     if len(firmware) > limit * KIB:
         errors.append(f"firmware.bin {len(firmware) // KIB} KiB > {limit} KiB")
-    if kernel > KERNEL_READ_KIB * KIB:
-        errors.append(f"kernel {kernel // KIB} KiB > {KERNEL_READ_KIB} KiB")
+    if kernel > kernel_read * KIB:
+        errors.append(f"kernel {kernel // KIB} KiB > {kernel_read} KiB")
     release = {}
     if (out / "os-release").exists():
         for line in (out / "os-release").read_text().splitlines():
@@ -208,7 +245,8 @@ def check(
             if sep:
                 release[key] = value.strip('"')
     info["os_release"] = release
-    if "uhyliant" in board and target is not None:
+    if model and target is not None:
+        errors += check_board(model, out, target, release, version)
         for rel in REQUIRED:
             if not (target / rel).exists():
                 errors.append(f"missing {rel}")
@@ -274,15 +312,15 @@ def check(
         waybeam_bin = (target / "usr/bin/waybeam").read_bytes()
         if b"/tmp/uhvenc-floor" not in waybeam_bin:
             errors.append("waybeam lacks our bitrate floor (uh_venc_floor.h)")
-        if b"/api/v1/pip" not in waybeam_bin:
+        if "camera2" not in without and b"/api/v1/pip" not in waybeam_bin:
             errors.append("waybeam has no USB video stream (/api/v1/pip)")
-        if b"/api/v1/zone" not in waybeam_bin:
+        if "zone" not in without and b"/api/v1/zone" not in waybeam_bin:
             errors.append("waybeam has no zone window (/api/v1/zone)")
         if b"/api/v1/flicker" not in waybeam_bin:
             errors.append("waybeam has no anti-flicker (/api/v1/flicker)")
         if b"/api/v1/picture" not in waybeam_bin:
             errors.append("waybeam has no picture settings (/api/v1/picture)")
-        if b"/api/v1/usbctl" not in waybeam_bin:
+        if "camera2" not in without and b"/api/v1/usbctl" not in waybeam_bin:
             errors.append("waybeam has no camera 2 picture settings (/api/v1/usbctl)")
         if b"invalid IP address" not in waybeam_bin:
             errors.append("waybeam cannot send to an IPv6 address (waybeam-ipv6.patch)")

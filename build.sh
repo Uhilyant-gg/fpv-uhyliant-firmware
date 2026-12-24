@@ -2,6 +2,8 @@
 # Builds Uhiles, the FPV Uhyliant camera firmware, from the pinned OpenIPC tree (openipc.lock) and our additions (uhyliant/).
 #
 #   ./build.sh                  ssc30kq_uhyliant (our image: Waybeam, no Majestic)
+#   BOARD=<board> ./build.sh    another camera of uhyliant/boards/ (tools/boards.py list); «experimental» = not checked
+#                               on hardware: never tagged, never released
 #   BOARD=ssc30kq_lite ./build.sh   the official lite image from the same pinned tree (reference)
 #
 # Output: out/<board>/ with firmware.bin, the sysupgrade package, sizes and SHA-256 (tools/check_image.py).
@@ -14,6 +16,15 @@ PATH=$(echo "$PATH" | tr ':' '
 export PATH
 . "$ROOT/openipc.lock"
 BOARD=${BOARD:-ssc30kq_uhyliant}
+# The board, its chip family's pins and kernel (uhyliant/boards, uhyliant/families), checked before anything is built.
+# An official OpenIPC board (…_lite) takes the family from our board of the same chip.
+case "$BOARD" in
+*uhyliant*) OURS=$BOARD ;;
+*) OURS=${BOARD%%_*}_uhyliant ;;
+esac
+BOARD_ENV=$(python3 "$ROOT/tools/boards.py" env "$OURS")
+eval "$BOARD_ENV"
+FAMILY_DIR=$ROOT/uhyliant/families/$FAMILY
 SRC=${SRC:-$ROOT/work/openipc}
 DL=${BR2_DL_DIR:-$ROOT/work/dl}
 OUT=$ROOT/out/$BOARD
@@ -31,6 +42,13 @@ say "OpenIPC $OPENIPC_COMMIT"
 git -C "$SRC" fetch -q --depth 1 origin "$OPENIPC_COMMIT"
 git -C "$SRC" checkout -q --force FETCH_HEAD
 git -C "$SRC" clean -q -fdx -e output
+# Buildroot does not rebuild what another board's build left (its kernel, its drivers): start anew for another board.
+if [ -d "$SRC/output" ] && [ "$(cat "$SRC/output/.uh-board" 2>/dev/null)" != "$BOARD" ]; then
+	say "the last build was for another board: its output removed"
+	rm -rf "$SRC/output"
+fi
+mkdir -p "$SRC/output"
+echo "$BOARD" >"$SRC/output/.uh-board"
 test "$(git -C "$SRC" rev-parse HEAD)" = "$OPENIPC_COMMIT"
 
 # 2. The toolchain: downloaded once, accepted only with the pinned SHA-256 (OpenIPC's release asset is replaced in
@@ -44,7 +62,7 @@ if [ ! -f "$TC_FILE" ] || ! echo "$TOOLCHAIN_SHA256  $TC_FILE" | sha256sum -c --
 	mv "$TC_FILE.part" "$TC_FILE"
 fi
 echo "$TOOLCHAIN_SHA256  $TC_FILE" | sha256sum -c --status || {
-	echo "ERROR: toolchain SHA-256 differs from openipc.lock: $(sha256sum "$TC_FILE")" >&2
+	echo "ERROR: toolchain SHA-256 differs from uhyliant/families/$FAMILY/family.conf: $(sha256sum "$TC_FILE")" >&2
 	exit 1
 }
 
@@ -56,9 +74,11 @@ for dir in "$ROOT"/uhyliant/package/*/; do
 	cp -r "$dir" "$SRC/general/package/$name"
 	echo "source \"\$BR2_EXTERNAL_GENERAL_PATH/package/$name/Config.in\"" >>"$SRC/general/package/Config.in"
 done
-for cfg in "$ROOT"/uhyliant/configs/*_defconfig; do
-	sed -e "s/@LINUX_COMMIT@/$LINUX_COMMIT/g" "$cfg" >"$SRC/br-ext-chip-sigmastar/configs/$(basename "$cfg")"
-done
+# The family's kernel patches and fragments beside our base package, then the board's values into the @NAME@ marks of
+# both (the IR-cut pins, the reset registers, the RAM kept for the last log).
+cp "$FAMILY_DIR"/linux/* "$SRC/general/package/uhyliant-base/"
+python3 "$ROOT/tools/boards.py" render "$OURS" "$SRC/general/package/uhyliant-base"
+python3 "$ROOT/tools/boards.py" defconfig "$OURS" >"$SRC/br-ext-chip-$VENDOR/configs/${OURS}_defconfig"
 cat "$ROOT/uhyliant/late-overlays.list" >>"$SRC/general/scripts/late-overlays.list"
 cat "$ROOT/uhyliant/late-post-build-hooks.list" >>"$SRC/general/scripts/late-post-build-hooks.list"
 # Waybeam's HTTP API has no login: on our image it listens on the camera itself only, the station reaches it through
@@ -71,8 +91,12 @@ cat "$ROOT/uhyliant/waybeam-pip.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 cp "$ROOT/uhyliant/waybeam-ipv6.patch" "$SRC/general/package/waybeam/uhyliant/"
 cat "$ROOT/uhyliant/waybeam-ipv6.mk" >>"$SRC/general/package/waybeam/waybeam.mk"
 
-# The encoder driver's rate window (bench 2.1.48: the bitrate collapsed): 1 s, not 25 s (uhyliant/waybeam/mhal_vbv.py).
-case "$BOARD" in *uhyliant*) python3 "$ROOT/uhyliant/waybeam/mhal_vbv.py" "$SRC/general/package/sigmastar-osdrv-infinity6e/files/kmod/mhal.ko" ;; esac
+# The encoder driver's rate window (bench 2.1.48: the bitrate collapsed): 1 s, not 25 s (families/infinity6e/mhal_vbv.py;
+# a family without that file has nothing to patch).
+case "$BOARD" in *uhyliant*)
+	[ ! -f "$FAMILY_DIR/mhal_vbv.py" ] ||
+		python3 "$FAMILY_DIR/mhal_vbv.py" "$SRC/general/package/$VENDOR-osdrv-$FAMILY/files/kmod/mhal.ko" ;;
+esac
 
 # OpenIPC's packages «HEAD»: our pinned commits instead.
 pin() {
@@ -94,21 +118,27 @@ export BUILD_ID="uhyliant-$GIT_HASH"
 # release. Nothing to bump by hand any more (the old number in this file was forgotten twice: 0.2.9, 0.2.23).
 TAG=$(git -C "$ROOT" tag --points-at HEAD 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
 RELEASE=${TAG#v}
+# A board nobody has checked on hardware never becomes a release (tools/check_image.py refuses its version too).
+if [ -n "$RELEASE" ] && [ "$BOARD_STATE" != supported ]; then
+	echo "ERROR: $BOARD is not checked on hardware: not built from a release tag" >&2
+	exit 1
+fi
+export UHYLIANT_BOARD_STATE=$BOARD_STATE
 export UHYLIANT_VERSION=${UHYLIANT_VERSION:-${RELEASE:-0.0.0-dev-$GIT_HASH}}
 # Every source is the listed one before anything is compiled (tools/check_downloads.py). A release is compiled anew,
 # not taken from the compiler cache that other branches' runs fill.
-if [ "$BOARD" = ssc30kq_uhyliant ]; then
+case "$BOARD" in *uhyliant*)
 	python3 "$ROOT/tools/check_downloads.py" prune "$DL" "$ROOT/downloads.sha256"
 	say "sources"
 	(cd "$SRC" && make BOARD="$BOARD" br-source)
-	python3 "$ROOT/tools/check_downloads.py" check "$DL" "$ROOT/downloads.sha256"
-fi
+	python3 "$ROOT/tools/check_downloads.py" check "$DL" "$ROOT/downloads.sha256" ;;
+esac
 [ -z "$RELEASE" ] || export CCACHE_DISABLE=1
 say "make BOARD=$BOARD"
 (cd "$SRC" && make BOARD="$BOARD")
 case "$BOARD" in *uhyliant*)
-	for ko in "$SRC"/output/target/lib/modules/*/sigmastar/mhal.ko; do
-		python3 "$ROOT/uhyliant/waybeam/mhal_vbv.py" --check "$ko" # an old one from an earlier build: make sigmastar-osdrv-infinity6e-dirclean
+	[ ! -f "$FAMILY_DIR/mhal_vbv.py" ] || for ko in "$SRC"/output/target/lib/modules/*/sigmastar/mhal.ko; do
+		python3 "$FAMILY_DIR/mhal_vbv.py" --check "$ko" # an old one from an earlier build: make sigmastar-osdrv-infinity6e-dirclean
 	done ;;
 esac
 # OpenIPC's rootfs script ignores a failed late hook: ours leaves UHYLIANT_VERSION in os-release only when it ran
@@ -126,8 +156,11 @@ mkdir -p "$OUT"
 cp "$SRC"/output/images/firmware.bin "$OUT"/
 # The packages under our firmware's name (owner, 2026-12-08: «Uhiles»): openipc.<soc>-nor-uhyliant-split.tgz →
 # uhiles.<soc>-nor-split.tgz. Only the file's name: the camera's sysupgrade reads what is inside.
+# A board not checked on hardware says so in the name.
+MARK=
+[ "$BOARD_STATE" = supported ] || MARK=.NOT-CHECKED-ON-HARDWARE
 for f in "$SRC"/output/images/*.tgz; do
-	cp "$f" "$OUT/$(basename "$f" | sed 's/^openipc\.\(.*\)-nor-uhyliant/uhiles.\1-nor/')"
+	cp "$f" "$OUT/$(basename "$f" | sed "s/^openipc\.\(.*\)-nor-uhyliant-split/uhiles.\1-nor-split$MARK/")"
 done
 cp "$SRC"/output/target/usr/lib/os-release "$OUT"/os-release
 python3 "$ROOT/tools/check_image.py" --board "$BOARD" --out "$OUT" --target "$SRC/output/target" ${RELEASE:+--version "$RELEASE"}

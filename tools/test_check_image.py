@@ -28,6 +28,7 @@ class CheckImage(unittest.TestCase):
         (self.out / "firmware.bin").write_bytes(uimage(b"k" * 1000) + b"r" * 5000)
         (self.out / "os-release").write_text(
             'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nVERSION=0.1.0\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
+            "BUILD_PLATFORM=ssc30kq_uhyliant\n"
         )
         (self.out / "uhiles.ssc30kq-nor-split.tgz").write_bytes(b"tgz")
         for rel in check_image.REQUIRED:
@@ -69,6 +70,9 @@ class CheckImage(unittest.TestCase):
         ipv6 = self.target / "lib/modules/4.9.84/kernel/net/ipv6/ipv6.ko"
         ipv6.parent.mkdir(parents=True)
         ipv6.write_bytes(b"ko")
+        self.sensor = self.target / "lib/modules/4.9.84/sigmastar/sensor_imx335_mipi.ko"
+        self.sensor.parent.mkdir(parents=True)
+        self.sensor.write_bytes(b"ko")
         (self.target / "usr/bin/waybeam").write_bytes(
             b"ELF.../api/v1/pip.../api/v1/zone.../api/v1/flicker.../api/v1/picture.../api/v1/usbctl...uhyliant...invalid IP address.../tmp/uhvenc-floor..."
         )
@@ -81,6 +85,46 @@ class CheckImage(unittest.TestCase):
         info, errors = self.check()
         self.assertEqual(errors, [])
         self.assertEqual(info["kernel_size"], 64 + 1000)
+
+    def errors(self, board, version=None):
+        return check_image.check(board, self.out, self.target, agent_md5=AGENT_MD5, version=version)[1]
+
+    def test_the_manifest_says_which_camera_it_is_for(self):
+        info, _ = self.check()
+        said = {k: info[k] for k in ("chip", "sensor", "family", "flash_mb", "ram_mb", "state")}
+        want = {"chip": "ssc30kq", "sensor": "imx335", "family": "infinity6e", "flash_mb": 16, "ram_mb": 256}
+        self.assertEqual(said, {**want, "state": "supported"})
+
+    def test_an_image_of_another_chip_or_without_the_boards_sensor(self):
+        self.assertTrue(any("another chip" in e for e in self.errors("ssc338q_uhyliant")))
+        self.assertTrue(any("package must be named" in e for e in self.errors("ssc338q_uhyliant")))
+        self.sensor.rename(self.sensor.with_name("sensor_imx415_mipi.ko"))
+        self.assertTrue(any("sensor_imx335_mipi.ko" in e for e in self.errors("ssc30kq_uhyliant")))
+
+    def experimental(self, soc):
+        (self.out / "uhiles.ssc30kq-nor-split.tgz").rename(self.out / f"uhiles.{soc}-nor-split.NOT-CHECKED-ON-HARDWARE.tgz")
+        text = (self.out / "os-release").read_text().replace("ssc30kq", soc)
+        (self.out / "os-release").write_text(text + "UHYLIANT_BOARD_STATE=experimental\n")
+
+    def test_a_board_not_checked_on_hardware_is_never_a_release(self):
+        self.experimental("ssc338q")
+        self.assertEqual(self.errors("ssc338q_uhyliant"), [])
+        self.assertTrue(any("must not become the release" in e for e in self.errors("ssc338q_uhyliant", "0.1.0")))
+        (self.out / "os-release").write_text(
+            (self.out / "os-release").read_text().replace("UHYLIANT_BOARD_STATE=experimental\n", "")
+        )
+        self.assertTrue(any("UHYLIANT_BOARD_STATE" in e for e in self.errors("ssc338q_uhyliant")))
+
+    def test_a_board_without_the_zone_and_camera_2(self):
+        self.experimental("ssc30kd")
+        waybeam = self.target / "usr/bin/waybeam"
+        for part in (b"/api/v1/pip", b"/api/v1/zone", b"/api/v1/usbctl"):
+            waybeam.write_bytes(waybeam.read_bytes().replace(part, b""))
+        self.assertEqual(self.errors("ssc30kd_uhyliant"), [])
+
+    def test_a_mark_left_in_a_script(self):
+        (self.target / "usr/bin/uhircut").write_text('BOARD_PINS="@IRCUT_PINS@"\n')
+        self.assertTrue(any("@MARK@" in e for e in self.errors("ssc30kq_uhyliant")))
 
     def test_every_script_of_ours_is_required(self):
         """Audit 2.1.48 W17: an image without the network or the video watcher passed."""
@@ -152,7 +196,7 @@ class CheckImage(unittest.TestCase):
         _, errors = self.check()
         self.assertTrue(any("Uhiles (NAME" in e for e in errors))
         self.assertTrue(any("login banner" in e for e in errors))
-        self.assertTrue(any("uhiles.<soc>" in e for e in errors))
+        self.assertTrue(any("uhiles.ssc30kq-nor-split" in e for e in errors))
 
     def test_password_or_blank_login_refused(self):
         (self.target / "etc/shadow").write_text("root::19477::::::\n")
