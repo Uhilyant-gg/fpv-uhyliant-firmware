@@ -206,6 +206,48 @@ int uh_pip_settings_save(const char *path, const UhPipSettings *s)
 	return rename(tmp, path);
 }
 
+int uh_pip_run_save(const char *path, const UhPipSettings *s, uint32_t taken_s)
+{
+	char tmp[256];
+	FILE *f;
+
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	f = fopen(tmp, "w");
+	if (!f)
+		return -1;
+	fprintf(f, "taken=%u\nstream=%d\nhold=%d\npdelta=%d\nlevel=%d\n", (unsigned)taken_s, s->stream, s->hold, s->pdelta,
+		s->level);
+	if (fclose(f) != 0)
+		return -1;
+	return rename(tmp, path);
+}
+
+int uh_pip_run_load(const char *path, UhPipSettings *s, uint32_t now_s)
+{
+	UhPipSettings next = *s;
+	unsigned taken = 0;
+	char line[64], err[64];
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f)) {
+		char *nl = strchr(line, '\n');
+		if (nl)
+			*nl = '\0';
+		if (sscanf(line, "taken=%u", &taken) == 1)
+			continue;
+		if (!strncmp(line, "stream=", 7) || !strncmp(line, "hold=", 5) || !strncmp(line, "pdelta=", 7) ||
+		    !strncmp(line, "level=", 6))
+			(void)uh_pip_apply_query(line, &next, err, sizeof(err));
+	}
+	fclose(f);
+	if (!next.stream || (taken && now_s >= taken && now_s - taken < UH_PIP_RUN_S))
+		return 0;
+	*s = next;
+	return 1;
+}
+
 /* A device name into JSON: printable ASCII only, no quotes or backslashes (names come from USB descriptors). */
 static void json_safe(char *out, size_t n, const char *in)
 {
@@ -281,6 +323,11 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		int add = snprintf(m, sizeof(m), ",\"mjpg\":{\"half\":%s,\"fps\":%u,\"ms\":%.1f,\"bad\":%u,\"why\":\"%.4s\"}",
 			st->mjpg.half ? "true" : "false", st->mjpg.fps, st->mjpg.ms, st->mjpg.bad,
 			st->mjpg.why ? st->mjpg.why : "");
+		len = append(buf, n, len, m, add, sizeof(m));
+	}
+	{ /* there at all = this firmware never pauses camera 2 for the link or the processor */
+		char m[24];
+		int add = snprintf(m, sizeof(m), ",\"slow\":\"%.4s\"", st->slow ? st->slow : "");
 		len = append(buf, n, len, m, add, sizeof(m));
 	}
 	/* what the devices offer that give no raw picture: as many as there is room for */

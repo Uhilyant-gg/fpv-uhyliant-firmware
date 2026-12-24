@@ -125,6 +125,7 @@ static uint32_t g_w, g_h, g_fps, g_kbps;   /* the encoder's picture, frames and 
 /* What the station's preset and the link want now (uh_thermal_quality): pictures a second, bitrate, a pause. */
 static uint32_t g_want_fps, g_want_kbps;
 static int g_paused, g_was_paused;
+static uint64_t g_key_at;           /* when a whole picture last went out or was asked for (sender and worker: atomic) */
 static UhUsbPace g_pace;            /* which of the device's pictures go on */
 static uint64_t g_rate_at;          /* the encoder's bitrate was last raised only because fewer pictures come */
 static uint32_t g_rate_want;        /* …and the wanted bitrate it was set for */
@@ -304,6 +305,8 @@ static void send_stream(const MI_VENC_Stream_t *stream, Target *t, size_t max_pa
 				continue;
 			int last = i == stream->count - 1 && (pack->packNum == 0 || k == nal_count - 1);
 			dump_nal(nal, nal_len);
+			if (((nal[0] >> 1) & 0x3F) >= 16 && ((nal[0] >> 1) & 0x3F) <= 21) /* IRAP: a whole picture */
+				__atomic_store_n(&g_key_at, now_us(), __ATOMIC_RELAXED);
 			(void)hevc_rtp_send_nal(nal, nal_len, &g_rtp, send_parts, t, last, max_payload, NULL);
 		}
 	}
@@ -510,6 +513,7 @@ int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint
 	g_rate_at = now_us();
 	g_rate_want = g_want_kbps;
 	g_was_paused = 0;
+	g_key_at = now_us(); /* an encoder begins with a whole picture */
 	divp_open(src_w, src_h);
 	memset(&g_rtp, 0, sizeof(g_rtp));
 	g_rtp.payload_type = UH_THERMAL_PT;
@@ -643,7 +647,7 @@ int uh_thermal_take(uint64_t pts_us)
 	paused = g_paused;
 	want_fps = g_want_fps ? g_want_fps : g_fps;
 	pthread_mutex_unlock(&g_lock);
-	/* a very bad link (owner decision A): no pictures at all; the main video keeps the link */
+	/* the chip is overheated: no pictures at all */
 	if (paused) {
 		g_was_paused = 1;
 		return 0;
@@ -660,7 +664,19 @@ static MI_S32 enc_get(ThBufInfo *buf, MI_S32 *handle, uint64_t pts_us)
 
 	if (g_was_paused) {
 		g_was_paused = 0;
-		(void)MI_VENC_RequestIdr(g_chn, 1); /* back after a pause: a whole picture at once */
+		(void)MI_VENC_RequestIdr(g_chn, 1); /* back after a stop: a whole picture at once */
+		__atomic_store_n(&g_key_at, now_us(), __ATOMIC_RELAXED);
+	} else {
+		/* few pictures (the crawl): whole ones by time, or a player that starts, or lost one, waits for 5 s */
+		uint64_t now = now_us(), at = __atomic_load_n(&g_key_at, __ATOMIC_RELAXED);
+		uint32_t want;
+		pthread_mutex_lock(&g_lock);
+		want = g_want_fps ? g_want_fps : g_fps;
+		pthread_mutex_unlock(&g_lock);
+		if (now > at && uh_usb_key_due(g_fps, want, now - at)) {
+			(void)MI_VENC_RequestIdr(g_chn, 1);
+			__atomic_store_n(&g_key_at, now, __ATOMIC_RELAXED);
+		}
 	}
 	memset(&conf, 0, sizeof(conf));
 	conf.eBufType = TH_BUFDATA_FRAME;

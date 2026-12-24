@@ -49,7 +49,7 @@ typedef struct {
 typedef struct {
 	int on;          /* the used device is such a one */
 	int half;        /* its pictures are too big: decoded at half the size */
-	uint32_t fps;    /* pictures a second the CPU has room for now; 0 = paused for it */
+	uint32_t fps;    /* pictures a second the CPU has room for now; 0 = the chip is overheated */
 	double ms;       /* one picture's CPU time */
 	uint32_t bad;    /* broken or cut pictures, not sent */
 	const char *why; /* what holds the frames under the wanted: "cpu", "heat", "" */
@@ -78,7 +78,8 @@ typedef struct {
 	double stream_fps, stream_kbps_real, stream_ms;
 	uint32_t stream_errors;   /* pictures the encoder did not take */
 	uint32_t stream_w, stream_h, stream_fps_set; /* the own stream's picture and frames (its preset, the link) */
-	int stream_paused;        /* the link is very bad: no pictures now (the main video keeps all of it) */
+	int stream_paused;        /* no pictures now: the chip is overheated (the only reason, owner 2026-12-24) */
+	const char *slow;         /* why it is slowed (or, paused, stopped): "link", "cpu", "heat", "" / NULL = it is not */
 	int ndevs;
 	UhPipDev devs[UH_PIP_DEVS];
 	UhPipMjpg mjpg;
@@ -98,6 +99,15 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
  * file's enabled/swap/size/corner, are ignored), -1 none. */
 int uh_pip_settings_load(const char *path, UhPipSettings *s);
 int uh_pip_settings_save(const char *path, const UhPipSettings *s);
+
+/* What the station asked for and is kept nowhere (stream, hold, pdelta, level), for the video service's own restart in
+ * the same run of the camera (path in /tmp: gone at a reboot): camera 2 starts with camera 1 instead of waiting for the
+ * station to find out and ask again (bench 2.1.50: 16 s and 32 s). now_s = the camera's uptime. load: 1 = taken; 0 =
+ * nothing kept, or it was taken less than UH_PIP_RUN_S ago: a video service that keeps dying waits for the station, as
+ * ever, so camera 2 can never be what keeps the main video from starting. */
+#define UH_PIP_RUN_S 60
+int uh_pip_run_save(const char *path, const UhPipSettings *s, uint32_t taken_s);
+int uh_pip_run_load(const char *path, UhPipSettings *s, uint32_t now_s);
 
 /* The status answer (compact JSON, under the agent's 1400-byte bridge limit). Returns the length or -1. */
 #define UH_PIP_JSON_MAX 1390 /* the devices' «offers» are left out rather than go over it */

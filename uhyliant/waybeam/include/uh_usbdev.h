@@ -15,7 +15,8 @@
  *    підтримується» with the reason;
  *  - the second stream's quality (uh_usb_stream_params): the station's preset «Авто / Мінімум / Баланс / Максимум»
  *    scaled to the device's own resolution, and the agent's link level (owner decision A: on a weak link the second
- *    stream gives way FIRST: bitrate, then frames, then a pause; back by itself when the link recovers);
+ *    stream gives way FIRST: bitrate, then a smaller picture, then UH_USB_CRAWL_FPS frames a second, never none
+ *    (owner 2026-12-24: «замість паузи сповільнити»); back by itself when the link recovers);
  *  - Y16 → 8-bit luma with auto contrast (2 %…98 % of a sampled histogram, smoothed so it does not flicker).
  */
 
@@ -94,10 +95,15 @@ enum { UH_USB_PRESET_AUTO = 0, UH_USB_PRESET_MIN = 1, UH_USB_PRESET_BAL = 2, UH_
 #define UH_USB_PRESET_STEP 4
 #define UH_USB_PRESET_LAST UH_USB_PRESET_STEP
 #define UH_USB_STEP_KBPS_DEFAULT 1024
-#define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 a smaller picture, 0 paused */
+#define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 a smaller picture, 0 the crawl */
+/* Level 0 (a very bad link, or no station heard): never a pause (owner 2026-12-24). So few pictures and so little bitrate
+ * (the encoder's floor) that the main video loses nothing: the agent keeps the whole budget camera 2 has at its full
+ * level out of the main video's bitrate at every level. The first picture after an outage is there with the main video's. */
+#define UH_USB_CRAWL_FPS 5
+#define UH_USB_CRAWL_KBPS 64
 
 typedef struct {
-	int paused;          /* no pictures now (a very bad link); the encoder stays open */
+	int paused;          /* no pictures now: the chip is overheated (uh_pip.c; never the link, never the processor) */
 	uint32_t w, h;       /* the encoder's picture (the device's own, halved for «Мінімум» when it is big) */
 	uint32_t fps;        /* pictures given to the encoder each second */
 	uint32_t kbps;       /* the stream's bitrate */
@@ -109,7 +115,7 @@ void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h,
 	UhUsbStream *out);
 /* The same with what the station sets (owner 2026-12-17): a step's bitrate (UH_USB_PRESET_STEP, step_kbps) and
  * «Авто»'s limits («Авто 1» / «Авто 2», each its own lowest and highest, kbit/s): «Авто» with amax > 0 runs between
- * them — the highest on a good link, then half, then a quarter and a smaller picture (never under amin), then a pause;
+ * them — the highest on a good link, then half, then a quarter and a smaller picture (never under amin), then the crawl;
  * the device's frames kept. amax 0 = the firmware's own «Авто». */
 #define UH_USB_AUTO_KBPS_MIN 64
 #define UH_USB_AUTO_KBPS_MAX 20000
@@ -140,6 +146,10 @@ int uh_usb_pace(UhUsbPace *p, uint64_t pts_us, uint32_t want_fps);
 #define UH_USB_RATE_DOWN_PCT 10
 #define UH_USB_RATE_UP_PCT 25
 int uh_usb_rate_step(uint32_t have, uint32_t need, uint64_t since_us, uint64_t gap_us);
+/* A whole picture (the only place a decoder can begin at, or heal after a loss) is due: the encoder makes one every
+ * open_fps pictures = a second at its full rate, but every 5 s at 5 a second. since_us = since the last one. */
+#define UH_USB_KEY_US 2000000u
+int uh_usb_key_due(uint32_t open_fps, uint32_t want_fps, uint64_t since_us);
 
 /* Y16 (little endian, any bit depth) → 8-bit luma 16…235 with auto contrast. *lo / *hi carry the range between
  * frames (start them at 0 / 0): they follow the picture smoothly. */

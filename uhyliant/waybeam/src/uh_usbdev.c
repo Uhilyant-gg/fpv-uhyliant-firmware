@@ -293,6 +293,16 @@ static uint32_t scaled(uint32_t kbps, uint32_t px)
 #define LADDER_FEW_FPS_BELOW 200 /* …and under this at most LADDER_FEW_FPS frames */
 #define LADDER_FEW_FPS 15
 
+/* A very bad link, or no station: the main video keeps (nearly) all of it, camera 2 still moves. The picture's size stays
+ * the one of the step above, so the encoder is not opened anew on the way out of it. */
+static void crawl(UhUsbStream *out)
+{
+	if (out->fps > UH_USB_CRAWL_FPS)
+		out->fps = UH_USB_CRAWL_FPS;
+	if (out->kbps > UH_USB_CRAWL_KBPS)
+		out->kbps = UH_USB_CRAWL_KBPS;
+}
+
 static void halve(uint32_t src_w, uint32_t src_h, UhUsbStream *out)
 {
 	out->w = (src_w / 2) & ~15u;
@@ -326,17 +336,17 @@ void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h,
 	fps = PRESET_FPS[preset];
 	if (preset == UH_USB_PRESET_AUTO)
 		fps = src_fps; /* «Авто» of the second camera (owner 2026-12-16): smooth frames first, often a thermal */
-	if (level == 0) {
-		out->paused = 1; /* a very bad link (or no station): the main video keeps all of it */
-	} else if (preset == UH_USB_PRESET_AUTO && level == 2) {
+	if (preset == UH_USB_PRESET_AUTO && level == 2) {
 		kbps /= 2; /* first the bitrate… */
-	} else if (preset == UH_USB_PRESET_AUTO && level == 1) {
+	} else if (preset == UH_USB_PRESET_AUTO && level < 2) {
 		kbps /= 4; /* …then a smaller picture, the frames kept (owner: smooth over sharp) */
 		if (big)
 			halve(src_w, src_h, out);
 	}
 	out->fps = fps < src_fps ? fps : src_fps;
 	out->kbps = kbps < 64 ? 64 : kbps;
+	if (level == 0)
+		crawl(out);
 }
 
 static uint32_t clamp_kbps(uint32_t k)
@@ -365,7 +375,7 @@ void uh_usb_stream_params_lim(int preset, uint32_t step_kbps, int level, uint32_
 	out->h = src_h & ~1u;
 	if (step) {
 		/* a step: its bitrate as it is, this device's own frames (a thermal core's 9 or 25), the picture halved only
-		 * on the low steps; the link level pauses it only at 0 */
+		 * on the low steps; the link level touches it only at 0 */
 		kbps = clamp_kbps(step_kbps ? step_kbps : UH_USB_STEP_KBPS_DEFAULT);
 		if (kbps < LADDER_HALF_BELOW && big)
 			halve(src_w, src_h, out);
@@ -375,12 +385,13 @@ void uh_usb_stream_params_lim(int preset, uint32_t step_kbps, int level, uint32_
 			amin = amax;
 		kbps = level >= UH_USB_LEVEL_TOP ? amax : (level == 2 ? amax / 2 : amax / 4); /* first the bitrate… */
 		kbps = clamp_kbps(kbps < amin ? amin : kbps);
-		if (big && (level == 1 || kbps < LADDER_HALF_BELOW))
+		if (big && (level < 2 || kbps < LADDER_HALF_BELOW))
 			halve(src_w, src_h, out); /* …then a smaller picture, the frames kept (owner: smooth over sharp) */
 	}
 	out->fps = kbps < LADDER_FEW_FPS_BELOW && src_fps > LADDER_FEW_FPS ? LADDER_FEW_FPS : src_fps;
-	out->paused = level == 0;
 	out->kbps = kbps;
+	if (level == 0)
+		crawl(out);
 }
 
 int uh_usb_preset_parse(const char *v, uint32_t *kbps)
@@ -463,6 +474,11 @@ void uh_usb_y16_to_y8(const uint16_t *src, uint32_t w, uint32_t h, uint32_t stri
 			d[x] = (uint8_t)(16u + o);
 		}
 	}
+}
+
+int uh_usb_key_due(uint32_t open_fps, uint32_t want_fps, uint64_t since_us)
+{
+	return want_fps && open_fps > want_fps * (UH_USB_KEY_US / 1000000u) && since_us >= UH_USB_KEY_US;
 }
 
 int uh_usb_rate_step(uint32_t have, uint32_t need, uint64_t since_us, uint64_t gap_us)

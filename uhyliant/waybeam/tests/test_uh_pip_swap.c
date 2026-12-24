@@ -41,12 +41,21 @@ static int fake_access(const char *path, int mode);
 #define fopen(p, m) fake_fopen(p, m)
 #define access(p, m) fake_access(p, m)
 #define setpriority(a, b, c) 0
-#define UH_PIP_CONF "/tmp/uhpip-swap-test.conf"
-#define UH_PIP_USB_STATE "/tmp/uhpip-swap-test.usb"
-#define UH_PIP_DEAD_NOTE "/tmp/uhpip-swap-test.dead"
-#define UH_PIP_QUIET_NOTE "/tmp/uhpip-swap-test.quiet"
-#define UH_PIP_GROUND "/tmp/uhpip-swap-test.ground"
-#define UH_PIP_FRAGILE "/tmp/uhpip-swap-test.fragile"
+/* The scenarios may run in parts side by side (-DPART=0 -DPARTS=6 …): each part its own share and its own files. */
+#ifndef PARTS
+#define PART 0
+#define PARTS 1
+#endif
+#define TEST_STR_(x) #x
+#define TEST_STR(x) TEST_STR_(x)
+#define TEST_TMP "/tmp/uhpip-swap-test" TEST_STR(PART)
+#define UH_PIP_CONF TEST_TMP ".conf"
+#define UH_PIP_USB_STATE TEST_TMP ".usb"
+#define UH_PIP_DEAD_NOTE TEST_TMP ".dead"
+#define UH_PIP_QUIET_NOTE TEST_TMP ".quiet"
+#define UH_PIP_GROUND TEST_TMP ".ground"
+#define UH_PIP_FRAGILE TEST_TMP ".fragile"
+#define UH_PIP_RUN TEST_TMP ".run"
 #include "../src/uh_pip.c"
 #undef open
 #undef close
@@ -349,6 +358,11 @@ static FILE *text(const char *fmt, ...)
 static int g_on_ground;       /* uhusb is there and a station says «not armed» */
 static unsigned g_ground_asked;
 
+/* The camera's processor and chip: % of the core the rest takes, °C (0 = no sensor). */
+static int g_others = 40, g_temp;
+static unsigned long long g_busy_ms, g_idle_ms;
+static uint64_t g_stat_at;
+
 static FILE *fake_fopen(const char *path, const char *mode)
 {
 	int n;
@@ -360,8 +374,17 @@ static FILE *fake_fopen(const char *path, const char *mode)
 			return text("%d\n", what[0] == 'b' ? 1 : devnum(g_node[n]));
 		return text("%04x\n", !strcmp(what, "idVendor") ? g_node[n]->vid : g_node[n]->pid);
 	}
-	if (!strcmp(path, "/proc/stat")) /* the rest of the camera takes 40 % */
-		return text("cpu  %llu 0 0 %llu 0 0 0 0\n", (unsigned long long)(T / MS * 4 / 10), (unsigned long long)(T / MS * 6 / 10));
+	if (!strcmp(path, "/proc/stat")) {
+		uint64_t ms = (T - (T > g_stat_at ? g_stat_at : T)) / MS;
+		g_stat_at = T;
+		g_busy_ms += ms * (uint64_t)g_others / 100;
+		g_idle_ms += ms - ms * (uint64_t)g_others / 100;
+		return text("cpu  %llu 0 0 %llu 0 0 0 0\n", g_busy_ms, g_idle_ms);
+	}
+	if (!strcmp(path, UH_PIP_TEMP))
+		return g_temp ? text("Temperature %d\n", g_temp) : NULL;
+	if (!strcmp(path, UH_PIP_RUN))
+		return (fopen)(path, mode);
 	if (!strcmp(path, UH_PIP_GROUND)) { /* uhusb: asked by the note, it answers while a station says «not armed» */
 		FILE *note = g_on_ground ? (fopen)(UH_PIP_QUIET_NOTE, "r") : NULL;
 		if (!note)
@@ -598,6 +621,8 @@ static int fake_select(int nfds, fd_set *rf, struct timeval *tv)
 /* ── The second stream's encoder, the picture settings, HTTP ────────────────────────────────────────────────── */
 static struct {
 	int open, paused, opens;
+	uint32_t fps, kbps; /* wanted of it now */
+	int no_output; /* the main video has not opened its output yet */
 	uint32_t src_w, src_h, w, h;
 	uint32_t refuse_w; /* cannot start for this width */
 	/* the last picture taken */
@@ -610,6 +635,10 @@ int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint
 {
 	(void)fps;
 	CHECK(!E.open, "the encoder opened twice");
+	if (E.no_output) {
+		snprintf(err, (size_t)errlen, "no-output");
+		return -1;
+	}
 	if (w == E.refuse_w) {
 		snprintf(err, (size_t)errlen, "venc");
 		return -1;
@@ -657,7 +686,8 @@ int uh_thermal_take(uint64_t pts)
 
 void uh_thermal_quality(uint32_t kbps, uint32_t fps, int paused)
 {
-	(void)kbps, (void)fps;
+	E.kbps = kbps;
+	E.fps = fps;
 	E.paused = paused;
 }
 
@@ -779,9 +809,32 @@ static void stuck_told(void) { CHECK(!E.open && says("\"error\":\"usb-stuck\""),
 
 static int g_goes_on; /* the video service only restarts after this run: the devices, the keeper and the clock stay */
 static int g_went_on;
+static int g_scenarios, g_ran;
+
+/* This scenario belongs to another part; one that goes on after another stays with it. */
+static void goes_on(void);
+static int not_ours(const Event *ev, int n)
+{
+	static int skip, chained;
+	if (!chained)
+		skip = g_scenarios++ % PARTS != PART;
+	chained = 0;
+	for (int i = 0; i < n; i++)
+		chained |= ev[i].fn == goes_on;
+	if (!skip) {
+		g_ran++;
+		return 0;
+	}
+	card = CARD;
+	core = CORE;
+	other = WEBCAM;
+	return 1;
+}
 
 static void run(const char *name, const Event *ev, int n)
 {
+	if (not_ours(ev, n))
+		return;
 	g_name = name;
 	g_events = ev;
 	g_nevents = n;
@@ -825,6 +878,8 @@ static void run(const char *name, const Event *ev, int n)
 	(void)remove(UH_PIP_FRAGILE);
 	g_on_ground = 0;
 	g_ground_asked = 0;
+	g_others = 40;
+	g_temp = 0;
 }
 
 #define AT(s) (100 * (uint64_t)SEC + (uint64_t)((s) * SEC))
@@ -833,6 +888,47 @@ static void run(const char *name, const Event *ev, int n)
 		const Event ev[] = {__VA_ARGS__}; \
 		run(name, ev, (int)(sizeof(ev) / sizeof(ev[0]))); \
 	} while (0)
+
+/* Owner 2026-12-24: camera 2 is slowed, never paused; only an overheated chip stops it. */
+static void link_dead(void) { ask("level=0"); look(); }
+static void link_step_1(void) { ask("level=1"); }
+static void link_good(void) { ask("level=3"); look(); }
+static void crawls(void)
+{
+	CHECK(E.open && !E.paused && E.fps == 5 && E.kbps == 64, "%d fps %u kbit/s, paused %d", (int)E.fps, E.kbps, E.paused);
+	CHECK(E.pictures, "no pictures on a bad link");
+	CHECK(says("\"slow\":\"link\"") && says("\"paused\":false"), "%s", g_json);
+}
+static int g_opens_then;
+static void opens_noted(void) { g_opens_then = E.opens; }
+static void same_encoder(void) { CHECK(E.opens == g_opens_then, "the encoder opened anew on the way out"); }
+static void full_rate(void)
+{
+	CHECK(E.open && !E.paused && E.fps >= 25, "%u fps, paused %d, open %d: %s", E.fps, E.paused, E.open, g_json);
+	CHECK(says("\"slow\":\"\""), "%s", g_json);
+}
+static void core_full(void) { g_others = 100; look(); }
+static void core_free(void) { g_others = 40; }
+static void least(void)
+{
+	CHECK(E.open && !E.paused && E.fps >= 5 && E.fps <= 6 && E.pictures, "%u fps, paused %d, %u pictures", E.fps, E.paused,
+		E.pictures);
+	CHECK(says("\"slow\":\"cpu\""), "%s", g_json);
+}
+static void hot_91(void) { g_temp = 91; }
+static void hot_93(void) { g_temp = 93; }
+static void hot_101(void) { g_temp = 101; }
+static void cool_97(void) { g_temp = 97; }
+static void cool_80(void) { g_temp = 80; }
+static void slow_for_heat(void)
+{
+	CHECK(E.open && !E.paused && E.fps <= 9 && says("\"slow\":\"heat\""), "%u fps, paused %d: %s", E.fps, E.paused, g_json);
+}
+static void stopped_for_heat(void) { CHECK(E.paused && says("\"slow\":\"heat\""), "%u fps: %s", E.fps, g_json); }
+static void output_late(void) { E.no_output = 1; }
+static void output_there(void) { E.no_output = 0; look(); }
+static void encoder_quietly_waits(void) { CHECK(!E.open && says("\"error\":\"\",\"w\""), "%s", g_json); }
+static void pictures_now(void) { CHECK(E.pictures && E.open, "no picture of camera 2 yet"); }
 
 static void choose_card(void) { ask("dev=534d:0021"); }
 static void no_card_picture(void) { CHECK(!E.pictures, "sent while the station holds it"); }
@@ -1264,6 +1360,23 @@ int main(void)
 	RUN("deaf at the hand-over with nobody watching: uhusb is told all the same, nothing is stopped; back after its power",
 		{AT(5), core_kept}, {AT(6), core_dies}, {AT(30), dead_at_rest_told}, {AT(31), asked_again}, {AT(33), dead_told},
 		{AT(34), core_power}, {AT(38), core_shows}, {AT(38), note_gone}, {AT(39), end});
+	/* Owner 2026-12-24: slowed, never paused */
+	RUN("a very bad link: an MJPG camera crawls, and is back at once", {AT(0), core_in}, {AT(0), stream_on}, {AT(20), full_rate},
+		{AT(20), link_dead}, {AT(22), crawls}, {AT(60), crawls}, {AT(60), opens_noted}, {AT(60), link_step_1},
+		{AT(62), same_encoder}, {AT(62), link_good}, {AT(64), full_rate}, {AT(65), end});
+	RUN("a very bad link: a capture card crawls too", {AT(0), card_in}, {AT(0), stream_on}, {AT(5), full_rate},
+		{AT(5), link_dead}, {AT(7), crawls}, {AT(100), crawls}, {AT(100), link_good}, {AT(102), full_rate}, {AT(103), end});
+	RUN("a full processor for two minutes: 5 pictures a second all the time, all of them soon after", {AT(0), core_in},
+		{AT(0), stream_on}, {AT(20), full_rate}, {AT(20), core_full}, {AT(28), least}, {AT(140), least},
+		{AT(140), core_free}, {AT(160), full_rate}, {AT(161), end});
+	RUN("overheated: an MJPG camera is slowed, stopped at 100, back at 96", {AT(0), core_in}, {AT(0), stream_on},
+		{AT(20), full_rate}, {AT(20), hot_93}, {AT(23), slow_for_heat}, {AT(24), hot_101}, {AT(27), stopped_for_heat},
+		{AT(28), cool_97}, {AT(60), stopped_for_heat}, {AT(60), cool_80}, {AT(80), full_rate}, {AT(81), end});
+	RUN("overheated: the same stop for a capture card", {AT(0), card_in}, {AT(0), stream_on}, {AT(5), hot_91},
+		{AT(8), full_rate}, {AT(8), hot_93}, {AT(11), slow_for_heat}, {AT(11), hot_101}, {AT(14), stopped_for_heat},
+		{AT(15), cool_97}, {AT(60), stopped_for_heat}, {AT(60), cool_80}, {AT(63), full_rate}, {AT(64), end});
+	RUN("camera 2 quicker than the main video's output: waits for it, not 30 s", {AT(0), output_late}, {AT(0), card_in},
+		{AT(0), stream_on}, {AT(3), encoder_quietly_waits}, {AT(4), output_there}, {AT(5.5), pictures_now}, {AT(6), end});
 	/* Review of #89 */
 	rows_from_the_real_picture();
 	other.pictures_after = 1000 * (uint64_t)SEC;
@@ -1316,11 +1429,12 @@ int main(void)
 		free(ycc[i]);
 	free(g_jpg);
 	(void)remove(UH_PIP_CONF);
+	(void)remove(UH_PIP_RUN);
 	(void)remove(UH_PIP_USB_STATE);
 	if (g_failed) {
 		printf("uh_pip swap: %d failed\n", g_failed);
 		return 1;
 	}
-	puts("uh_pip swap: all passed");
+	printf("uh_pip swap: all passed (%d runs, part %d of %d)\n", g_ran, PART + 1, PARTS);
 	return 0;
 }
