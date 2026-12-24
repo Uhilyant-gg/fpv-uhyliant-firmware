@@ -134,6 +134,8 @@ class Meet:
         self.force_gone = None  # a faulty cloud: these, whatever the camera said
         self.ask = False  # a station left the camera's group: «ask now», until a look says what the camera holds
         self.gone_first = False
+        self.whole = False  # every PC of the group said its key and the camera holds each by name (group.js heard)
+        self.silent = False  # the cloud does not answer (its answer is lost)
         self.public = {CAMERA_ID: "198.51.100.20", HUB_ID: "203.0.113.5"}
         meet = self
 
@@ -173,6 +175,8 @@ class Meet:
                 if proof != parts[3]:
                     return self._send(403, {"error": "id"})
                 meet.looks.append((parts[3], body))
+                if meet.silent:
+                    return self._send(503, {"error": "down"})
                 answer = {"ip": "198.51.100.20", "letters": [x for x in meet.letters if x["from"] in body.get("want", [])]}
                 if "have" in body:
                     meet.ask = False
@@ -193,6 +197,8 @@ class Meet:
                     answer["bound"] = body["word"] in meet.words
                 if gone and not meet.gone_first:
                     answer["gone"] = gone
+                if meet.whole and "have" in body and not body.get("fly"):
+                    answer["whole"] = True
                 return self._send(200, answer)
 
             def do_PUT(self):
@@ -1720,6 +1726,16 @@ class UhwgTest(unittest.TestCase):
         self.fc(1, 300)
         self.run_uhwg("look", clock=300)
         self.assertIn("AAAAold", keys.read_text())
+        # on the ground, but the cloud has not said the list is whole (a PC of the group is not updated yet, or its
+        # named key is not on this camera): a key with no name may be that PC's only way in. Untouched.
+        self.fc(0, 400)
+        self.run_uhwg("look", clock=400)
+        self.assertIn("AAAAold", keys.read_text())
+        self.assertIn("AAAAbare", keys.read_text())
+        self.meet.whole = True
+        self.fc(1, 450)
+        self.run_uhwg("look", clock=450)
+        self.assertIn("AAAAold", keys.read_text(), "armed: untouched, whatever the cloud says")
         self.fc(0, 500)
         self.run_uhwg("look", clock=500)
         self.assertEqual(keys.read_text(), named)
@@ -1731,6 +1747,75 @@ class UhwgTest(unittest.TestCase):
         keys.write_text("ssh-ed25519 AAAAold stationkey\n")
         self.run_uhwg("look", clock=700)
         self.assertEqual(keys.read_text(), "ssh-ed25519 AAAAold stationkey\n")
+
+    def test_a_station_taken_away_while_the_list_is_not_whole_leaves_the_unnamed_keys(self):
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        keys.write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\nssh-ed25519 AAAAold\n")
+        self.put("etc/uhyliant/box.bound", "")
+        self.meet.gone = {N1}
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertEqual(set(self.peers_now()), {ST2})
+        self.assertEqual(keys.read_text(), f"ssh-ed25519 AAAAtwo uh-{N2}\nssh-ed25519 AAAAold\n")
+
+    def test_the_last_key_that_may_log_in_is_never_removed(self):
+        """Two PCs of one account once shared one key, written under one of them: taking that PC out of the group
+        would have left the camera with no login at all (there is no password here)."""
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        keys.write_text(f"ssh-ed25519 AAAAone uh-{N1}\n")
+        auth = self.root / "etc/dropbear/authorized_keys"
+        auth.parent.mkdir(parents=True, exist_ok=True)
+        auth.write_text(f"ssh-ed25519 AAAAone uh-{N1}\n")
+        self.meet.gone = {N1}
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertEqual(set(self.peers_now()), {ST2}, "its tunnel end is gone")
+        self.assertEqual(keys.read_text(), f"ssh-ed25519 AAAAone uh-{N1}\n", "the key stays: the only way in")
+        self.assertEqual(auth.read_text(), f"ssh-ed25519 AAAAone uh-{N1}\n")
+        # … and the camera goes on saying it holds it: no «доступ забрано ✓» for that station
+        self.fc(0, 101)
+        self.run_uhwg("watch-turn", clock=101)
+        self.assertEqual(self.meet.looks[-1][1]["keys"], [N1])
+        # another key is there: now it goes
+        keys.write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n")
+        self.fc(0, 300)
+        self.run_uhwg("look", clock=300)
+        self.assertEqual(keys.read_text(), f"ssh-ed25519 AAAAtwo uh-{N2}\n")
+        self.assertEqual(auth.read_text(), f"ssh-ed25519 AAAAtwo uh-{N2}\n")
+
+    def test_an_answer_that_did_not_come_is_asked_for_again_in_seconds_not_in_two_minutes(self):
+        self.direct()
+        (self.root / "etc/uhyliant/station_keys").write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n")
+        for t in range(100, 130):  # the first answer: the calm pace begins
+            self.fc(0, t)
+            self.run_uhwg("watch-turn", clock=t)
+        self.assertEqual(set(self.peers_now()), {ST1, ST2})
+        self.meet.gone, self.meet.ask, self.meet.silent = {N1}, True, False
+        gone_at = None
+        for t in range(130, 200):
+            self.meet.silent = 133 <= t < 150  # the cloud is down just when the camera says what it holds
+            self.fc(0, t)
+            self.station_rx(**{ST2: 5000 + t})
+            self.put("rx", str(t))
+            self.run_uhwg("watch-turn", clock=t)
+            if gone_at is None and set(self.peers_now()) == {ST2}:
+                gone_at = t
+        self.assertIsNotNone(gone_at)
+        self.assertLessEqual(gone_at, 150 + 12, "asked again some seconds after the cloud is back")
+
+    def test_what_may_log_in_is_made_anew_also_when_no_key_is_left_to_drop(self):
+        """A power cut between the two files: the list of keys was cut already, what may log in was not."""
+        root = self.root
+        (root / "etc/uhyliant").mkdir(parents=True, exist_ok=True)
+        (root / "etc/dropbear").mkdir(parents=True, exist_ok=True)
+        (root / "etc/uhyliant/station_keys").write_text(f"ssh-ed25519 AAAAone uh-{N1}\n")
+        (root / "etc/dropbear/authorized_keys").write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAold\n")
+        env = dict(os.environ, UH_ROOT=str(root), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+        done = subprocess.run([*os.environ.get("UHWG_SH", "sh").split(), str(UHKEYS), "named"], env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 4)
+        self.assertEqual((root / "etc/dropbear/authorized_keys").read_text(), f"ssh-ed25519 AAAAone uh-{N1}\n")
 
     def test_the_cloud_taking_the_camera_is_kept_and_forgotten_with_the_group(self):
         self.one_station()
