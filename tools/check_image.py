@@ -51,6 +51,7 @@ REQUIRED = [
     "usr/bin/curl",
     "etc/init.d/S60uhuvc",
     "usr/bin/uhusb",
+    "usr/bin/uhuvchold",
     "usr/bin/uhlastlog",
     "usr/bin/uhplanned",
     "etc/init.d/S03uhlastboot",

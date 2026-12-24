@@ -11,7 +11,8 @@
  * video's port: an older station would take the packets for its video (owner's black box 2026-12-16 15:12-15:20).
  *
  * Quality: the station's preset and the agent's link level (uh_usbdev.h, owner decision A: this stream gives way
- * first), given by uh_thermal_quality. GOP 1 s: a loss heals within a second with no key frame asked.
+ * first), given by uh_thermal_quality. GOP 1 s: a loss heals within a second with no key frame asked; with few pictures
+ * a whole one is asked for every UH_USB_KEY_US.
  *
  * uh_pip decides when: only while the station asked for it (?stream=1) and is not holding it (hold=1); when the
  * encoder cannot come up nothing is sent and uh_pip reports why (stream.error).
@@ -36,14 +37,14 @@ void uh_thermal_set_output(const void *video_output, uint16_t max_payload);
 int uh_thermal_open(uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h, uint32_t fps, char *err, int errlen);
 /* The hardware scaler is there (the encoder may take a smaller picture than the device's). */
 int uh_thermal_can_scale(void);
-/* Bitrate, pictures a second and a pause (uh_usb_stream_params); changes take effect at once. */
+/* Bitrate and pictures a second (uh_usb_stream_params); paused: the chip is overheated. Changes take effect at once. */
 void uh_thermal_quality(uint32_t kbps, uint32_t fps, int paused);
 /* The stream's port = the video's + delta (default 1). */
 void uh_thermal_set_port_delta(int delta);
 /* One USB picture (YUYV / UYVY packed, NV12, Y16, GREY) into the encoder; cx,cy,cw,ch: the part with a picture (the
  * grabber's black bands cut off, a thermal core's picture without its temperature rows; cw 0 = all), scaled to the
  * whole encoder picture where DIVP does it (YUYV / UYVY), else taken from cx,cy at the encoder's size. 0 = taken,
- * 1 = not wanted now (fewer pictures, a pause), -1 = failed. */
+ * 1 = not wanted now (fewer pictures, overheated), -1 = failed. */
 int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64_t pts_us, uint32_t cx, uint32_t cy,
 	uint32_t cw, uint32_t ch);
 /* The same for a picture made here (a USB camera's MJPG, decoded on the CPU), in two steps: is one wanted now — asked

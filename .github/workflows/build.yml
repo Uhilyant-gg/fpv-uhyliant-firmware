@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y -qq busybox
           mkdir -p /tmp/bb
           for a in $(busybox --list); do [ "$a" = curl ] || ln -sf "$(command -v busybox)" "/tmp/bb/$a"; done
-          PATH=/tmp/bb:$PATH UHWG_SH="busybox sh" python3 -m unittest tools/test_uhwg.py tools/test_uhircut.py tools/test_uhnetwatch.py tools/test_uhguard.py tools/test_uhusb.py tools/test_uhwbwatch.py tools/test_uhfc.py tools/test_uhssh.py tools/test_uhagent_boot.py tools/test_uhsettings.py tools/test_uhkeep.py -v
+          PATH=/tmp/bb:$PATH UHWG_SH="busybox sh" python3 -m unittest tools/test_uhwg.py tools/test_uhircut.py tools/test_uhnetwatch.py tools/test_uhguard.py tools/test_uhusb.py tools/test_uhwbwatch.py tools/test_uhfc.py tools/test_uhssh.py tools/test_uhagent_boot.py tools/test_uhsettings.py tools/test_uhkeep.py tools/test_watch_forks.py -v
       - name: USB video (own stream) core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_core             uhyliant/waybeam/tests/test_uh_pip_core.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c
@@ -42,8 +42,22 @@ jobs:
           /tmp/test_uh_usbdev
       - name: Camera 2 swapped (card, USB camera, card again; uh_pip.c itself with played devices)
         run: |
-          gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wno-format-truncation -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_swap uhyliant/waybeam/tests/test_uh_pip_swap.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm
-          /tmp/test_uh_pip_swap
+          # 54 scenarios in four parts side by side, each with its own files; a failure of any fails the step
+          pids=
+          for i in 0 1 2 3; do
+            { gcc -DPART=$i -DPARTS=4 -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wno-format-truncation -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_pip_swap$i uhyliant/waybeam/tests/test_uh_pip_swap.c uhyliant/waybeam/src/uh_pip_core.c uhyliant/waybeam/src/uh_usbdev.c uhyliant/waybeam/src/uh_mjpeg_core.c -lm && /tmp/test_uh_pip_swap$i; } &
+            pids="$pids $!"
+          done
+          for p in $pids; do wait "$p"; done
+      - name: Camera 2's picture settings, how much is asked of the device (uh_usbctl.c itself with a played device)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuhyliant/waybeam/tests/host -Iuhyliant/waybeam/include -o /tmp/test_uh_usbctl uhyliant/waybeam/tests/test_uh_usbctl.c uhyliant/waybeam/src/uh_usbctl_core.c -lpthread
+          /tmp/test_uh_usbctl
+      - name: A started USB device kept started (uhuvchold and the video service's side, two real processes)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all '-DUH_USBKEEP_SOCK="/tmp/uhuvchold-test.sock"' -Iuhyliant/waybeam/include -o /tmp/test_uh_usbkeep uhyliant/waybeam/tests/test_uh_usbkeep.c
+          /tmp/test_uh_usbkeep
+          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -Iuhyliant/waybeam/include -o /tmp/uhuvchold uhyliant/waybeam/src/uh_uvchold.c
       - name: Zone window core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_zone_core uhyliant/waybeam/tests/test_uh_zone_core.c uhyliant/waybeam/src/uh_zone_core.c
@@ -55,6 +69,10 @@ jobs:
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -o /tmp/test_uh_zone_core_arm uhyliant/waybeam/tests/test_uh_zone_core.c uhyliant/waybeam/src/uh_zone_core.c
           arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Os -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include -S -o - uhyliant/waybeam/src/uh_zone_core.c | grep -q 'vqshrun' || { echo 'NEON rows not built'; exit 1; }
           qemu-arm-static -cpu cortex-a7 /tmp/test_uh_zone_core_arm
+      - name: uhuvchold on ARM (the camera's Cortex-A7, under qemu)
+        run: |
+          arm-linux-gnueabihf-gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 '-DUH_USBKEEP_SOCK="/tmp/uhuvchold-test.sock"' -Iuhyliant/waybeam/include -o /tmp/test_uh_usbkeep_arm uhyliant/waybeam/tests/test_uh_usbkeep.c
+          qemu-arm-static -cpu cortex-a7 /tmp/test_uh_usbkeep_arm
       - name: Camera target tracker core (host tests, the owner's cases)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_track_core uhyliant/waybeam/tests/test_uh_track_core.c uhyliant/waybeam/src/uh_track_core.c -lm
@@ -95,7 +113,7 @@ jobs:
       - name: USB camera MJPG core on ARM with NEON (the same bytes as the plain C, under qemu)
         run: |
           A="-std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -static -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Iuhyliant/waybeam/include"
-          P="-Duh_mjpeg_new=plain_new -Duh_mjpeg_free=plain_free -Duh_mjpeg_decode=plain_decode -Duh_mjpeg_gov_start=plain_gov_start -Duh_mjpeg_gov_look=plain_gov_look -Duh_mjpeg_even_fps=plain_even_fps"
+          P="-Duh_mjpeg_new=plain_new -Duh_mjpeg_free=plain_free -Duh_mjpeg_decode=plain_decode -Duh_mjpeg_gov_start=plain_gov_start -Duh_mjpeg_gov_look=plain_gov_look -Duh_mjpeg_even_fps=plain_even_fps -Duh_heat_level=plain_heat_level -Duh_heat_raw_fps=plain_heat_raw_fps"
           arm-linux-gnueabihf-gcc $A -DUH_MJPEG_PLAIN_C $P -c -o /tmp/mjpeg_plain.o uhyliant/waybeam/src/uh_mjpeg_core.c
           arm-linux-gnueabihf-gcc $A -DUH_MJPEG_TWIN -o /tmp/test_uh_mjpeg_core_arm uhyliant/waybeam/tests/test_uh_mjpeg_core.c uhyliant/waybeam/src/uh_mjpeg_core.c /tmp/mjpeg_plain.o -lm
           arm-linux-gnueabihf-gcc $A -S -o - uhyliant/waybeam/src/uh_mjpeg_core.c | grep -q 'vqdmulh' || { echo 'NEON transform not built'; exit 1; }

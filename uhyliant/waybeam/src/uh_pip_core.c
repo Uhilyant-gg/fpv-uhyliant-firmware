@@ -14,6 +14,7 @@ void uh_pip_defaults(UhPipSettings *s)
 	s->stream = 0;
 	s->preset = UH_USB_PRESET_AUTO;
 	s->amin = s->amax = 0;
+	s->cap = 0;
 	s->kbps = UH_USB_STEP_KBPS_DEFAULT;
 	s->dev[0] = '\0';
 	s->level = UH_USB_LEVEL_TOP;
@@ -83,6 +84,7 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 	UhPipSettings next = *s;
 	char buf[256];
 	char *save = NULL, *item;
+	int level_said = 0, cap_said = 0;
 
 	if (err && errlen)
 		err[0] = '\0';
@@ -139,6 +141,13 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 				return -1;
 			}
 			next.level = val[0] - '0';
+			level_said = 1;
+		} else if (!strcmp(key, "cap")) {
+			if (parse_kbps(val, &next.cap)) {
+				snprintf(err, errlen, "cap must be 0 or %d..%d kbit/s", UH_USB_AUTO_KBPS_MIN, UH_USB_AUTO_KBPS_MAX);
+				return -1;
+			}
+			cap_said = 1;
 		} else if (!strcmp(key, "pdelta")) {
 			char *end = NULL;
 			long v = strtol(val, &end, 10);
@@ -152,6 +161,8 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 			return -1;
 		}
 	}
+	if (level_said && !cap_said)
+		next.cap = 0; /* an agent that knows no share: none is left behind by the one before it */
 	if (next.amin > next.amax)
 		next.amin = next.amax; /* both in one query: the lowest never over the highest */
 	if (next.preset == s->preset && next.amin == s->amin && next.amax == s->amax &&
@@ -159,7 +170,7 @@ int uh_pip_apply_query(const char *query, UhPipSettings *s, char *err, size_t er
 		/* only what is never kept changed (2: the own-stream wish, the link level, the port, the hold): nothing to
 		 * save */
 		int only = next.stream != s->stream || next.level != s->level || next.pdelta != s->pdelta ||
-			   next.hold != s->hold;
+			   next.hold != s->hold || next.cap != s->cap;
 		*s = next;
 		return only ? 2 : 0;
 	}
@@ -206,6 +217,48 @@ int uh_pip_settings_save(const char *path, const UhPipSettings *s)
 	return rename(tmp, path);
 }
 
+int uh_pip_run_save(const char *path, const UhPipSettings *s, uint32_t taken_s)
+{
+	char tmp[256];
+	FILE *f;
+
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	f = fopen(tmp, "w");
+	if (!f)
+		return -1;
+	fprintf(f, "taken=%u\nstream=%d\nhold=%d\npdelta=%d\nlevel=%d\ncap=%u\n", (unsigned)taken_s, s->stream, s->hold,
+		s->pdelta, s->level, (unsigned)s->cap); /* cap after level: a level alone drops it */
+	if (fclose(f) != 0)
+		return -1;
+	return rename(tmp, path);
+}
+
+int uh_pip_run_load(const char *path, UhPipSettings *s, uint32_t now_s)
+{
+	UhPipSettings next = *s;
+	unsigned taken = 0;
+	char line[64], err[64];
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f)) {
+		char *nl = strchr(line, '\n');
+		if (nl)
+			*nl = '\0';
+		if (sscanf(line, "taken=%u", &taken) == 1)
+			continue;
+		if (!strncmp(line, "stream=", 7) || !strncmp(line, "hold=", 5) || !strncmp(line, "pdelta=", 7) ||
+		    !strncmp(line, "level=", 6) || !strncmp(line, "cap=", 4))
+			(void)uh_pip_apply_query(line, &next, err, sizeof(err));
+	}
+	fclose(f);
+	if (!next.stream || (taken && now_s >= taken && now_s - taken < UH_PIP_RUN_S))
+		return 0;
+	*s = next;
+	return 1;
+}
+
 /* A device name into JSON: printable ASCII only, no quotes or backslashes (names come from USB descriptors). */
 static void json_safe(char *out, size_t n, const char *in)
 {
@@ -246,14 +299,15 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		"\"stream\":{\"wanted\":%s,\"on\":%s,\"pt\":99,\"kbps\":%u,\"fps\":%.1f,\"kbpsReal\":%.0f,\"ms\":%.2f,"
 		"\"errors\":%u,\"error\":\"%s\",\"w\":%u,\"h\":%u,\"fpsSet\":%u,\"paused\":%s,\"pdelta\":%d},"
 		"\"preset\":\"%s\",\"ladder\":true,\"anyKbps\":true,\"amin\":%u,\"amax\":%u,"
-		"\"dev\":\"%s\",\"level\":%d,\"hold\":%s,\"devices\":[",
+		"\"dev\":\"%s\",\"level\":%d,\"cap\":%u,\"full\":%u,\"hold\":%s,\"devices\":[",
 		st->usb.present ? "true" : "false", st->usb.supported ? "true" : "false", name, fmt,
 		st->usb.width, st->usb.height, st->usb.fps, uh_usb_kind_name(st->usb.kind), st->usb.id,
 		st->src_fps, st->ms, st->crop.x, st->crop.y,
 		st->crop.w, st->crop.h, error, st->set.stream ? "true" : "false", st->stream_on ? "true" : "false",
 		st->stream_kbps, st->stream_fps, st->stream_kbps_real, st->stream_ms, st->stream_errors, serr,
 		st->stream_w, st->stream_h, st->stream_fps_set, st->stream_paused ? "true" : "false", st->set.pdelta,
-		uh_usb_preset_name(st->set.preset, st->set.kbps, pname, sizeof(pname)), (unsigned)st->set.amin, (unsigned)st->set.amax, st->set.dev, st->set.level, st->set.hold ? "true" : "false");
+		uh_usb_preset_name(st->set.preset, st->set.kbps, pname, sizeof(pname)), (unsigned)st->set.amin, (unsigned)st->set.amax, st->set.dev, st->set.level,
+		(unsigned)st->set.cap, (unsigned)st->full, st->set.hold ? "true" : "false");
 	if (len < 0 || (size_t)len >= n)
 		return -1;
 	for (int i = 0; i < st->ndevs && i < UH_PIP_DEVS; i++) {
@@ -281,6 +335,11 @@ int uh_pip_status_json(char *buf, size_t n, const UhPipStatus *st)
 		int add = snprintf(m, sizeof(m), ",\"mjpg\":{\"half\":%s,\"fps\":%u,\"ms\":%.1f,\"bad\":%u,\"why\":\"%.4s\"}",
 			st->mjpg.half ? "true" : "false", st->mjpg.fps, st->mjpg.ms, st->mjpg.bad,
 			st->mjpg.why ? st->mjpg.why : "");
+		len = append(buf, n, len, m, add, sizeof(m));
+	}
+	{ /* there at all = this firmware never pauses camera 2 for the link or the processor */
+		char m[24];
+		int add = snprintf(m, sizeof(m), ",\"slow\":\"%.4s\"", st->slow ? st->slow : "");
 		len = append(buf, n, len, m, add, sizeof(m));
 	}
 	/* what the devices offer that give no raw picture: as many as there is room for */

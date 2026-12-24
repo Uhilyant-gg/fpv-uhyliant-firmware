@@ -15,7 +15,8 @@
  *    підтримується» with the reason;
  *  - the second stream's quality (uh_usb_stream_params): the station's preset «Авто / Мінімум / Баланс / Максимум»
  *    scaled to the device's own resolution, and the agent's link level (owner decision A: on a weak link the second
- *    stream gives way FIRST: bitrate, then frames, then a pause; back by itself when the link recovers);
+ *    stream gives way FIRST: bitrate, then a smaller picture, then UH_USB_CRAWL_FPS frames a second, never none
+ *    (owner 2026-12-24: «замість паузи сповільнити»); back by itself when the link recovers);
  *  - Y16 → 8-bit luma with auto contrast (2 %…98 % of a sampled histogram, smoothed so it does not flicker).
  */
 
@@ -67,6 +68,9 @@ typedef struct {
 
 /* What the device is and which of its formats/sizes is taken. */
 void uh_usb_classify(const UhUsbInfo *in, UhUsbChoice *out);
+/* The picture's own rows in a frame of w x h as the device really sends it (a thermal core's stacked frame: without its
+ * temperature rows; anything else: h). For a stream that runs at another size than the one that would be chosen now. */
+uint32_t uh_usb_image_rows(int kind, uint32_t w, uint32_t h);
 /* Which of the n plugged in devices is used: the pilot's choice (want, "vvvv:pppp") while it is there, else the first
  * one that gives a picture we take, else the first one (the station says why not). -1 = none. */
 typedef struct {
@@ -91,10 +95,15 @@ enum { UH_USB_PRESET_AUTO = 0, UH_USB_PRESET_MIN = 1, UH_USB_PRESET_BAL = 2, UH_
 #define UH_USB_PRESET_STEP 4
 #define UH_USB_PRESET_LAST UH_USB_PRESET_STEP
 #define UH_USB_STEP_KBPS_DEFAULT 1024
-#define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 a smaller picture, 0 paused */
+#define UH_USB_LEVEL_TOP 3 /* the agent's link level: 3 the preset's full, 2 less bitrate, 1 a smaller picture, 0 the crawl */
+/* Level 0 (a very bad link, or no station heard): never a pause (owner 2026-12-24). So few pictures and so little bitrate
+ * (the encoder's floor) that the main video loses nothing: the agent keeps the whole budget camera 2 has at its full
+ * level out of the main video's bitrate at every level. The first picture after an outage is there with the main video's. */
+#define UH_USB_CRAWL_FPS 5
+#define UH_USB_CRAWL_KBPS 64
 
 typedef struct {
-	int paused;          /* no pictures now (a very bad link); the encoder stays open */
+	int paused;          /* no pictures now: the chip is overheated (uh_pip.c; never the link, never the processor) */
 	uint32_t w, h;       /* the encoder's picture (the device's own, halved for «Мінімум» when it is big) */
 	uint32_t fps;        /* pictures given to the encoder each second */
 	uint32_t kbps;       /* the stream's bitrate */
@@ -106,12 +115,20 @@ void uh_usb_stream_params(int preset, int level, uint32_t src_w, uint32_t src_h,
 	UhUsbStream *out);
 /* The same with what the station sets (owner 2026-12-17): a step's bitrate (UH_USB_PRESET_STEP, step_kbps) and
  * «Авто»'s limits («Авто 1» / «Авто 2», each its own lowest and highest, kbit/s): «Авто» with amax > 0 runs between
- * them — the highest on a good link, then half, then a quarter and a smaller picture (never under amin), then a pause;
+ * them — the highest on a good link, then half, then a quarter and a smaller picture (never under amin), then the crawl;
  * the device's frames kept. amax 0 = the firmware's own «Авто». */
 #define UH_USB_AUTO_KBPS_MIN 64
 #define UH_USB_AUTO_KBPS_MAX 20000
 void uh_usb_stream_params_lim(int preset, uint32_t step_kbps, int level, uint32_t amin, uint32_t amax, uint32_t src_w,
 	uint32_t src_h, uint32_t src_fps, int can_scale, UhUsbStream *out);
+/* The agent's share of the channel (cap, kbit/s; 0 = none) onto «Авто»'s stream *s: only its bitrate and frames, never the
+ * picture's size, so a new share never opens the encoder anew. A share of UH_USB_CRAWL_KBPS is the crawl. A step chosen
+ * by hand is not touched. */
+void uh_usb_stream_cap(int preset, uint32_t cap, UhUsbStream *s);
+/* What camera 2 can use at its best, kbit/s: a step's bitrate; «Авто»: its highest, but no more than this picture needs
+ * (a 256x192 thermal has no use for megabits: the rest is the main video's). */
+uint32_t uh_usb_stream_full(int preset, uint32_t step_kbps, uint32_t amin, uint32_t amax, uint32_t src_w, uint32_t src_h,
+	uint32_t src_fps);
 /* "auto", "min", "bal", "max" ↔ UH_USB_PRESET_*, "k<kbit/s>" → UH_USB_PRESET_STEP with *kbps (may be NULL); -1 for
  * anything else. */
 int uh_usb_preset_parse(const char *v, uint32_t *kbps);
@@ -127,6 +144,20 @@ typedef struct {
 } UhUsbPace;
 /* 1 = this picture (its own time) goes on; want_fps 0 = every one. */
 int uh_usb_pace(UhUsbPace *p, uint64_t pts_us, uint32_t want_fps);
+
+/* The encoder is told a new bitrate only because the number of pictures changed (it spreads its bits over the rate it
+ * was opened for): have = what it runs at, need = what the pictures coming now would need, kbit/s; since_us = since it
+ * was last told, gap_us = the least time between two raises. Every new bitrate makes the encoder begin with a whole
+ * picture (bench 2.1.48, 2.1.49: one every 3,5 s was the jerking), so only a real step: down (more pictures come, the
+ * stream would go over what the link was promised) from a tenth, at once; up (fewer pictures, the stream is only
+ * thinner than it may be) from a quarter, and not sooner than gap_us after the last change. 1 = tell it. */
+#define UH_USB_RATE_DOWN_PCT 10
+#define UH_USB_RATE_UP_PCT 25
+int uh_usb_rate_step(uint32_t have, uint32_t need, uint64_t since_us, uint64_t gap_us);
+/* A whole picture (the only place a decoder can begin at, or heal after a loss) is due: the encoder makes one every
+ * open_fps pictures = a second at its full rate, but every 5 s at 5 a second. since_us = since the last one. */
+#define UH_USB_KEY_US 2000000u
+int uh_usb_key_due(uint32_t open_fps, uint32_t want_fps, uint64_t since_us);
 
 /* Y16 (little endian, any bit depth) → 8-bit luma 16…235 with auto contrast. *lo / *hi carry the range between
  * frames (start them at 0 / 0): they follow the picture smoothly. */

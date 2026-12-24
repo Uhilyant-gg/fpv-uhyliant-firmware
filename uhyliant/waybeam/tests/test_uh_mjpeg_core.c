@@ -346,10 +346,10 @@ static void test_gov(void)
 	CHECK(g.fps == UH_MJPEG_FPS_START, "a careful start");
 	fly(&g, 20, 9, 45, 70, 25); /* room for all: 45 + 22 % */
 	CHECK(g.fps == 25 && g.why == UH_MJPEG_FREE, "all 25: %u", g.fps);
-	fly(&g, 2, 9, 70, 70, 25); /* the main video needs more, for longer than one second: fewer pictures… */
-	CHECK(g.fps < 25 && g.why == UH_MJPEG_CPU, "two seconds later: %u", g.fps);
-	fly(&g, 6, 9, 70, 70, 25); /* …15 % left = 16 */
-	CHECK(g.fps >= 14 && g.fps <= 17 && g.why == UH_MJPEG_CPU, "fewer pictures: %u", g.fps);
+	fly(&g, 2, 9, 70, 70, 25); /* the main video needs more: two seconds of it move nothing (bench 2.1.49)… */
+	CHECK(g.fps == 25 && g.why == UH_MJPEG_FREE, "two seconds later: %u", g.fps);
+	fly(&g, 40, 9, 70, 70, 25); /* …for longer: fewer pictures, 15 % left = 16 */
+	CHECK(g.fps >= 14 && g.fps <= 19 && g.why == UH_MJPEG_CPU, "fewer pictures: %u", g.fps);
 	/* bench 2.1.48 bug 3: one busy second (96 %) stopped the thermal camera for 15 s, three times in ten minutes */
 	fly(&g, 1, 9, 96, 70, 25);
 	CHECK(g.fps >= UH_MJPEG_FPS_MIN, "one busy second is no pause: %u", g.fps);
@@ -357,18 +357,16 @@ static void test_gov(void)
 	CHECK(g.fps >= 14, "and forgotten in seconds: %u", g.fps);
 	fly(&g, 3, 9, 88, 70, 25); /* nothing left: the least first… */
 	CHECK(g.fps == UH_MJPEG_FPS_MIN && g.why == UH_MJPEG_CPU, "the least first: %u", g.fps);
-	fly(&g, 6, 9, 88, 70, 25);
-	CHECK(g.fps == 0 && g.why == UH_MJPEG_CPU, "then a pause: %u", g.fps);
-	fly(&g, 1, 9, 60, 70, 25);
-	CHECK(g.fps == 0, "not back at the first quiet second");
-	fly(&g, 7, 9, 60, 70, 25);
-	CHECK(g.fps >= UH_MJPEG_FPS_MIN, "back in seconds: %u", g.fps);
-	fly(&g, 60, 9, 60, 70, 25);
+	for (int i = 0; i < 600; i++) { /* …and it stays: never a pause for the processor (owner 2026-12-24) */
+		fly(&g, 1, 9, 88, 70, 25);
+		CHECK(g.fps == UH_MJPEG_FPS_MIN && g.why == UH_MJPEG_CPU, "the least for as long as it takes: %u", g.fps);
+	}
+	fly(&g, 100, 9, 60, 70, 25); /* (slower than it fell: the rate that filled the core is neared with care) */
 	CHECK(g.fps == 25, "back by itself: %u", g.fps);
-	fly(&g, 2, 9, 96, 70, 25); /* a full core: the main video gets all but the least at once */
+	fly(&g, 3, 9, 96, 70, 25); /* a full core: the main video gets all but the least within three seconds */
 	CHECK(g.fps == UH_MJPEG_FPS_MIN, "a full core: %u", g.fps);
-	fly(&g, UH_MJPEG_OVER_S, 9, 96, 70, 25);
-	CHECK(g.fps == 0, "a core full for long: %u", g.fps);
+	fly(&g, 600, 9, 100, 70, 25);
+	CHECK(g.fps == UH_MJPEG_FPS_MIN, "a core full for ten minutes: %u", g.fps);
 	/* a cheaper picture (a small thermal core) on a busy camera: all its frames */
 	uh_mjpeg_gov_start(&g);
 	fly(&g, 20, 3, 72, 70, 25);
@@ -386,7 +384,37 @@ static void test_gov(void)
 		fly(&g, 1, 20, 62, 70, 25);
 		CHECK(g.fps == prev, "swings: %u after %u", g.fps, prev);
 	}
-	/* heat: fewer, then a pause, back a few degrees lower */
+	/* bench 2.1.49: the camera's service programs load the core in bursts, 68-80 % by the second, 8,5 ms a picture:
+	 * the old guard moved the rate (and the encoder's bitrate with it) every 3,5 s. Now: it settles and stays */
+	uh_mjpeg_gov_start(&g);
+	{
+		unsigned seed = 7, changes = 0;
+		uint32_t lo = 100, hi = 0;
+		for (int i = 0; i < 2580; i++) {
+			seed = seed * 1103515245u + 12345u;
+			prev = g.fps;
+			fly(&g, 1, 8.5, 68 + (int)((seed >> 16) % 13), 70, 25);
+			if (i >= 30) {
+				changes += g.fps != prev;
+				lo = g.fps < lo ? g.fps : lo;
+				hi = g.fps > hi ? g.fps : hi;
+			}
+		}
+		printf("bursts 68-80 %%: %u changes in 43 min, %u-%u fps\n", changes, lo, hi);
+		CHECK(changes <= 20, "the rate moved %u times in 43 min (747 on the bench)", changes);
+		CHECK(lo >= 9 && hi <= 18, "%u-%u fps", lo, hi);
+	}
+	/* a slow drift is followed: 60 -> 76 % over a minute, and back */
+	uh_mjpeg_gov_start(&g);
+	fly(&g, 30, 8.5, 60, 70, 25);
+	CHECK(g.fps == 25, "room for all: %u", g.fps);
+	for (int i = 0; i <= 16; i++)
+		fly(&g, 4, 8.5, 60 + i, 70, 25);
+	fly(&g, 30, 8.5, 76, 70, 25);
+	CHECK(g.fps >= 9 && g.fps <= 12 && g.why == UH_MJPEG_CPU, "followed down: %u", g.fps);
+	fly(&g, 60, 8.5, 60, 70, 25);
+	CHECK(g.fps == 25 && g.why == UH_MJPEG_FREE, "and up again: %u", g.fps);
+	/* heat: fewer, then the one real stop, back a few degrees lower */
 	uh_mjpeg_gov_start(&g);
 	fly(&g, 20, 6, 40, 85, 25);
 	CHECK(g.fps == 25, "85 C: %u", g.fps);
@@ -397,9 +425,28 @@ static void test_gov(void)
 	fly(&g, 1, 6, 40, 93, 25);
 	CHECK(g.fps == UH_MJPEG_HOT_FPS, "93 C: %u", g.fps);
 	fly(&g, 1, 6, 40, 101, 25);
-	CHECK(g.fps == 0 && g.why == UH_MJPEG_HEAT, "101 C: a pause");
+	CHECK(g.fps == 0 && g.why == UH_MJPEG_HEAT, "101 C: stopped");
+	fly(&g, 30, 6, 40, 97, 25);
+	CHECK(g.fps == 0 && g.why == UH_MJPEG_HEAT, "97 C: still stopped");
+	fly(&g, 1, 6, 40, 96, 25);
+	CHECK(g.fps >= UH_MJPEG_FPS_MIN && g.fps <= UH_MJPEG_HOT_FPS && g.why == UH_MJPEG_HEAT, "96 C: again, slowly: %u", g.fps);
 	fly(&g, 40, 6, 40, 75, 25);
 	CHECK(g.fps == 25 && g.why == UH_MJPEG_FREE, "cool again: %u", g.fps);
+	/* the link takes the pictures away and gives them back: at once, not step by step */
+	uh_mjpeg_gov_start(&g);
+	fly(&g, 20, 9, 45, 70, 25);
+	fly(&g, 60, 9, 45, 70, 5);
+	CHECK(g.fps == 5 && g.why == UH_MJPEG_FREE, "the link wants 5: %u", g.fps);
+	fly(&g, 1, 9, 45, 70, 25);
+	CHECK(g.fps == 25, "the link is back: %u", g.fps);
+	fly(&g, 30, 9, 72, 70, 5);
+	fly(&g, 1, 9, 72, 70, 25); /* …only as far as there is room by now */
+	CHECK(g.fps < 25 && g.fps >= 5, "the link is back, the core busier: %u", g.fps);
+	/* a camera 2 with a raw picture: only the hot levels touch it */
+	CHECK(uh_heat_raw_fps(uh_heat_level(0, 91), 25) == 25 && uh_heat_raw_fps(uh_heat_level(0, 92), 25) == 8 &&
+		uh_heat_raw_fps(2, 5) == 5 && uh_heat_raw_fps(uh_heat_level(2, 100), 25) == 0 &&
+		uh_heat_raw_fps(uh_heat_level(3, 97), 25) == 0 && uh_heat_raw_fps(uh_heat_level(3, 96), 25) == 8 &&
+		uh_heat_level(1, 0) == 1, "heat, a raw picture");
 	/* the preset wants 15, the device gives 9: no more than that, and not «held back» */
 	uh_mjpeg_gov_start(&g);
 	fly(&g, 20, 6, 40, 70, 9);
@@ -416,6 +463,50 @@ static void test_gov(void)
 	CHECK(uh_mjpeg_even_fps(50, 25) == 25 && uh_mjpeg_even_fps(50, 20) == 17 && uh_mjpeg_even_fps(25, 20) == 13, "even");
 	CHECK(uh_mjpeg_even_fps(30, 9) == 8 && uh_mjpeg_even_fps(25, 25) == 25 && uh_mjpeg_even_fps(0, 9) == 9 &&
 		uh_mjpeg_even_fps(25, 0) == 0, "even");
+}
+
+/* Recorded on E3822A with 2.1.50 (bench 2026-12-24, /proc/stat every 10 s: % of the core without camera 2; the first
+ * seconds are the camera's own log, «the rest of the core 93 %»). 2.1.50 paused or starved camera 2 in every one. */
+typedef struct {
+	const char *name;
+	int first_s, first;  /* the peak: so many seconds at so many % */
+	int n, others[8];    /* then every 10 s */
+	double ms;
+	int was_paused;      /* s, on the bench */
+} Trace;
+
+static void test_traces(void)
+{
+	static const Trace T[] = {
+		{"power-on 5 (09:06)", 7, 93, 8, {76, 55, 49, 49, 52, 49, 34, 38}, 8.5, 63},
+		{"power-on 2 (09:01)", 8, 88, 7, {81, 52, 56, 48, 57, 54, 55}, 8.3, 51},
+		{"power-on 3 (09:03)", 7, 84, 6, {67, 44, 49, 49, 45, 48}, 8.2, 45},
+		{"camera restart (08:57)", 7, 86, 7, {79, 42, 45, 46, 47, 43, 53}, 8.6, 36},
+		{"after a 5 s outage (09:51)", 6, 92, 4, {73, 36, 35, 35}, 8.3, 45},
+		/* not paused, but held at about 5 pictures a second for more than 70 s (their peaks are not in the log: 90 %) */
+		{"power-on 4 (09:04)", 7, 90, 5, {84, 64, 60, 53, 45}, 8.5, 0},
+		{"camera restart (10:02)", 7, 90, 6, {62, 45, 33, 34, 34, 37}, 8.5, 0},
+	};
+	for (size_t t = 0; t < sizeof(T) / sizeof(T[0]); t++) {
+		UhMjpegGov g;
+		uint32_t least = 100;
+		int all_at = -1, s = 0, changes = 0;
+		uh_mjpeg_gov_start(&g);
+		for (; s < T[t].first_s + T[t].n * 10; s++) {
+			uint32_t was = g.fps;
+			fly(&g, 1, T[t].ms, s < T[t].first_s ? T[t].first : T[t].others[(s - T[t].first_s) / 10], 63, 25);
+			least = g.fps < least ? g.fps : least;
+			changes += g.fps != was;
+			if (g.fps == 25 && all_at < 0)
+				all_at = s + 1 - T[t].first_s;
+		}
+		printf("%s: never under %u fps, all 25 %d s after the peak, %d changes (2.1.50: %d s without a picture)\n",
+			T[t].name, least, all_at, changes, T[t].was_paused);
+		CHECK(least >= UH_MJPEG_FPS_MIN, "%s: %u fps", T[t].name, least);
+		CHECK(all_at >= 0 && all_at <= 25, "%s: all frames %d s after the peak", T[t].name, all_at);
+		CHECK(g.fps == 25, "%s: ends at %u", T[t].name, g.fps);
+		CHECK(changes <= 8, "%s: %d changes", T[t].name, changes);
+	}
 }
 
 /* Another program's JPEG, and the picture (PPM) another program makes of it: ours as good as the same, colours too. */
@@ -475,6 +566,7 @@ int main(int c, char **v)
 	test_cut(m);
 	test_broken_data(m, c >= 2 ? atoi(v[1]) : 2000);
 	test_gov();
+	test_traces();
 	uh_mjpeg_free(m);
 #ifdef UH_MJPEG_TWIN
 	plain_free(twin);

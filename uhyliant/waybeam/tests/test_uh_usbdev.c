@@ -336,13 +336,19 @@ static void test_auto_yields_first(void)
 	/* a thermal core's 9 frames stay 9; no scaler: the frames still stay (owner: smooth over sharp) */
 	uh_usb_stream_params(UH_USB_PRESET_AUTO, 1, 720, 576, 25, 0, &s);
 	assert(s.fps == 25 && s.w == 720);
-	uh_usb_stream_params(UH_USB_PRESET_AUTO, 0, 720, 576, 25, 1, &s); /* then a pause */
-	assert(s.paused);
-	/* a preset chosen by hand stays, paused only on a very bad link */
+	uh_usb_stream_params(UH_USB_PRESET_AUTO, 0, 720, 576, 25, 1, &s); /* then the crawl, never a pause (owner 2026-12-24) */
+	assert(!s.paused && s.fps == UH_USB_CRAWL_FPS && s.kbps == UH_USB_CRAWL_KBPS && s.w == 352 && s.h == 288);
+	uh_usb_stream_params(UH_USB_PRESET_AUTO, 0, 256, 192, 3, 1, &s); /* a device slower than that: its own */
+	assert(!s.paused && s.fps == 3 && s.w == 256);
+	/* a preset chosen by hand stays, slowed only on a very bad link: its picture's size too (no new encoder) */
 	uh_usb_stream_params(UH_USB_PRESET_MAX, 1, 720, 576, 25, 1, &s);
 	assert(!s.paused && s.kbps == 1000);
 	uh_usb_stream_params(UH_USB_PRESET_MAX, 0, 720, 576, 25, 1, &s);
-	assert(s.paused);
+	assert(!s.paused && s.fps == 5 && s.kbps == 64 && s.w == 720);
+	/* whole pictures: as the encoder makes them at its rate, by time when few come */
+	assert(!uh_usb_key_due(25, 25, 9000000) && !uh_usb_key_due(25, 13, 9000000) && !uh_usb_key_due(9, 5, 9000000));
+	assert(!uh_usb_key_due(25, 5, 1900000) && uh_usb_key_due(25, 5, 2000000) && uh_usb_key_due(25, 8, 2100000));
+	assert(!uh_usb_key_due(25, 0, 9000000));
 }
 
 static uint32_t step_of(const char *name)
@@ -380,11 +386,11 @@ static void test_steps(void)
 	/* a 256x192 thermal core at 9 frames: never halved, its own 9 */
 	step("k100", 3, 256, 192, 9, &s);
 	assert(s.kbps == 100 && s.fps == 9 && s.w == 256 && s.h == 192);
-	/* by hand: the link level pauses it only at 0 */
+	/* by hand: the link level slows it only at 0 */
 	step("k1946", 1, 720, 576, 25, &s);
 	assert(!s.paused && s.kbps == 1946);
 	step("k1946", 0, 720, 576, 25, &s);
-	assert(s.paused);
+	assert(!s.paused && s.fps == 5 && s.kbps == 64 && s.w == 720 && s.h == 576);
 	/* a step with no bitrate: 1 Mbit/s */
 	uh_usb_stream_params(UH_USB_PRESET_STEP, 3, 720, 576, 25, 1, &s);
 	assert(s.kbps == UH_USB_STEP_KBPS_DEFAULT);
@@ -401,7 +407,7 @@ static void test_auto_limits(void)
 	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 1, 100, 1229, 720, 576, 25, 1, &s);
 	assert(s.kbps == 307 && s.w == 352 && s.h == 288 && s.fps == 25);
 	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 0, 100, 1229, 720, 576, 25, 1, &s);
-	assert(s.paused);
+	assert(!s.paused && s.fps == 5 && s.kbps == 64 && s.w == 352 && s.h == 288); /* the size of the step above */
 	/* never under the lowest; under 0,2 at most 15 frames */
 	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 1, 600, 1229, 720, 576, 25, 1, &s);
 	assert(s.kbps == 600);
@@ -417,6 +423,45 @@ static void test_auto_limits(void)
 	assert(!memcmp(&s, &old, sizeof(s)));
 	uh_usb_stream_params_lim(UH_USB_PRESET_STEP, 100, 3, 100, 1229, 720, 576, 25, 1, &s);
 	assert(s.kbps == 100);
+}
+
+/* The agent's share of the channel (owner 2026-12-24: the camera on the full screen first). */
+static UhUsbStream shared(int preset, uint32_t step, int level, uint32_t amax, uint32_t cap)
+{
+	UhUsbStream s;
+	uh_usb_stream_params_lim(preset, step, level, 100, amax, 720, 576, 25, 1, &s);
+	uh_usb_stream_cap(preset, cap, &s);
+	return s;
+}
+
+static void test_the_agents_share(void)
+{
+	UhUsbStream s = shared(UH_USB_PRESET_AUTO, 0, 3, 6144, 0), whole = s;
+	assert(s.kbps == 6144 && s.fps == 25);
+	/* only the bitrate and the frames: a picture of another size would open the encoder anew at every swap */
+	static const struct { uint32_t cap, kbps, fps; } T[] = {
+		{9000, 6144, 25}, {3000, 3000, 25}, {500, 500, 25}, {199, 199, 15}, {100, 100, 15}, {64, 64, 5}};
+	for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+		s = shared(UH_USB_PRESET_AUTO, 0, 3, 6144, T[i].cap);
+		assert(s.kbps == T[i].kbps && s.fps == T[i].fps && s.w == whole.w && s.h == whole.h && !s.paused);
+	}
+	/* the share wins over the station's lowest; the link's crawl stays; a step by hand is not touched */
+	uh_usb_stream_params_lim(UH_USB_PRESET_AUTO, 0, 3, 1000, 6144, 720, 576, 25, 1, &s);
+	uh_usb_stream_cap(UH_USB_PRESET_AUTO, 300, &s);
+	assert(s.kbps == 300);
+	s = shared(UH_USB_PRESET_AUTO, 0, 0, 6144, 3000);
+	assert(s.kbps == 64 && s.fps == 5);
+	s = shared(UH_USB_PRESET_STEP, 2560, 3, 6144, 300);
+	assert(s.kbps == 2560 && s.fps == 25);
+	/* what it can use at most: no more than the picture needs */
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 256, 192, 25) == 360);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 256, 192, 9) == 350);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 720, 576, 25) == 3037);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 1229, 720, 576, 25) == 1229);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 1000, 6144, 256, 192, 25) == 1000);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 100, 6144, 640, 512, 50) == 2400); /* 50 a second: sent at 25 */
+	assert(uh_usb_stream_full(UH_USB_PRESET_STEP, 4096, 100, 6144, 256, 192, 25) == 4096);
+	assert(uh_usb_stream_full(UH_USB_PRESET_AUTO, 0, 0, 0, 720, 576, 25) >= 350);
 }
 
 static void test_y16(void)
@@ -488,9 +533,53 @@ static void test_pace(void)
 	assert(uh_usb_pace(&p, 6, 0)); /* no limit */
 }
 
+/* bench 2.1.49: 747 new bitrates in 43 min, each one a whole picture. Only a real step is told to the encoder. */
+static void test_rate_step(void)
+{
+	const uint64_t gap = 5000000, long_ago = 60000000;
+	assert(!uh_usb_rate_step(400, 400, long_ago, gap));
+	/* fewer pictures (25 -> 22 of 25): 454 instead of 400, the stream is only a little thinner: left alone */
+	assert(!uh_usb_rate_step(400, 454, long_ago, gap));
+	assert(!uh_usb_rate_step(400, 499, long_ago, gap));
+	assert(uh_usb_rate_step(400, 500, long_ago, gap)); /* a quarter: told… */
+	assert(!uh_usb_rate_step(400, 800, gap - 1, gap)); /* …but not twice within the gap */
+	assert(uh_usb_rate_step(400, 800, gap, gap));
+	/* more pictures again: the stream would be over what the link was promised: from a tenth, at once */
+	assert(!uh_usb_rate_step(800, 730, 0, gap));
+	assert(uh_usb_rate_step(800, 720, 0, gap));
+	assert(uh_usb_rate_step(800, 400, 0, gap));
+	assert(uh_usb_rate_step(0, 400, 0, gap)); /* nothing set yet */
+	{
+		/* a number of pictures that wobbles by one or two (22…25 of 25, by the second): the stream is at most an
+		 * eighth thinner than it may be, and the encoder is left in peace; 2.1.49 told it every change */
+		uint32_t have = 400, told = 0, told_old = 0, old_have = 400;
+		uint64_t at = 0, old_at = 0;
+		unsigned seed = 3;
+		for (uint64_t t = 0; t < 2580; t++) {
+			uint32_t fps, need;
+			seed = seed * 1103515245u + 12345u;
+			fps = 22 + (seed >> 16) % 4;
+			need = 400 * 25 / fps;
+			if (uh_usb_rate_step(have, need, (t - at) * 1000000, gap)) {
+				have = need;
+				at = t;
+				told++;
+			}
+			if (need != old_have && (need < old_have || (t - old_at) * 1000000 >= gap)) { /* 2.1.49 */
+				old_have = need;
+				old_at = t;
+				told_old++;
+			}
+		}
+		printf("pictures wobbling 22-25 a second: %u new bitrates in 43 min (2.1.49: %u)\n", told, told_old);
+		assert(told == 0 && told_old > 300);
+	}
+}
+
 int main(void)
 {
 	test_pace();
+	test_rate_step();
 	test_grabber();
 	test_capture_cards();
 	test_pick();
@@ -503,6 +592,7 @@ int main(void)
 	test_auto_yields_first();
 	test_steps();
 	test_auto_limits();
+	test_the_agents_share();
 	test_y16();
 	puts("uh_usbdev: all passed");
 	return 0;

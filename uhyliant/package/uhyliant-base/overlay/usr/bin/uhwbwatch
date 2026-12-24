@@ -28,7 +28,11 @@
 # restart of the camera with its reason noted (uhplanned video), then none for an hour of running, whatever happens.
 # Waybeam's log is in RAM and grows only so far (LOG_MAX; S95waybeam appends, so it can be emptied while it is written).
 # State: /tmp/uhwbwatch.state (restarts=, last= uptime of the last start, down= seconds gone now, frozen= seconds the
-# running encoder gave no frames now, frozen_restarts= restarts for that).
+# running encoder gave no frames now, frozen_restarts= restarts for that); written when it changed.
+# Few processes (2026-12-23, bench 2.1.49: this watcher started 20-25 a second, 41 % of all the camera's): a look
+# with the video running starts one (awk for the encoder's frames) and pidof once in FULL looks. The numbers between
+# the looks stay in the shell (`tick` alone keeps them in /tmp/uhwbwatch.work); the uptime and the service's
+# processes are read from /proc by the shell itself; a firmware update is asked about only when it would change the look.
 #
 #   uhwbwatch          watch (S96uhwbwatch)
 #   uhwbwatch tick     one look (tests)
@@ -40,6 +44,8 @@ LOG=${UHWB_LOG:-/tmp/waybeam.log}
 STEP=${UHWB_STEP:-1}
 GRACE_S=${UHWB_GRACE_S:-60}
 VENC=${UHWB_VENC:-/proc/mi_modules/mi_venc/mi_venc0}
+PROC=${UHWB_PROC:-/proc}
+FULL=10 # pidof is asked every this many looks though nothing changed (a process more, none gone)
 DOWN_S=2
 FROZEN_S=${UHWB_FROZEN_S:-8}
 FROZEN_AGE_S=${UHWB_FROZEN_AGE_S:-25}
@@ -59,29 +65,40 @@ PLANNED=$DIR/video.restart # there = this camera was restarted for its video les
 
 say() { logger -t uhwbwatch "$*"; }
 
-num() {
-	case "$1" in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac
-}
-
+# → now: the uptime, s (0 when it cannot be read)
 uptime_s() {
-	u=$(cut -d. -f1 "${UHWB_UPTIME:-/proc/uptime}" 2>/dev/null)
-	num "$u"
+	local rest
+	now=
+	read -r now rest 2>/dev/null <"${UHWB_UPTIME:-/proc/uptime}"
+	now=${now%%.*}
+	case "$now" in '' | *[!0-9]*) now=0 ;; esac
 }
 
-alive() {
-	pidof waybeam waybeam-resp waybeam-wd >/dev/null 2>&1
+# 0 = the video service is there; → KEY: its processes
+running() {
+	KEY=
+	for p in $(pidof waybeam waybeam-resp waybeam-wd 2>/dev/null); do KEY=${KEY:+$KEY,}$p; done
+	[ -n "$KEY" ]
 }
 
-# Frames a second the encoder delivers now, ×10 as a whole number; nothing when it cannot be told.
+# 0 = every process of the last look ($pids) is still there under one of the service's names
+same_pids() {
+	local IFS=, p c
+	[ -n "$pids" ] || return 1
+	for p in $pids; do
+		c=
+		read -r c 2>/dev/null <"$PROC/$p/comm" || return 1
+		case "$c" in waybeam | waybeam-resp | waybeam-wd) ;; *) return 1 ;; esac
+	done
+	return 0
+}
+
+# → fps10: frames a second the encoder delivers now, ×10 as a whole number; nothing when it cannot be told.
 venc_fps10() {
-	awk '
+	fps10=$(awk '
 		!col { for (i = 1; i <= NF; i++) if ($i == "Fps_1s") { col = i; break } ; next }
 		col { if ($col ~ /^[0-9]+(\.[0-9]+)?$/) printf "%d", $col * 10 + 0.5; exit }
-	' "$VENC" 2>/dev/null
-}
-
-pid_key() {
-	pidof waybeam waybeam-resp waybeam-wd 2>/dev/null | tr ' ' ','
+	' "$VENC" 2>/dev/null)
 }
 
 last_lines() {
@@ -124,33 +141,43 @@ wait_after() {
 	echo "$w"
 }
 
-tick() {
+fresh() {
 	seen=0 down=0 wait=0 tries=0 up=0 restarts=0 last=0 pids="" age=0 fz=0 fzt=0 fzr=0 flow=0 well=0 gone=0 looks=0
-	[ -f "$WORK" ] && . "$WORK" 2>/dev/null
-	seen=$(num "$seen") down=$(num "$down") wait=$(num "$wait") tries=$(num "$tries")
-	up=$(num "$up") restarts=$(num "$restarts") last=$(num "$last")
-	age=$(num "$age") fz=$(num "$fz") fzt=$(num "$fzt") fzr=$(num "$fzr") flow=$(num "$flow")
-	well=$(num "$well") looks=$(num "$looks")
-	[ "$gone" = 0 ] || return 0 # the camera is restarting
-	now=$(uptime_s)
-	fine=0
-	if alive; then
+}
+
+look() {
+	uptime_s
+	fine=0 quick=0 asked=0 fps10=
+	# Frames come from the same processes as a look ago: pidof would say nothing new. It is asked all the same every
+	# FULL looks, and in every look without frames: before the processes' age decides anything.
+	if [ -n "$pids" ] && [ $((looks % FULL)) != 0 ]; then
+		venc_fps10
+		asked=1
+		[ "${fps10:-0}" -gt 0 ] && same_pids && quick=1 KEY=$pids
+	fi
+	if [ $quick = 1 ] || running; then
 		[ $down -gt 0 ] && [ $tries -gt 0 ] && say "the video service runs again (was gone ${down} s)"
 		seen=1 down=0 wait=0
 		up=$((up + STEP))
 		[ $up -ge $STAY_S ] && tries=0
 		# the same processes as a second ago? (a start or an API restart begins the age again)
-		key=$(pid_key)
-		if [ "$key" != "$pids" ]; then
-			pids=$key age=0 fz=0
+		if [ "$KEY" != "$pids" ]; then
+			pids=$KEY age=0 fz=0
 		else
 			age=$((age + STEP))
 		fi
-		if [ -f "$OFF" ] || updating; then
+		if [ -f "$OFF" ]; then
 			fz=0 fine=1
 		else
-			fps10=$(venc_fps10)
-			if [ -z "$fps10" ]; then
+			[ $asked = 1 ] || venc_fps10
+			if [ "${fps10:-0}" -gt 0 ] && [ $flow -ge 10 ] && [ $fzt = 0 ] && [ -f "$BOOTNOTE" ]; then
+				# frames come, counted and noted already: a firmware update would change nothing in this look, so it
+				# is not asked about
+				fz=0 fine=1
+				flow=$((flow + STEP))
+			elif updating; then
+				fz=0 fine=1
+			elif [ -z "$fps10" ]; then
 				fz=0
 				[ $up -ge $STAY_S ] && fine=1
 			elif [ "$fps10" -gt 0 ]; then
@@ -196,19 +223,50 @@ tick() {
 	fi
 	looks=$((looks + 1))
 	[ $((looks % 60)) = 0 ] && short_log
+	# the state for the agent: written when it changed (or is not there)
+	state="restarts=$restarts
+last=$last
+down=$down
+frozen=$fz
+frozen_restarts=$fzr"
+	[ "$state" = "$kept" ] && [ -f "$STATE" ] && return 0
+	printf '%s\n' "$state" >"$STATE.new" && mv "$STATE.new" "$STATE" && kept=$state
+}
+
+tick() {
+	fresh
+	[ -f "$WORK" ] && . "$WORK" 2>/dev/null
+	for v in seen down wait tries up restarts last age fz fzt fzr flow well looks; do
+		eval "x=\$$v"
+		case "$x" in '' | *[!0-9]*) eval "$v=0" ;; esac
+	done
+	[ "$gone" = 0 ] || return 0 # the camera is restarting
+	kept=
+	look
+	r=$?
 	printf 'seen=%s\ndown=%s\nwait=%s\ntries=%s\nup=%s\nrestarts=%s\nlast=%s\npids="%s"\nage=%s\nfz=%s\nfzt=%s\nfzr=%s\nflow=%s\nwell=%s\ngone=%s\nlooks=%s\n' \
 		"$seen" "$down" "$wait" "$tries" "$up" "$restarts" "$last" "$pids" "$age" "$fz" "$fzt" "$fzr" "$flow" \
 		"$well" "$gone" "$looks" >"$WORK"
-	printf 'restarts=%s\nlast=%s\ndown=%s\nfrozen=%s\nfrozen_restarts=%s\n' "$restarts" "$last" "$down" "$fz" "$fzr" >"$STATE.new" && mv "$STATE.new" "$STATE"
+	return $r
 }
 
 case "$1" in
 tick) tick ;;
 "" | watch)
 	rm -f "$WORK"
+	fresh
+	kept=
+	n_looks=0
 	while :; do
-		sleep "$STEP"
-		tick
+		# UHWB_LOOKS (tests): this many looks without the wait, then the end
+		if [ -n "$UHWB_LOOKS" ]; then
+			[ $n_looks -lt "$UHWB_LOOKS" ] || break
+			n_looks=$((n_looks + 1))
+		else
+			sleep "$STEP"
+		fi
+		[ "$gone" = 0 ] || continue # the camera is restarting
+		look
 	done
 	;;
 *)

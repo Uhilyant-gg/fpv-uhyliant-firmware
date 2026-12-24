@@ -9,7 +9,7 @@
  *    decoder in hardware and one Cortex-A7 core at 800 MHz, so: baseline Huffman only (what USB cameras send), NEON,
  *    no RGB on the way, and the half-size picture straight from the coefficients (the low presets).
  *  - uh_mjpeg_gov: how many pictures a second the CPU can carry now. The main video, the controls and the chip's
- *    temperature come first: too heavy = fewer pictures, then a pause.
+ *    temperature come first: too heavy = fewer pictures, never none (owner 2026-12-24). Only an overheated chip stops it.
  *
  * It runs in the same process as the main video, so broken data must do nothing but lose the picture: every length
  * in the file is checked against what really came, the coded bits are read from our own copy with a margin after it
@@ -56,11 +56,24 @@ int uh_mjpeg_decode(UhMjpeg *m, const uint8_t *jpg, size_t len, uint32_t w, uint
  * really free. */
 #define UH_MJPEG_BUSY_MAX 85  /* %: the whole core with camera 2 on it; the rest is the main video's peaks */
 #define UH_MJPEG_FPS_START 10 /* the first second, before a picture's cost is known */
-#define UH_MJPEG_FPS_MIN 5    /* fewer = a pause: nobody flies by that… */
-#define UH_MJPEG_OVER_S 5     /* …but only after so many seconds without room even for these; the decoding thread is
-                               * niced, so the main video has the core first anyway */
-#define UH_MJPEG_BACK_S 4     /* seconds with room again before a pause ends */
-/* The chip's temperature, °C: camera 2 gives way before the main video is eased (the agent: from 87 °C). */
+#define UH_MJPEG_FPS_MIN 5    /* never fewer for the processor's sake (owner 2026-12-24: «замість паузи сповільнити»): ~4 %
+                               * of the core, and the decoding thread is niced: the main video has the core first */
+/* Steady (bench 2.1.49: the rate moved every 3,5 s and the picture jerked): only a real step, and one that held. */
+#define UH_MJPEG_BAND_MIN 3    /* pictures a second: less room missing than this (or an eighth) is no step down */
+#define UH_MJPEG_DOWN_S 5      /* looks in a row a lower level must hold (a full core, the heat: at once) */
+#define UH_MJPEG_UP_FIRST_S 2  /* looks with room before a step up, from the start or after somebody else's load, to
+                                * twice the rate at most… */
+#define UH_MJPEG_UP_S 5        /* …and after OUR pictures were too much: a small step */
+#define UH_MJPEG_PEAK_MAX 95   /* %: a step up only while the busiest second of late would leave the core this full */
+/* «Of late» = so many looks, and then it is forgotten (bench 2.1.50: it faded by 0,2 % a second, so the start-up's 90 %
+ * kept camera 2 paused for 36-63 s with half of the core free): from the start or after somebody else's load… */
+#define UH_MJPEG_PEAK_FIRST_S 4
+#define UH_MJPEG_PEAK_S 30     /* …and once our own pictures were too much (the service programs' bursts) */
+#define UH_MJPEG_GONE 15       /* % of the core the others must take less than when it fell: that load is gone */
+#define UH_MJPEG_TOP_S 20      /* looks: a rate that filled the core is tried a step higher again this often */
+/* The chip's temperature, °C: camera 2 gives way before the main video is eased (the agent: from 87 °C, half of it from
+ * 100 °C). UH_MJPEG_STOP_C is the ONE real stop of camera 2, for any USB camera (uh_heat_*); it is back by itself
+ * UH_MJPEG_BACK_C lower. */
 #define UH_MJPEG_WARM_C 86
 #define UH_MJPEG_WARM_FPS 15
 #define UH_MJPEG_HOT_C 92
@@ -71,15 +84,22 @@ int uh_mjpeg_decode(UhMjpeg *m, const uint8_t *jpg, size_t len, uint32_t w, uint
 enum { UH_MJPEG_FREE = 0, UH_MJPEG_CPU = 1, UH_MJPEG_HEAT = 2 };
 
 typedef struct {
-	uint32_t fps;  /* pictures a second allowed now; 0 = a pause */
+	uint32_t fps;  /* pictures a second allowed now; 0 = stopped, the chip is overheated */
 	int why;       /* UH_MJPEG_CPU / UH_MJPEG_HEAT hold it under the wanted; UH_MJPEG_FREE = nothing does */
 	double ms;     /* one picture's CPU time (decoded and moved into the encoder), 0 = not known yet */
-	double others; /* % of the core taken by everything else */
+	double others; /* % of the core taken by everything else, over the last seconds */
+	double peak;   /* …in its busiest second of late */
+	float late[UH_MJPEG_PEAK_S]; /* those seconds, the newest at late_at - 1 */
+	int late_at, late_n;
 	int heat;      /* 0…3 */
-	int good;      /* seconds in a row with room for more */
+	int good;      /* seconds in a row with room for a step more */
+	int low;       /* seconds in a row without room for what runs now */
+	uint32_t top;  /* the rate under the one that filled the core last (0 = none): no step up past it… */
+	int top_age;   /* …looks since it was set or raised */
 	int wait;      /* …how many are needed before the next step up */
-	int over;      /* seconds in a row without room even for UH_MJPEG_FPS_MIN */
+	double fell;   /* the others' load when the rate last fell, % */
 	int full;      /* the core was full at the last look too */
+	uint32_t kept; /* the rate before the preset or the link wanted fewer (0 = they do not): back to it at once */
 } UhMjpegGov;
 
 typedef struct {
@@ -92,8 +112,13 @@ typedef struct {
 } UhMjpegLook;
 
 void uh_mjpeg_gov_start(UhMjpegGov *g);
-/* About once a second. Down at once, up slowly. */
+/* About once a second. */
 void uh_mjpeg_gov_look(UhMjpegGov *g, const UhMjpegLook *l);
+/* The heat's level 0…3 after `was` at temp °C (<= 0 = not known: as it was). 3 = overheated. */
+int uh_heat_level(int was, int temp);
+/* Pictures a second a camera 2 with a raw picture (YUYV, NV12…: next to no CPU) may have at that level: warm changes
+ * nothing for it, hot as for MJPG, overheated = 0. */
+uint32_t uh_heat_raw_fps(int level, uint32_t want);
 /* The rate to ask of a device giving src_fps so that the pictures come evenly: every one, every 2nd, every 3rd… */
 uint32_t uh_mjpeg_even_fps(uint32_t src_fps, uint32_t fps);
 
