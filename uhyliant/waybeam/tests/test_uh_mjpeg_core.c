@@ -466,7 +466,7 @@ static void test_gov(void)
 }
 
 /* Recorded on E3822A with 2.1.50 (bench 2026-12-24, /proc/stat every 10 s: % of the core without camera 2; the first
- * seconds are the camera's own log, «the rest of the core 93 %»). 2.1.50 paused camera 2 in every one of these. */
+ * seconds are the camera's own log, «the rest of the core 93 %»). 2.1.50 paused or starved camera 2 in every one. */
 typedef struct {
 	const char *name;
 	int first_s, first;  /* the peak: so many seconds at so many % */
@@ -483,6 +483,9 @@ static void test_traces(void)
 		{"power-on 3 (09:03)", 7, 84, 6, {67, 44, 49, 49, 45, 48}, 8.2, 45},
 		{"camera restart (08:57)", 7, 86, 7, {79, 42, 45, 46, 47, 43, 53}, 8.6, 36},
 		{"after a 5 s outage (09:51)", 6, 92, 4, {73, 36, 35, 35}, 8.3, 45},
+		/* not paused, but held at about 5 pictures a second for more than 70 s (their peaks are not in the log: 90 %) */
+		{"power-on 4 (09:04)", 7, 90, 5, {84, 64, 60, 53, 45}, 8.5, 0},
+		{"camera restart (10:02)", 7, 90, 6, {62, 45, 33, 34, 34, 37}, 8.5, 0},
 	};
 	for (size_t t = 0; t < sizeof(T) / sizeof(T[0]); t++) {
 		UhMjpegGov g;
