@@ -1858,12 +1858,19 @@ restart)
 	fi
 	;;
 clear)
-	# «Втрачено» (camera_lost.py): the camera forgets every station and its cloud pass too
+	# «Втрачено» (camera_lost.py): the camera forgets every station and its cloud pass too. Also when the drone is armed, but
+	# not while an update runs (may_write). 4 = something stayed.
+	if updating; then
+		echo "busy: a firmware update runs, again after it" >&2
+		exit 5
+	fi
 	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX" "$KICK" "$PEERS" "$PASS" "$PEER_STATE" "$REMOVED_STATE" "$PEER_RX"
 	rm -f "$BOX" "$WORD" "$RENEW" "$BOUND" "$PENDING" "$PREV.conf" "$PREV.peers" "$PREV.keys" "$FLYING" "$CLOSED"
 	rm -f "$ST" "$STP" "$NEAR" "$LOOK" "$LOOK_ANS" "$LOOK_ASK" "$LOOKING" "$LETTERS".* "$WHERE".* "$FLOWN" "$FLY_FAIL"
 	ip link del dev "$DEV" 2>/dev/null
-	true
+	for f in "$CONF" "$PEERS" "$PASS" "$BOUND" "$PREV.conf" "$PREV.peers" "$PREV.keys"; do
+		[ ! -e "$f" ] || { echo "not cleared" >&2; exit 4; }
+	done
 	;;
 status) status ;;
 watch) watch ;;

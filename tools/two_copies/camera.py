@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import operator
 import os
 import random
 import re
@@ -24,7 +25,7 @@ import subprocess
 import tarfile
 import zlib
 from dataclasses import dataclass
-from functools import cache, cached_property
+from functools import cache, cached_property, reduce
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -135,19 +136,46 @@ class Image:
     def firmware(self) -> bytes:
         return pad(self.kernel, round_up(len(self.kernel))) + pad(self.rootfs, round_up(len(self.rootfs)))
 
-    def package(self, path: Path, *, knows: bool | None = None, md5: str | None = None, soc: str = "ssc30kq") -> Path:
+    def package(
+        self,
+        path: Path,
+        *,
+        knows: bool | None = None,
+        md5: str | None = None,
+        soc: str = "ssc30kq",
+        platform: str = "ssc30kq_uhyliant",
+    ) -> Path:
         name = f"firmware.bin.{soc}"
         files = {name: self.firmware}
         files[name + ".md5sum"] = f"{md5 or hashlib.md5(self.firmware).hexdigest()}  {name}\n".encode()
         if self.knows if knows is None else knows:
             files["uhupgrade"] = packed_tool()
             files["uhversion"] = (self.version + "\n").encode()
+            files["uhplatform"] = (platform + "\n").encode()
         with tarfile.open(path, "w:gz", compresslevel=1) as tar:
             for member, data in files.items():
                 info = tarfile.TarInfo(member)
                 info.size, info.mode = len(data), 0o755
                 tar.addfile(info, io.BytesIO(data))
         return path
+
+
+def msp_status(armed: bool) -> bytes:
+    """A flight controller's answer to MSP_STATUS: the ARM box is the first bit of the flags."""
+    body = bytes([11, 101]) + struct.pack("<HHHIB", 125, 0, 33, 0x40 | armed, 0)
+    return b"$M>" + body + bytes([reduce(operator.xor, body)])
+
+
+def heartbeat(armed: bool, autopilot: int = 3, v2: bool = True) -> bytes:
+    """MAVLink's HEARTBEAT (id 0) of a vehicle, or of something else on the same wire (autopilot 8)."""
+    payload = struct.pack("<IBBBBB", 0, 2, autopilot, 0x51 | armed << 7, 4, 3)
+    head = bytes([9, 0, 0, 7, 1, 1, 0, 0, 0]) if v2 else bytes([9, 7, 1, 1, 0])
+    crc = 0xFFFF
+    for byte in head + payload + bytes([50]):
+        byte ^= crc & 0xFF
+        byte = (byte ^ byte << 4) & 0xFF
+        crc = (crc >> 8 ^ byte << 8 ^ byte << 3 ^ byte >> 4) & 0xFFFF
+    return (b"\xfd" if v2 else b"\xfe") + head + payload + struct.pack("<H", crc)
 
 
 FS_MAGIC = b"\x85\x19MODELFS"
@@ -301,6 +329,8 @@ class Camera:
         self.count = where / "count"
         self.args, self.image, self.parts, self.saved = "", None, [], False
         self.station = True  # a station is there, with its signed requests
+        # The flight controller found at the start (uhagent --scan-fc) and what its port gives: here it is not armed.
+        self.protocol, self.wire = "MSP", msp_status(False)
         self.count_files: Path | None = None  # file_cut.so: count the changes of the settings' files
         self.cut: int | None = None  # … and stop the power at this one
 
@@ -377,6 +407,9 @@ class Camera:
         for sub in folders:
             (self.root / sub).mkdir(parents=True)
         (self.root / "rom/etc/waybeam.json").write_text(WAYBEAM)
+        if self.image.knows:
+            (self.root / "rom/usr/bin").mkdir(parents=True)
+            shutil.copy(TOOL, self.root / "rom/usr/bin/uhupgrade")
         (self.root / "etc").symlink_to("overlay/root/etc")
         (self.root / "usr/share/uhyliant/waybeam-image.conf").write_text("# keys\n.audio.volume 67\n.outgoing.server \"\"\n")
         (self.root / "dev/zero").symlink_to("/dev/zero")
@@ -479,10 +512,17 @@ class Camera:
         if video_starts(settings):
             (tmp / "uhboot").write_text("firstframe=12\n")
         (self.where / "run_uhagent").touch()
+        self.controller(self.protocol, self.wire)
         if self.station and KEYS in settings:
             (tmp / "uhagent.heard").write_text("at=5\n")
             for name in ("uh_station", "uh_station.0123456789abcdef"):  # camera_guard.py: its own note and the old single one
                 (tmp / name).write_text("at=5\narmed=0\nstation=192.0.2.1\nid=0123456789abcdef\n")
+
+    def controller(self, protocol: str, wire: bytes = b"") -> None:
+        """S00uhfc's result and the port («» = no controller): a file, so what it holds is there at every look."""
+        found = f"status=found\nport=/dev/ttyS3\nbaud=115200\nprotocol={protocol}\nvariant=BTFL\n"
+        (self.root / "tmp/uhfc.state").write_text(found if protocol else "status=none\nports=2\n")
+        (self.root / "dev/ttyS3").write_bytes(wire)
 
     # ---- the running camera
 

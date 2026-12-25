@@ -152,6 +152,10 @@ tick() {
 			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone is or may be in flight: no restart"
 			return 0
 		fi
+		if ! restart_ok "$RUN" "$now"; then
+			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the flight controller does not say «not armed»: no restart"
+			return 0
+		fi
 		updating && return 0 # one that waited for the landing
 		rm -f "$STATE"
 		restart_camera "$dead" "$count"

@@ -5,10 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from two_copies.camera import msp_status  # noqa: E402
 
 BIN = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
 
@@ -59,6 +63,7 @@ class Base(unittest.TestCase):
             os.environ,
             UHT=str(self.root),
             PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            DEV=str(self.root / "dev"),
             UHNW_SYS=str(self.root / "sys"),
             UHNW_RUN=str(self.root / "run"),
             UHNW_PIDS=str(self.root / "pids"),
@@ -263,6 +268,28 @@ class UhnetwatchTest(Base):
     def controller(self, armed, at=999, fly=0):
         (self.root / "run/uhagent.armed").write_text(f"armed={armed}\nat={at}\nfly={fly}\n")
 
+    def port(self, protocol, wire=b""):
+        """The controller this start found and what its port holds: a file, so the answer is there at every look."""
+        (self.root / "dev").mkdir(exist_ok=True)
+        (self.root / "dev/ttyS3").write_bytes(wire)
+        found = f"status=found\nport=/dev/ttyS3\nbaud=115200\nprotocol={protocol}\n"
+        (self.root / "run/uhfc.state").write_text(found if protocol else "status=none\n")
+
+    def asked(self):
+        return (self.root / "dev/ttyS3").read_bytes().count(b"$M<\x00ee")
+
+    def test_the_controller_is_asked_before_the_restart(self):
+        """Armed by its own radio after everybody's «not armed»; then the network died."""
+        (self.root / "run/uh_station").write_text("at=900\narmed=0\nstation=x\n")
+        for ticks, wire in ((26, msp_status(True)), (1, b"")):
+            (self.root / "run/uh.armed").unlink(missing_ok=True)
+            self.port("MSP", wire)
+            self.ticks(ticks)
+            self.assertFalse(self.restarted(), wire)
+        self.port("MSP", msp_status(False))
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
     def test_the_controllers_last_word_armed_no_restart(self):
         """The network died in the air: the station's last note is from before the take-off, and the agent, asked by
         nobody any more, says «u» or is dead. The link is bounced once, the camera never restarted."""
@@ -318,6 +345,7 @@ class UhnetwatchTest(Base):
         self.set_link(rx=101)
         self.ticks(1)
         self.controller("u", fly=1)
+        self.port("MSP", msp_status(False))
         self.ticks(30)
         self.assertTrue(self.restarted())
 

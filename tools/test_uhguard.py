@@ -10,10 +10,15 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from two_copies.camera import heartbeat, msp_status  # noqa: E402
 
 OVERLAY = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
 BIN = OVERLAY / "usr/bin"
@@ -58,6 +63,7 @@ class Base(unittest.TestCase):
             os.environ,
             UHT=str(self.root),
             PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            DEV=str(self.root / "dev"),
             UHG_NOTE=str(self.root / "uh_station"),
             UHG_AGENT=str(self.root / "uhagent.heard"),
             UHG_UPTIME=str(self.root / "uptime"),
@@ -250,6 +256,16 @@ class FlightTest(Base):
     def controller(self, armed, at, fly=0):
         (self.root / "uhagent.armed").write_text(f"armed={armed}\nat={at}\nfly={fly}\n")
 
+    def port(self, protocol, wire=b""):
+        """The controller this start found and what its port holds: a file, so the answer is there at every look."""
+        (self.root / "dev").mkdir(exist_ok=True)
+        (self.root / "dev/ttyS3").write_bytes(wire)
+        found = f"status=found\nport=/dev/ttyS3\nbaud=115200\nprotocol={protocol}\n"
+        (self.root / "uhfc.state").write_text(found if protocol else "status=none\n")
+
+    def asked(self):
+        return (self.root / "dev/ttyS3").read_bytes().count(b"$M<\x00ee")
+
     def rebooted(self, now, seen=1000):
         self.station(seen=seen, now=now)
         self.run_sh(BIN / "uhguard", "tick")
@@ -280,6 +296,7 @@ class FlightTest(Base):
     def test_on_the_ground_or_without_a_controller_the_camera_restarts(self):
         for name, word in (("disarmed", (0, 1999)), ("stale, never armed", (0, 1000)), ("no controller", ("u", 1999)), ("no agent", None)):
             with self.subTest(name):
+                (self.root / "uh.armed").unlink(missing_ok=True)  # each one is a start of its own
                 (self.root / "uhagent.armed").unlink(missing_ok=True)
                 if word:
                     self.controller(*word)
@@ -310,6 +327,7 @@ class FlightTest(Base):
         self.controller("u", 1019, fly=1)
         self.assertFalse(self.rebooted(1020))
         self.controller("u", 2499, fly=1)
+        self.port("MSP", msp_status(False))
         self.assertTrue(self.rebooted(2500))
 
     def test_the_controller_silent_while_the_station_was_still_there(self):
@@ -345,6 +363,92 @@ class FlightTest(Base):
         self.assertFalse(self.rebooted(2500))
         self.controller(0, 2509)
         self.assertTrue(self.rebooted(2510))
+
+    # --- the controller asked right before the restart
+
+    def test_armed_by_its_own_radio_after_the_last_not_armed(self):
+        """Nobody asked the controller since: the last words are all «not armed». It is asked now, and its silence counts."""
+        for name, protocol, wire in (
+            ("armed", "MSP", msp_status(True)),
+            ("silent", "MSP", b""),
+            ("a broken answer", "MSP", msp_status(False)[:-1] + b"\0"),
+            ("MAVLink armed", "MAVLink", heartbeat(True)),
+            ("MAVLink silent", "MAVLink", b""),
+            ("found by the agent only, and silent", "", b""),
+        ):
+            with self.subTest(name):
+                (self.root / "uh.armed").unlink(missing_ok=True)
+                self.controller(0, 1009)
+                self.assertFalse(self.rebooted(1010))
+                (self.root / "uhagent.armed").unlink()
+                self.port(protocol, wire)
+                self.assertFalse(self.rebooted(2500))
+        for name, protocol, wire in (("MSP", "MSP", msp_status(False)), ("MAVLink", "MAVLink", heartbeat(False))):
+            with self.subTest(name):
+                self.port(protocol, wire)
+                self.assertTrue(self.rebooted(2500))
+
+    def test_never_asked_since_the_start(self):
+        self.port("MSP", msp_status(True))
+        self.assertFalse(self.rebooted(2500))
+        self.assertEqual((self.root / "uh.armed").read_text().split("\n")[0], "1 2500", "remembered")
+
+    def test_no_controller_or_one_that_cannot_say_it(self):
+        for protocol in ("", "CRSF"):
+            with self.subTest(protocol):
+                self.port(protocol)
+                self.assertTrue(self.rebooted(2500))
+                self.assertEqual((self.root / "dev/ttyS3").read_bytes(), b"", "nothing is written to that port")
+
+    def test_asked_only_before_a_restart_and_once_a_minute(self):
+        self.port("MSP")
+        for now in (1010, 1093, 1890):
+            self.assertFalse(self.rebooted(now))
+        self.assertEqual(self.asked(), 0)
+        script = f"""
+        . "$UH_LIB"
+        for now in 2000 2010 2050 2060 2070; do
+            in_flight "{self.root}/uh_station" $now "{self.root}/none" || restart_ok "{self.root}" $now || echo $now
+        done
+        """
+        shell = os.environ.get("UHWG_SH", "sh").split()
+        out = subprocess.run([*shell, "-c", script], env=self.env(), capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(out), 5, "never")
+        self.assertEqual(self.asked(), 6, "two questions, three tries each")
+
+    def test_a_real_port(self):
+        """An old «not armed» lies in it; the watcher leads its session, so the port must not become its terminal: the
+        agent's own open port would be hung up when it ends."""
+        import pty
+
+        for armed in (True, False):
+            with self.subTest(armed=armed):
+                self.port("MSP")
+                ours, theirs = pty.openpty()
+                self.addCleanup(os.close, theirs)
+                subprocess.run([shutil.which("stty"), "raw", "-echo"], stdin=theirs, check=True)
+                (self.root / "dev/ttyS3").unlink()
+                (self.root / "dev/ttyS3").symlink_to(os.ttyname(theirs))
+                os.write(ours, msp_status(not armed) * 20)
+
+                def controller(ours=ours, armed=armed):
+                    asked = b""
+                    while True:
+                        try:
+                            asked += os.read(ours, 256)
+                        except OSError:
+                            return
+                        while b"$M<\x00ee" in asked:
+                            asked = asked.split(b"$M<\x00ee", 1)[1]
+                            os.write(ours, msp_status(armed))
+
+                threading.Thread(target=controller, daemon=True).start()
+                (self.root / "uh.armed").unlink(missing_ok=True)
+                self.station(seen=1000, now=2500)
+                shell = os.environ.get("UHWG_SH", "sh").split()
+                subprocess.run([*shell, str(BIN / "uhguard"), "tick"], env=self.env(), start_new_session=True, timeout=30)
+                self.assertEqual("reboot " in self.calls(), not armed)
+                self.assertEqual(os.write(theirs, b"x"), 1, "still open for the agent")
 
     def test_a_file_that_could_not_be_written_is_no_flight(self):
         """/tmp was full: an empty uh.armed."""

@@ -72,6 +72,8 @@ tick() {
 			net_done=0
 		elif [ $age -ge $REBOOT_S ] && updating; then
 			: # a firmware update runs: it reboots the camera itself
+		elif [ $age -ge $REBOOT_S ] && ! restart_ok "${NOTE%/*}" "$now"; then
+			: # the flight controller does not say «not armed»
 		elif [ $age -ge $REBOOT_S ]; then
 			logger -t uhguard "no station for $age s: reboot"
 			uhplanned guard "no station for $age s"

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 OVERLAY = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
@@ -222,6 +223,22 @@ class Keys(Base):
         self.full(self.STATION)
         self.assertNotEqual(self.keys("remove", "station-2").returncode, 0)
         self.assertEqual(self.read(self.STATION).splitlines(), [KEY1, KEY2])
+
+    def test_nothing_changes_while_a_firmware_update_runs(self):
+        """It packs the settings and writes them elsewhere: a change made meanwhile would be gone, though «saved»."""
+        self.keys("add", KEY1)
+        self.keys("add", KEY2)
+        lock = self.root / "tmp/uhupgrade.lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        with unittest.mock.patch.dict(os.environ, UHU_LOCK=lock.as_posix()):
+            for args in (("add", KEY1.replace("station-1", "station-3")), ("remove", "station-1"), ("named",), ("apply",)):
+                done = self.keys(*args)
+                self.assertEqual((args[0], done.returncode), (args[0], 5), done.stderr)
+            self.assertEqual(self.keys("list").stdout.splitlines(), [KEY1, KEY2])
+            self.assertEqual(self.read(self.STATION).splitlines(), [KEY1, KEY2])
+            (lock / "pid").unlink()
+            self.assertEqual(self.keys("remove", "station-1").returncode, 0)
 
     def test_an_emptied_list_does_not_lock_everybody_out(self):
         self.keys("add", KEY1)

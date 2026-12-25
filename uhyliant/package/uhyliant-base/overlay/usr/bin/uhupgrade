@@ -5,8 +5,11 @@
 # Design: the station's docs/superpowers/specs/2026-12-22-camera-ab-update-design.md («Built 2026-12»).
 #
 #   uhupgrade status             what runs, what is kept, how the last update ended (key=value lines)
-#   uhupgrade install PACKAGE    update (two copies) or the change from one copy to two; the camera restarts itself
-#   uhupgrade leave              back to one copy (before the stock firmware); the camera restarts itself
+#   uhupgrade install PACKAGE [ground] [older]
+#                                update (two copies) or the change from one copy to two; the camera restarts itself
+#   uhupgrade leave [ground]     back to one copy (before the stock firmware); the camera restarts itself
+#                                ground: the station's operator was asked and answers for it that the drone stands on the
+#                                ground. It counts only where no flight controller can be asked. older: yes, an older image
 #   uhupgrade confirm            the running copy is good (S98uhupgrade does it by itself: «watch»)
 #   uhupgrade watch              the trial's judge, in the background after every start
 #   uhupgrade guard              /init, before the settings are mounted: 1 = keep off the flash
@@ -28,7 +31,8 @@
 # The two records of a kind differ in every bit of their two middle words, so a half-written one is never the other.
 #
 # Nothing is written and nothing restarts while the drone is armed: the stations' notes in /tmp, the flight controller's
-# own word (the agent's note there), this flight's mark on the flash (uhwg).
+# own word (the agent's note there), this flight's mark on the flash (uhwg). When none of them says «not armed» now, the
+# controller is asked (uh.sh, fc_ask), and as long as nobody knows, no update starts and no trial ends by a restart.
 # The package's copy of this tool holds uh.sh in place of the next line (tools/one_file.sh): an older image has none.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 ROOT=${UHU_ROOT:-}
@@ -44,10 +48,15 @@ STATE=$TMP/uhupgrade.state
 LOCK=$TMP/uhupgrade.lock
 NOTE=$TMP/uh_station
 FLYING=$ETC/uhyliant/flying        # uhwg's mark: armed, and nobody has said «disarmed» since (also before this start)
+FC_FOUND=$TMP/uhfc.state           # the controller this start found: its port and protocol (S00uhfc)
 WAITS=$TMP/uhupgrade.waits
 SELF=$0
 SLEEP=${UHU_SLEEP:-sleep} # tests: a stand-in (sleep may be a shell builtin)
-NO_RETURN=
+NO_RETURN=  # the settings are written over: only a start brings them back
+OWNER=      # this run holds the lock
+CANCEL=     # a take-off ends this run: the copy that runs is whole and stays the good one
+ON_GROUND=  # «ground», or «window»: an older station, whose window has asked but which cannot pass the answer on
+OLDER=
 
 BLOCK=65536
 CHIP=$((0x1000000))
@@ -65,7 +74,7 @@ TRIES=$((0xFF0000))
 MTDID=NOR_FLASH
 STEP=8            # blocks per dd: the armed state is looked at between them
 CONFIRM_AFTER=45  # s after the start: a copy that dies in its first seconds is not good
-TRIAL_LIMIT=600   # s: a trial not confirmed by then restarts (the next try)
+TRIAL_LIMIT=600   # s: a trial not confirmed by then restarts (the next try), once the drone is known to be on the ground
 
 # ---------------------------------------------------------------- words
 
@@ -84,20 +93,28 @@ finish() { # finish KEY VALUE [words]: the last line of a run, read by the stati
 
 die() { # die CODE words
 	finish error "$1" "$2"
-	[ -z "$NO_RETURN" ] || reboot -f # the settings are stopped and partly written over: only a start brings them back
-	rm -rf "$WORK" "$LOCK"
+	if [ -n "$NO_RETURN" ]; then
+		land
+		reboot -f
+	fi
+	[ -z "$OWNER" ] || rm -rf "$WORK" "$LOCK"
 	exit 1
 }
 
-lock() { # one run at a time; a lock whose owner is gone does not count
+# One run at a time; a lock whose owner is gone does not count. Before anything else: «$WORK», the state and the lock are
+# the owner's, a second run touches none of them.
+lock() {
 	if ! mkdir "$LOCK" 2>/dev/null; then
-		if kill -0 "$(cat "$LOCK/pid" 2>/dev/null || echo 0)" 2>/dev/null && [ -s "$LOCK/pid" ]; then
+		[ -s "$LOCK/pid" ] || $SLEEP 1 # taken this very moment
+		if [ -s "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then
 			echo "uhu: error=busy an update runs already"
 			exit 1
 		fi
 		mkdir -p "$LOCK"
 	fi
 	echo $$ >"$LOCK/pid"
+	rm -f "$LOCK/held"
+	OWNER=1
 }
 
 hex() { xxd -p | tr -d '\n'; }
@@ -119,8 +136,58 @@ version() { sed -n 's/^UHYLIANT_VERSION=//p' "$OS_RELEASE" 2>/dev/null | tr -cd 
 # UNSURE=1: a station says now that it does not know, and none knows better.
 armed() { in_flight "$NOTE" "$(uptime_s)" "$FLYING"; }
 
-hold_while_armed() {
-	while armed; do $SLEEP 2; done
+# AIR: 1 = in flight, or may be; 0 = «not armed», said now; u = nobody knows.
+air() {
+	AIR=0
+	if armed; then
+		AIR=1
+		[ "$FC" != 1 ] && [ "$ARMED" != 1 ] && [ "$FLY" != 1 ] || return 0 # else an old word, which only the controller ends
+	elif [ "$FC" = 0 ] || [ $GROUND = 1 ]; then
+		return 0
+	else
+		AIR=u
+	fi
+	case "$(fc_ask)" in
+	1)
+		AIR=1
+		held_put 1 "$(uptime_s)"
+		;;
+	0)
+		AIR=0
+		held_put 0 "$(uptime_s)"
+		;;
+	esac
+}
+
+# Before an update begins and before its trial start: never in flight, and never on «nobody knows». A controller that was found
+# at this start and is silent now is no «not armed», whoever says so.
+on_ground() { # on_ground WORDS: how the camera stays
+	air
+	[ $AIR != 1 ] || die armed "the drone is armed; $1"
+	[ $AIR = u ] && [ "$ON_GROUND" != window ] || return 0
+	! fc_can || die unknown "the flight controller does not answer: nobody knows whether the drone is on the ground; $1"
+	[ "$ON_GROUND" = ground ] || die unknown "nobody has said that the drone is on the ground; $1"
+}
+
+# A take-off while this program works. What can stop stops. What cannot (the first change to two copies; settings already
+# packed) waits for the landing and says so in LOCK/held: a flight without the camera's watchers is worse than a late restart.
+stop_or_wait() {
+	armed || return 0
+	[ -z "$CANCEL" ] || die armed "the drone took off; the camera stays on the copy that runs"
+	land
+}
+
+land() {
+	l_tries=0
+	while air; [ $AIR != 0 ]; do
+		if [ $AIR = u ]; then # it was on the ground when this began: silence is not waited for without an end
+			l_tries=$((l_tries + 1))
+			fc_can && [ $l_tries -lt 10 ] || break
+		fi
+		[ -z "$OWNER$NO_RETURN" ] || : >"$LOCK/held"
+		$SLEEP 2
+	done
+	[ -z "$OWNER$NO_RETURN" ] || rm -f "$LOCK/held"
 }
 
 # ---------------------------------------------------------------- the chip
@@ -217,7 +284,7 @@ put() {
 	set -- $(locate "$p_at" $((p_count * BLOCK)))
 	[ $# = 2 ] || return 1
 	while [ "$p_done" -lt "$p_count" ]; do
-		hold_while_armed
+		stop_or_wait
 		p_n=$((p_count - p_done))
 		[ "$p_n" -le "$STEP" ] || p_n=$STEP
 		dd if="$p_file" of="$DEV/mtdblock$1" bs=$BLOCK skip=$((p_first + p_done)) \
@@ -485,6 +552,11 @@ untar() { # untar PACKAGE TAR-WORDS: the camera's tar cannot unpack gzip by itse
 	gunzip -c <"$t_file" 2>/dev/null | tar "$@" 2>/dev/null
 }
 
+number() { # number VERSION: «2.1.54-rc1» → 2001054, nothing for what has no such number
+	echo "$1" | sed -n 's/^v\{0,1\}\([0-9]\{1,3\}\)\.\([0-9]\{1,3\}\)\.\([0-9]\{1,3\}\)\([^0-9].*\)\{0,1\}$/\1 \2 \3/p' |
+		awk '{ print $1 * 1000000 + $2 * 1000 + $3 }'
+}
+
 # stage PACKAGE: $WORK/image (whole blocks), K_LEN, R_FROM (block), R_LEN, NEW (version). Nothing on the chip changes.
 stage() {
 	say unpack 0
@@ -494,6 +566,10 @@ stage() {
 	s_image=$(echo "$s_names" | grep -E '^firmware\.bin\.[a-z0-9]+$' | head -n 1)
 	[ -n "$s_image" ] || die package "no firmware.bin in the package"
 	echo "$s_names" | grep -qx uhupgrade || die old-image "this firmware knows no second copy; nothing was written"
+	NEW=$(untar "$1" -xOf - uhversion | tr -cd 'A-Za-z0-9._-' | head -c 40)
+	s_new=$(number "$NEW") s_now=$(number "$(version)")
+	[ -n "$OLDER" ] || [ "${s_new:-0}" -ge "${s_now:-0}" ] ||
+		die older "$NEW is older than $(version), which runs; nothing was written"
 	s_need=$(untar "$1" -xOf - "$s_image" | wc -c)
 	s_room=$(df -k "$TMP" | awk 'END { print $(NF - 2) }')
 	[ "$s_room" -gt $((s_need / 1024 + 1024)) ] || die room "no room in memory for the image; nothing was written"
@@ -505,6 +581,12 @@ stage() {
 	s_soc=$(head -c 64 "$WORK/image" | tail -c 32 | tr -d '\000' | sed 's/.*-//')
 	s_own=$(sed -n 's/^BUILD_PLATFORM=//p' "$OS_RELEASE" 2>/dev/null | tr -d '"' | sed 's/_.*//' | head -n 1)
 	[ "$s_soc" = "${s_image##*.}" ] && [ "$s_soc" = "$s_own" ] || die chip "the image is for $s_soc, this camera is $s_own"
+	# The chip is not the board. A camera of ours takes only its own board's image (OpenIPC's builds have other names).
+	s_board=$(untar "$1" -xOf - uhplatform | tr -cd 'a-z0-9_')
+	s_mine=$(sed -n 's/^BUILD_PLATFORM=//p' "$OS_RELEASE" 2>/dev/null | tr -d '"' | head -n 1)
+	case "$s_mine" in
+	*_uhyliant*) [ "$s_board" = "$s_mine" ] || die board "the image is for ${s_board:-an unnamed board}, this camera is $s_mine" ;;
+	esac
 	K_LEN=$((64 + 0x$(head -c 16 "$WORK/image" | tail -c 4 | hex)))
 	R_FROM=$(((K_LEN + BLOCK - 1) / BLOCK))
 	[ "$K_LEN" -le $KERNEL_SIZE ] || die too-big "the kernel does not fit a copy; nothing was written"
@@ -513,7 +595,6 @@ stage() {
 	pad "$WORK/image"
 	R_LEN=$(($(size_of "$WORK/image") - R_FROM * BLOCK))
 	[ "$R_LEN" -le $ROOTFS_SIZE ] || die too-big "the root file system does not fit a copy; nothing was written"
-	NEW=$(untar "$1" -xOf - uhversion | tr -cd 'A-Za-z0-9._-' | head -c 40)
 	K_SUM=$(head -c $((R_FROM * BLOCK)) "$WORK/image" | sha256sum | cut -d' ' -f1)
 	R_SUM=$(tail -c +$((R_FROM * BLOCK + 1)) "$WORK/image" | sha256sum | cut -d' ' -f1)
 }
@@ -544,7 +625,7 @@ write_slot() {
 }
 
 restart() { # restart WHY
-	hold_while_armed
+	stop_or_wait
 	uhplanned upgrade "$1" 2>/dev/null
 	sync
 	reboot
@@ -607,6 +688,8 @@ update() {
 	else
 		write_slot "$u_to" || die write "the other copy does not read back as the image; the camera stays as it was"
 	fi
+	# Writing took a minute or more, and a drone flown by its own radio tells no station that it took off.
+	on_ground "the other copy is written, but does not start"
 	sector try "$u_to" "to=$NEW from=$(version)" >"$WORK/tries.new"
 	put_sure "$WORK/tries.new" $TRIES || {
 		clear_tries
@@ -625,15 +708,18 @@ blob_make() { # blob_make MOUNT OUT: the settings as OpenIPC's /init takes them 
 	mkdir "$2.d" && cp -a "$1/." "$2.d/" 2>/dev/null || return 1
 	# Not settings: logs and what a start makes anew.
 	(cd "$2.d/root" 2>/dev/null && rm -rf tmp run dev var/log etc/uhyliant/lastlog.txt* etc/uhyliant/lastboot.* etc/uhyliant-fc-probe.log)
+	# Every step may meet a full /tmp: a cut archive would take the camera's keys with it.
 	{
 		tar -C "$2.d" -cf - . 2>/dev/null
 		echo $? >"$WORK/tar.rc"
-	} | gzip -c >"$2.tgz"
+	} | gzip -c >"$2.tgz" && [ "$(cat "$WORK/tar.rc")" = 0 ]
+	b_rc=$?
 	rm -rf "$2.d"
-	[ "$(cat "$WORK/tar.rc")" = 0 ] || return 1
-	{ printf 'OPENIPC-OVL1%012d' "$(size_of "$2.tgz")" && cat "$2.tgz"; } >"$2"
+	[ $b_rc = 0 ] && gunzip -c "$2.tgz" >/dev/null 2>&1 || return 1
+	b_size=$(size_of "$2.tgz")
+	{ printf 'OPENIPC-OVL1%012d' "$b_size" && cat "$2.tgz"; } >"$2" && [ "$(size_of "$2")" = $((b_size + 24)) ] || return 1
 	rm -f "$2.tgz"
-	pad "$2"
+	pad "$2" && [ $(($(size_of "$2") % BLOCK)) = 0 ]
 }
 
 one_can() { # 0: this camera with one copy can have two (its loader may still be asked first)
@@ -642,6 +728,9 @@ one_can() { # 0: this camera with one copy can have two (its loader may still be
 	m_old=$(offset_of rootfs_data)
 	NOPE="the running image reaches into the second copy's place"
 	[ -n "$m_old" ] && [ "$m_old" -le "$B_KERNEL" ] || return 1
+	# It is the way back. A kernel of two copies looks for its root file system at A_ROOTFS only; an older one looks itself.
+	NOPE="the running image does not lie as a first copy"
+	[ "$(offset_of rootfs)" = "$A_ROOTFS" ] || [ ! -e "$ROM/usr/bin/uhupgrade" ] || return 1
 	read_at $ENV $BLOCK >"$WORK/env.now"
 	env_plan "$WORK/env.now" || return 1
 	NOPE="this camera's loader cannot pick a copy"
@@ -660,6 +749,7 @@ ask_loader() { # 0 = its script works; else the camera restarts with the questio
 			put_sure "$WORK/env.new" $ENV
 		die cannot "this camera's loader cannot pick a copy; nothing else was written"
 	fi
+	on_ground "nothing was written"
 	{ env_lines "$WORK/env.now" | not_ours && echo "uh_was=$WAS" && probe_script &&
 		echo "bootcmd=sf probe 0; run uh_probe; $WAS"; } | env_make "$WORK/env.new" &&
 		put_sure "$WORK/env.new" $ENV || die env "the loader's settings do not take the question"
@@ -694,6 +784,7 @@ migrate() {
 			mount -o bind "/$m_dir" "$ROM/$m_dir" || die busy "the image's own root cannot be used; nothing was written"
 		done
 	fi
+	on_ground "nothing was written"
 	sync
 	mount -o remount,ro "$m_mount" 2>/dev/null
 	if ! awk '$3 == "jffs2" { print $4 }' "$PROC/mounts" | grep -Eq '^ro(,|$)'; then
@@ -703,7 +794,11 @@ migrate() {
 	if [ -n "$m_rom" ]; then
 		chroot "$ROM" /bin/sh "$WORK/uhupgrade" migrate-go
 		# Back here only when it never began (or died on the way: then only a start brings the settings back).
-		[ ! -f "$WORK/begun" ] || reboot -f
+		if [ -f "$WORK/begun" ]; then
+			CANCEL=
+			land
+			reboot -f
+		fi
 		mount -o remount,rw "$m_mount" 2>/dev/null
 		die busy "the image's own root cannot be used; nothing was written"
 	fi
@@ -713,7 +808,7 @@ migrate() {
 migrate_go() {
 	# shellcheck disable=SC1091
 	. "$WORK/plan" || return 1
-	NO_RETURN=1
+	NO_RETURN=1 CANCEL=
 	: >"$WORK/begun"
 	RUN_END=$M_OLD
 	ZONES="$M_OLD-$CHIP"
@@ -730,22 +825,32 @@ migrate_go() {
 	else
 		finish error write "the second copy could not be written; the old firmware comes back with its settings"
 	fi
-	hold_while_armed
+	land
 	sync
 	usb_quiet
 	reboot -f
 	$SLEEP 60
 }
 
-install() {
-	armed && die armed "the drone is armed; nothing was written"
+begin() { # the start of `install` and `leave`: WORDS of the command line
 	lock
+	CANCEL=1
 	rm -rf "$WORK"
 	mkdir -p "$WORK"
+	for b_word in "$@"; do
+		case "$b_word" in ground) [ -n "$ON_GROUND" ] || ON_GROUND=ground ;; older) OLDER=1 ;; esac
+	done
+	on_ground "nothing was written"
+}
+
+install() { # install PACKAGE WORDS
+	i_package=$1
+	[ $# = 0 ] || shift
+	begin "$@"
 	i_layout=$(layout)
 	# «cannot» = the station goes on with the update of one copy; every other error stops it.
 	[ "$i_layout" = ab ] || one_can || die cannot "$NOPE; nothing was written"
-	stage "$1"
+	stage "$i_package"
 	if [ "$i_layout" = ab ]; then update; else migrate; fi
 }
 
@@ -753,12 +858,9 @@ install() {
 
 # The stock firmware is larger than a copy, so two copies end before it is written (by sysupgrade, as on any camera with
 # one copy). Only from copy A: it already lies where one copy lies.
-leave() {
-	armed && die armed "the drone is armed; nothing was written"
+leave() { # leave WORDS
+	begin "$@"
 	[ "$(layout)" = ab ] || die layout "this camera has one copy already"
-	lock
-	rm -rf "$WORK"
-	mkdir -p "$WORK"
 	read_state
 	[ "$OUTCOME" != trial ] || die trial "the running copy is still on trial"
 	K_LEN=$((64 + 0x$(read_at "$(kernel_at "$SLOT")" 16 | tail -c 4 | hex)))
@@ -793,8 +895,9 @@ leave() {
 	ZONES="$l_data-$B_ROOTFS $COPY-$TRIES $ENV-$((ENV + BLOCK))"
 	# uh_copy last: as long as it is there, a cut start finds it and the camera has two copies again (guard).
 	put_sure "$WORK/blob" "$l_data" && put_sure "$WORK/env.new" $ENV && put_sure "$WORK/blank" $GOOD &&
-		put_sure "$WORK/blank" $COPY || die write "something did not stick; the camera sorts it out at its next start"
+		on_ground "two copies again from the next start" && put_sure "$WORK/blank" $COPY || die write "something did not stick; the camera sorts it out at its next start"
 	finish done one-copy "one copy from the next start"
+	CANCEL= # the next start takes the settings as they were packed
 	restart "back to one copy"
 }
 
@@ -825,14 +928,15 @@ waits_for() {
 
 # One look of the judge: 0 = nothing left to do.
 J_FAILED=0
+J_NEXT=0
 judge() {
 	read_state
 	j_up=$(uptime_s)
 	if [ "$OUTCOME" = trial ]; then
 		j_waits=$(waits_for)
 		echo "$j_waits" >"$WAITS"
-		armed && return 1
 		if [ -z "$j_waits" ]; then
+			armed && return 1
 			[ "$j_up" -ge $CONFIRM_AFTER ] || return 1
 			confirm && return 1
 			# A record that does not stick is not erased again and again: the next start decides, as after a power cut.
@@ -841,7 +945,12 @@ judge() {
 			log "the record of the good copy cannot be written"
 			return 0
 		fi
-		if [ "$j_up" -ge $TRIAL_LIMIT ] && [ -z "$UNSURE" ]; then
+		# A restart in the air is worse than a trial that goes on: it ends by itself only when somebody says now that the drone is
+		# not armed. Without a controller that can be asked and without a station that is the next power-on.
+		if [ "$j_up" -ge $TRIAL_LIMIT ] && [ "$j_up" -ge $J_NEXT ]; then
+			J_NEXT=$((j_up + 30))
+			air
+			[ $AIR = 0 ] || return 1
 			log "the trial of $(version) ends: no $j_waits"
 			mkdir -p "$ETC/uhyliant"
 			echo "$(version) $j_waits" >"$ETC/uhyliant/upgrade.why.new" &&
@@ -953,6 +1062,7 @@ guard_repair() {
 # either case (they serve both copies). Anything but our own newer package means one copy again first.
 as_sysupgrade() {
 	y_file=
+	ON_GROUND=window
 	for y_arg in "$@"; do
 		case "$y_arg" in --archive=*) y_file=${y_arg#--archive=} ;; esac
 	done
@@ -977,9 +1087,15 @@ own_work() { # status and the judge never share files with an update that runs
 [ "$1" = guard ] || look_at_chip
 case "$1" in
 status) own_work && status ;;
-install) install "$2" ;;
+install)
+	shift
+	install "$@"
+	;;
 migrate-go) migrate_go ;;
-leave) leave ;;
+leave)
+	shift
+	leave "$@"
+	;;
 confirm)
 	own_work
 	armed || confirm
@@ -997,7 +1113,7 @@ env-lines) # tests: the loader's part for a base address and arguments
 	probe_script
 	;;
 *)
-	echo "Usage: $0 status|install PACKAGE|leave|confirm|watch" >&2
+	echo "Usage: $0 status|install PACKAGE [ground] [older]|leave [ground]|confirm|watch" >&2
 	exit 2
 	;;
 esac

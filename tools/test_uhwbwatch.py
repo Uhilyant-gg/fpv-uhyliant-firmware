@@ -5,10 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from two_copies.camera import msp_status  # noqa: E402
 
 BIN = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
 
@@ -76,6 +80,7 @@ class UhwbwatchTest(unittest.TestCase):
             os.environ,
             UHT=str(self.root),
             PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            DEV=str(self.root / "dev"),
             UHWB_RUN=str(self.root / "run"),
             UHWB_DIR=str(self.root / "etc"),
             UHWB_INIT=str(self.root / "bin/S95waybeam"),
@@ -275,6 +280,39 @@ class UhwbwatchTest(unittest.TestCase):
             (self.root / "run/uh_station.0a1b2c3d").write_text(f"at={now}\narmed=u\n")
             self.sick(now, 5)
         self.assertEqual(self.planned(), [])
+
+    def port(self, protocol, wire=b""):
+        """The controller this start found and what its port holds: a file, so the answer is there at every look."""
+        (self.root / "dev").mkdir(exist_ok=True)
+        (self.root / "dev/ttyS3").write_bytes(wire)
+        found = f"status=found\nport=/dev/ttyS3\nbaud=115200\nprotocol={protocol}\n"
+        (self.root / "run/uhfc.state").write_text(found if protocol else "status=none\n")
+
+    def asked(self):
+        return (self.root / "dev/ttyS3").read_bytes().count(b"$M<\x00ee")
+
+    def test_the_controller_is_asked_before_the_restart(self):
+        """The station's «not armed» is up to a minute old and the agent does not hear the controller."""
+        for start, seconds, wire in ((1000, 195, msp_status(True)), (1195, 5, b"")):
+            (self.root / "run/uh.armed").unlink(missing_ok=True)
+            self.port("MSP", wire)
+            self.sick(start, seconds)
+            self.assertEqual(self.planned(), [], wire)
+            self.assertGreater(self.asked(), 0)
+        self.port("MSP", msp_status(False))
+        self.sick(1200, 5)
+        self.assertEqual(len(self.planned()), 2)
+
+    def test_not_asked_while_a_station_is_there(self):
+        """The agent reads the same port for it: neither takes the other's answers."""
+        self.port("MSP", msp_status(False))
+        for now in range(1000, 1400, 5):
+            (self.root / "run/uhagent.heard").write_text(f"at={now}\n")
+            self.sick(now, 5)
+        self.assertEqual((self.planned(), self.asked()), ([], 0))
+        (self.root / "run/uhagent.armed").write_text("armed=0\nat=1400\nfly=0\n")
+        self.sick(1400, 5)
+        self.assertEqual((len(self.planned()), self.asked()), (2, 0), "the agent's own word")
 
     def test_never_when_the_controller_says_armed(self):
         """The station's «not armed» is still fresh, the controller's own «armed» came after it."""

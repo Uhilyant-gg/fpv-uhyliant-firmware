@@ -123,7 +123,7 @@ fc_word() {
 # file is in RAM: after a restart only uhwg's mark tells of the flight. Never «1» or «f» = the camera heals itself as ever.
 # «fly=1» stays for ever when the pilot's station dies, on the ground too, so it does not count after the controller's own
 # «not armed», unless a station was still there HEARD_S after that word (the controller fell silent, the flight went on).
-# NOT seen: a drone armed by its own radio after that word, while no station asks.
+# NOT seen: a drone armed by its own radio after that word, while no station asks. So a restart also asks restart_ok.
 
 held_put() {
 	# FC_HELD, SAID, SAID_AT ← $1 $2. Written over the old line, never into an emptied file: with /tmp full a new page cannot be
@@ -193,6 +193,98 @@ in_flight() {
 	# uhwg takes its mark off after a while; this start remembers it until somebody says «not armed»
 	[ "$SAID" != - ] || [ ! -e "$3" ] || held_put 1 "$2"
 	[ "$SAID" = 1 ] || [ "$SAID" = f ]
+}
+
+# --- the flight controller asked by a script ---------------------------------------------------------------------------
+FC_ASK_S=60 # a watcher that got no «not armed» asks again after this long
+# FC_FOUND = /tmp/uhfc.state, the controller this start found: its port and protocol (S00uhfc); DEV = /dev.
+
+fc_kind() { sed -n 's/^protocol=//p' "$FC_FOUND" 2>/dev/null | head -n 1; }
+
+fc_can() { case "$(fc_kind)" in MSP | MAVLink) ;; *) return 1 ;; esac; } # a controller that can say «armed» was found
+
+bytes_of() { echo "$1" | sed 's/../ 0x&/g'; }
+
+fc_msp() { # hex of the wire → 1 or 0: the last whole answer to MSP_STATUS. ARM is the first bit of its flags.
+	sed 's/244d3e/\
+/g' | grep '^..65' | while read -r f_hex; do
+		# shellcheck disable=SC2046
+		set -- $(bytes_of "$f_hex")
+		f_left=$(($1 + 2)) f_sum=0 f_word=$9
+		[ $f_left -ge 12 ] && [ $# -gt $f_left ] || continue
+		while [ $f_left -gt 0 ]; do
+			f_sum=$((f_sum ^ $1)) f_left=$((f_left - 1))
+			shift
+		done
+		[ $f_sum != $(($1)) ] || echo $((f_word & 1))
+	done | tail -n 1
+}
+
+fc_mav() { # hex of the wire → 1 or 0: the HEARTBEATs of a vehicle (autopilot 8 = none); one «armed» is enough
+	grep -oE 'fd09.{10}000000.{16}03.{4}|fe09.{6}00.{16}03.{4}' | while read -r f_hex; do
+		# shellcheck disable=SC2046
+		set -- $(bytes_of "${f_hex#??}")
+		f_crc=65535
+		while [ $# -gt 0 ]; do
+			f_word=$1
+			[ $# != 2 ] || f_word=50 # after the last byte the message's own number; then the sum itself
+			[ $# != 6 ] || f_auto=$(($1))
+			[ $# != 5 ] || f_mode=$(($1))
+			f_word=$(((f_word ^ f_crc) & 255))
+			f_word=$(((f_word ^ f_word << 4) & 255))
+			f_crc=$(((f_crc >> 8 ^ f_word << 8 ^ f_word << 3 ^ f_word >> 4) & 65535))
+			[ $# != 2 ] || { [ $f_crc = $(($1 | $2 << 8)) ] && [ $f_auto != 8 ] && echo $((f_mode >> 7)); break; }
+			shift
+		done
+	done | sort | tail -n 1
+}
+
+# The flight controller asked by a script, when nobody else says how it is: 1, 0 or nothing (no answer). Its port and
+# speed are those the start has found and holds open (S00uhfc); the agent reads the port only while a station wants the data. MSP: one
+# question that changes nothing. MAVLink: its heartbeat comes by itself, nothing is sent. What has lain in the port since
+# somebody read it last is thrown away first: it may be a «not armed» from before the take-off. Always in $( ): a watcher is a
+# session's leader, and a serial port opened by it would become its terminal, closed for the agent too when it ends.
+fc_ask() {
+	q_kind=$(fc_kind)
+	q_port=$(sed -n 's/^port=//p' "$FC_FOUND" 2>/dev/null | head -n 1)
+	q_port=${DEV:-/dev}/${q_port##*/}
+	fc_can && [ -e "$q_port" ] || return 0
+	for q_try in 1 2 3; do
+		timeout 1 cat "$q_port" >/dev/null 2>&1
+		if [ "$q_kind" = MSP ]; then
+			printf '$M<\000\145\145' >>"$q_port"
+			q_said=$(timeout 1 cat "$q_port" 2>/dev/null | head -c 16384 | xxd -p | tr -d '\n' | fc_msp)
+		else
+			q_said=$(timeout 3 cat "$q_port" 2>/dev/null | head -c 16384 | xxd -p | tr -d '\n' | fc_mav)
+		fi
+		[ -z "$q_said" ] || break
+	done
+	echo "$q_said"
+}
+
+restart_ok() {
+	# Right before a watcher restarts the camera, after in_flight ($1 = the notes' folder, $2 = now) → 0 = go on. Its «no» can
+	# be old: nobody asks a drone armed by its own radio while no station is there. So a controller that was found must
+	# say «not armed» now; its silence is no answer. No controller, or one that cannot say it (CRSF): in_flight alone.
+	# Asked once in FC_ASK_S, and not while a station is there: the agent reads the same port then, its word counts.
+	[ "$FC" != 0 ] || return 0
+	FC_FOUND=${FC_FOUND:-$1/uhfc.state}
+	if ! fc_can; then
+		[ "$SAID" != 0 ] # it has answered the agent before, but where it is this start does not know
+		return
+	fi
+	heard_at "$1" "$2"
+	[ "$HEARD" -lt 0 ] || [ $(($2 - HEARD)) -gt $FC_FRESH_S ] || return 1
+	[ "$2" -ge "${FC_ASK_AT:-0}" ] || return 1
+	FC_ASK_AT=$(($2 + FC_ASK_S))
+	case "$(fc_ask)" in
+	0) held_put 0 "$2" ;;
+	1)
+		held_put 1 "$2"
+		return 1
+		;;
+	*) return 1 ;;
+	esac
 }
 
 updating() {
