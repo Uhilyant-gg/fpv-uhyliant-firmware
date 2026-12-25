@@ -1357,14 +1357,14 @@ flying_turn() {
 	local now w kind at
 	clock
 	now=$T
-	fc_word "$FC_NOTE" "$now"
+	fc_seen "${FC_NOTE%/*}" "$now"
 	w=$FC kind=k
 	if [ "$w" = u ]; then
 		armed_now "$NOTE" "$now"
 		[ $GROUND = 1 ] && w=0
 		[ "$ARMED" = 1 ] && w=1
 		if [ "$w" = u ] && [ "$FLY" = 1 ]; then w=1 kind=h; fi
-		if [ "$w" = u ] && [ "$FLY" = 0 ]; then
+		if [ "$w" = u ] && [ "$FLY" = 0 ] && [ "$SAID" != f ]; then
 			first "$FLOWN"
 			case "$L" in *" h") w=0 ;; esac # the pilot who held the controls in this boot let them go
 		fi

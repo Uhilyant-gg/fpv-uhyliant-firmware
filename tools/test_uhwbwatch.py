@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
 
@@ -280,6 +281,24 @@ class UhwbwatchTest(unittest.TestCase):
         for now in range(1000, 1400, 5):
             (self.root / "run/uhagent.armed").write_text(f"armed=1\nat={now}\nfly=0\n")
             self.sick(now, 5)
+        self.assertEqual(self.planned(), [])
+
+    def update_waits(self, held=True):
+        """uhupgrade's lock; held = it only waits for the landing."""
+        lock = self.root / "upg.lock"
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        if held:
+            (lock / "held").write_text("")
+        patched = mock.patch.dict(os.environ, UHU_LOCK=str(lock))
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_an_update_that_waits_for_the_landing(self):
+        """The video is still started again; the camera is not restarted under the update."""
+        self.update_waits()
+        self.sick(1000, 400)
+        self.assertIn("start start", self.calls())
         self.assertEqual(self.planned(), [])
 
     def test_at_most_one_an_hour(self):

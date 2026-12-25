@@ -48,16 +48,25 @@ notes_look() {
 	return 0
 }
 
+heard_at() {
+	# $1 = the notes' folder, $2 = now → HEARD: when a station's agent request came last (the agent notes it), -1 = never
+	local k v
+	v=''
+	[ -f "$1/uhagent.heard" ] && IFS='=' read -r k v <"$1/uhagent.heard"
+	v=${v%%[!0-9]*}
+	HEARD=-1
+	is_num "$v" && [ "$v" -le "$2" ] && HEARD=$v
+	return 0
+}
+
 armed_now() {
 	# $1 = /tmp/uh_station, $2 = now → ARMED: 1 (some station says so now), u, 0 or - (no fresh note);
 	# GROUND: 1 when a station that reads the flight controller says «not armed» and none says «armed»
-	local hold heard k
+	local hold
 	notes_look "$1" "$2"
 	hold=$NOTE_FRESH_S
-	heard=''
-	[ -f "${1%/*}/uhagent.heard" ] && IFS='=' read -r k heard <"${1%/*}/uhagent.heard"
-	heard=${heard%%[!0-9]*}
-	is_num "$heard" && [ "$heard" -le "$2" ] && [ $(($2 - heard)) -le $HEARD_S ] && hold=$NOTE_HEARD_S
+	heard_at "${1%/*}" "$2"
+	[ "$HEARD" -ge 0 ] && [ $(($2 - HEARD)) -le $HEARD_S ] && hold=$NOTE_HEARD_S
 	ARMED=- GROUND=0
 	[ $NOTE_0 -ge 0 ] && [ $(($2 - NOTE_0)) -le $NOTE_FRESH_S ] && ARMED=0 GROUND=1
 	[ $NOTE_U -ge 0 ] && [ $(($2 - NOTE_U)) -le $hold ] && ARMED=u
@@ -104,16 +113,57 @@ fc_word() {
 # --- in flight? ------------------------------------------------------------------------------------------------------
 # The one rule for whatever restarts the camera by itself (uhguard, uhnetwatch, uhwbwatch, uhupgrade).
 # The agent reads the controller only while a station asks for its data, so seconds after the link is lost in the air its
-# word is «u»; it may also die. So the last clear word is remembered in uh.armed beside the notes: «1 <uptime>» or
-# «0 <uptime>» (the controller's), «1 -1» (a station's «armed»). «Armed» stands until the controller itself, or a station
-# that reads it, says «not armed» later: no time limit, because no time says that a drone has landed. It is in RAM: a
-# camera switched off and on starts without it. Never said «armed» = the camera heals itself as ever.
+# word is «u»; it may also die. So what was said last is remembered in uh.armed beside the notes, «<word> <uptime>»:
+#   1  armed: the controller's word; a station's (uptime -1); or the camera started with uhwg's mark of a flight
+#   f  «armed» cannot be asked and a pilot held the controls (the agent's fly=1)
+#   0  the controller: not armed
+#   g  on the ground by somebody else: a station said «not armed», or that pilot let the controls go
+#   -  nothing yet
+# «1» and «f» stand until somebody says otherwise later: no time limit, because no time says that a drone has landed. The
+# file is in RAM: after a restart only uhwg's mark tells of the flight. Never «1» or «f» = the camera heals itself as ever.
+# «fly=1» stays for ever when the pilot's station dies, on the ground too, so it does not count after the controller's own
+# «not armed», unless a station was still there HEARD_S after that word (the controller fell silent, the flight went on).
+# NOT seen: a drone armed by its own radio after that word, while no station asks.
+
+held_put() {
+	# FC_HELD, SAID, SAID_AT ← $1 $2. Written over the old line, never into an emptied file: with /tmp full a new page cannot be
+	# had, and the word would be lost. No process: the watchers do this at every look. A shorter line leaves the end of
+	# the old one below it; only the first line counts.
+	SAID=$1 SAID_AT=$2 FC_KEPT="$1 $2"
+	{ echo "$1 $2" 1<>"$FC_HELD"; } 2>/dev/null
+	return 0
+}
 
 fc_seen() {
-	# $1 = the notes' folder (/tmp), $2 = now → FC and FLY as fc_word; a clear word is remembered. Starts no process:
-	# the watchers ask at every look, because the word is there only until the link is lost.
+	# $1 = the notes' folder (/tmp), $2 = now → FC and FLY as fc_word, but FLY=0 when it does not count (above);
+	# SAID SAID_AT: what was said last. Starts no process: the watchers ask at every look, because the controller's word is
+	# there only until the link is lost.
 	fc_word "$1/uhagent.armed" "$2"
-	case "$FC" in 1 | 0) echo "$FC $2" >"$1/uh.armed" ;; esac
+	FC_HELD=$1/uh.armed SAID='' SAID_AT=''
+	[ -f "$FC_HELD" ] && read -r SAID SAID_AT <"$FC_HELD"
+	if [ -z "$SAID_AT" ]; then
+		# the first look makes the file, while /tmp has room. Not written: this process still knows (FC_KEPT)
+		SAID=${FC_KEPT%% *} SAID_AT=${FC_KEPT#* }
+		held_put "${SAID:--}" "${SAID_AT:--1}"
+	fi
+	is_num "$SAID_AT" || SAID_AT=-1
+	case "$FC$FLY" in
+	1* | 0*) held_put "$FC" "$2" ;;
+	u1)
+		heard_at "$1" "$2"
+		if [ "$SAID" = 0 ] && [ "$HEARD" -le $((SAID_AT + HEARD_S)) ]; then
+			FLY=0
+		elif [ "$SAID" != 1 ]; then
+			held_put f "$2"
+		fi
+		;;
+	u0)
+		# let go: said by a station that is there. Else it is another agent, started without the controls
+		[ "$SAID" = f ] || return 0
+		heard_at "$1" "$2"
+		[ "$HEARD" -lt 0 ] || [ $(($2 - HEARD)) -gt $HEARD_S ] || held_put g "$2"
+		;;
+	esac
 	return 0
 }
 
@@ -121,38 +171,28 @@ in_flight() {
 	# $1 = /tmp/uh_station, $2 = now, $3 = uhwg's mark (armed, and nobody has said «disarmed» since, also before this
 	# start) → 0 = in flight, or may be. Also what armed_now, last_word and fc_seen give, and UNSURE=1: a station says now
 	# that it does not know, and none knows better.
-	local held word at
-	held=${1%/*}/uh.armed word='' at=-1
 	armed_now "$1" "$2"
 	last_word
 	fc_seen "${1%/*}" "$2"
 	UNSURE=''
 	[ "$ARMED$GROUND$FC" != u0u ] || UNSURE=1
 	[ "$FC" != 1 ] || return 0
-	if [ -f "$held" ]; then
-		at=''
-		read -r word at <"$held"
-		[ -n "$at" ] || return 0 # another watcher writes it this very moment
-		is_num "$at" || at=-1
+	if [ "$LAST" = 1 ] && [ "$SAID" != 1 ]; then
+		# said before the «not armed»: true while it is fresh, but not remembered
+		case "$SAID" in 0 | g) [ "$NOTE_1" -le "$SAID_AT" ] ;; *) false ;; esac || held_put 1 -1
 	fi
-	if [ "$ARMED" = 1 ]; then
-		# said before the controller's «not armed»: true while it is fresh, but not remembered
-		[ "$word" = 1 ] || { [ "$word" = 0 ] && [ "$NOTE_1" -le "$at" ]; } || echo "1 -1" >"$held"
-		return 0
-	fi
+	[ "$ARMED" != 1 ] || return 0
 	[ "$FLY" != 1 ] || return 0
 	[ "$FC" != 0 ] || return 1
-	if [ $GROUND = 1 ] && { [ "$word" != 1 ] || [ "$NOTE_0" -ge "$at" ]; }; then
-		[ "$word" != 1 ] || rm -f "$held"
-		return 1
+	if [ $GROUND = 1 ] || [ "$LAST" = 0 ]; then
+		case "$SAID" in
+		1 | f) [ "$NOTE_0" -lt "$SAID_AT" ] || held_put g "$2" ;;
+		-) [ $GROUND = 0 ] || held_put g "$2" ;;
+		esac
 	fi
-	if [ "$LAST" = 1 ] && [ "$word" != 1 ]; then
-		[ "$word" = 0 ] && [ "$NOTE_1" -le "$at" ] || { echo "1 -1" >"$held"; word=1; }
-	elif [ "$LAST" = 0 ] && [ "$word" = 1 ] && [ "$NOTE_0" -ge "$at" ]; then
-		rm -f "$held"
-		word=''
-	fi
-	[ "$word" = 1 ] || [ -e "$3" ]
+	# uhwg takes its mark off after a while; this start remembers it until somebody says «not armed»
+	[ "$SAID" != - ] || [ ! -e "$3" ] || held_put 1 "$2"
+	[ "$SAID" = 1 ] || [ "$SAID" = f ]
 }
 
 updating() {
@@ -161,6 +201,13 @@ updating() {
 	pidof sysupgrade >/dev/null 2>&1 && return 0
 	upg=$(cat "${UHU_LOCK:-/tmp/uhupgrade.lock}/pid" 2>/dev/null)
 	is_num "$upg" && kill -0 "$upg" 2>/dev/null
+}
+
+updating_now() {
+	# … and it is at work: not one that only waits for the drone to land (uhupgrade keeps «held» in its lock meanwhile).
+	# For what the watchers mend without a restart. A restart of the camera asks `updating`: the update goes on the
+	# moment the drone is down, and must not be cut there.
+	updating && [ ! -e "${UHU_LOCK:-/tmp/uhupgrade.lock}/held" ]
 }
 
 # --- files on the flash --------------------------------------------------------------------------------------------

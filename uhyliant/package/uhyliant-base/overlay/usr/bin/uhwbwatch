@@ -120,6 +120,7 @@ restart_camera() {
 	[ "$ARMED" = 0 ] || return 1
 	# … and the flight controller's own word: that note may be a minute old, written before the take-off
 	in_flight "$RUN/uh_station" "$now" "$DIR/flying" && return 1
+	updating && return 1 # one that waited for the landing
 	# noted first: when that cannot be saved there is no restart, else it could go on for ever
 	mkdir -p "$DIR"
 	echo "no video for $1 s" | keep "$PLANNED" || return 1
@@ -177,7 +178,7 @@ look() {
 				# is not asked about
 				fz=0 fine=1
 				flow=$((flow + STEP))
-			elif updating; then
+			elif updating_now; then
 				fz=0 fine=1
 			elif [ -z "$fps10" ]; then
 				fz=0
@@ -201,7 +202,7 @@ look() {
 				fi
 			fi
 		fi
-	elif [ -f "$OFF" ] || updating || { [ $seen = 0 ] && [ "$now" -lt "$GRACE_S" ]; }; then
+	elif [ -f "$OFF" ] || updating_now || { [ $seen = 0 ] && [ "$now" -lt "$GRACE_S" ]; }; then
 		down=0 wait=0 up=0 fz=0 age=0 pids="" fine=1
 	else
 		down=$((down + STEP)) up=0 fz=0 age=0 pids="" flow=0

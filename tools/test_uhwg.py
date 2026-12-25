@@ -1344,7 +1344,31 @@ class UhwgTest(unittest.TestCase):
         self.fc("u", 140, fly=1)
         self.run_uhwg("watch-turn", clock=140)
         self.fc("u", 141, fly=0)
+        (self.root / "tmp/uhagent.heard").write_text("at=141\n")  # his station said it
         self.run_uhwg("watch-turn", clock=141)
+        self.assertFalse(mark.exists())
+
+    def test_another_agent_in_flight_does_not_end_it(self):
+        """The link is lost, the agent dies and a new one starts, without the controls: nobody let them go."""
+        self.direct()
+        mark = self.root / "etc/uhyliant/flying"
+        self.fc("u", 100, fly=1)
+        (self.root / "tmp/uhagent.heard").write_text("at=100\n")
+        self.run_uhwg("watch-turn", clock=100)
+        self.fc("u", 200, fly=0)
+        self.run_uhwg("watch-turn", clock=200)
+        self.assertTrue(mark.exists())
+
+    def test_disarmed_and_then_the_link_lost_with_the_flight_screen_open(self):
+        """The agent says «fly» for ever then: no new mark of a flight."""
+        self.direct()
+        mark = self.root / "etc/uhyliant/flying"
+        self.fc(0, 100)
+        (self.root / "tmp/uhagent.heard").write_text("at=100\n")
+        self.run_uhwg("watch-turn", clock=100)
+        for t in (104, 300):
+            self.fc("u", t, fly=1)
+            self.run_uhwg("watch-turn", clock=t)
         self.assertFalse(mark.exists())
 
     def test_a_mark_that_cannot_be_saved_is_said_and_the_running_camera_still_refuses(self):

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
 
@@ -294,11 +295,30 @@ class UhnetwatchTest(Base):
         self.assertFalse(self.restarted())
         self.assertIn("ip link set eth0 down", self.calls(), "it may bring the pilot back")
         self.controller("u")
+        self.ticks(1)
+        self.assertFalse(self.restarted(), "another agent, without the controls: nobody let them go")
+        (self.root / "run/uhagent.heard").write_text("at=1000\n")
+        self.ticks(1)
+        self.assertTrue(self.restarted(), "his station is there and he let them go")
+
+    def test_a_restart_in_the_air(self):
         (self.root / "etc/flying").write_text("")
+        self.ticks(30)
+        self.assertFalse(self.restarted())
+        (self.root / "etc/flying").unlink()  # uhwg, after 600 s of silence
         self.ticks(1)
         self.assertFalse(self.restarted())
-        (self.root / "etc/flying").unlink()
+        self.controller(0)
         self.ticks(1)
+        self.assertTrue(self.restarted())
+
+    def test_disarmed_and_then_the_link_lost_with_the_flight_screen_open(self):
+        """The agent says «fly=1» for ever then: the controller's «not armed» before it counts."""
+        self.controller(0)
+        self.set_link(rx=101)
+        self.ticks(1)
+        self.controller("u", fly=1)
+        self.ticks(30)
         self.assertTrue(self.restarted())
 
     def test_on_the_ground_or_without_a_controller_the_camera_heals(self):
@@ -309,6 +329,24 @@ class UhnetwatchTest(Base):
                 self.controller(*word)
                 self.ticks(24)
                 self.assertTrue(self.restarted())
+
+    def update_waits(self, held=True):
+        """uhupgrade's lock; held = it only waits for the landing."""
+        lock = self.root / "upg.lock"
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        if held:
+            (lock / "held").write_text("")
+        patched = mock.patch.dict(os.environ, UHU_LOCK=str(lock))
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_an_update_that_waits_for_the_landing(self):
+        """The link is still bounced; no restart: the update goes on the second the drone is down."""
+        self.update_waits()
+        self.ticks(30)
+        self.assertIn("ip link set eth0 down", self.calls())
+        self.assertFalse(self.restarted())
 
     def test_no_petter_means_a_plain_reboot(self):
         (self.root / "watchdog_pid").unlink()

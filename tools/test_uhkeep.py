@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BASE = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base"
 OVERLAY = BASE / "overlay"
@@ -105,6 +106,24 @@ class Keep(Base):
         self.tick(2)
         self.assertTrue(any(c.endswith("/usr/bin/uhssh watch") for c in self.calls("ssd")))
         self.assertEqual(self.calls("dropbear"), ["dropbear start"])
+
+    def update_waits(self, held=True):
+        """uhupgrade's lock; held = it only waits for the landing."""
+        lock = self.root / "upg.lock"
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        if held:
+            (lock / "held").write_text("")
+        patched = mock.patch.dict(os.environ, UHU_LOCK=str(lock))
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_an_update_that_waits_for_the_landing(self):
+        for held in (False, True):
+            self.update_waits(held)
+            (self.root / "run_uhguard").unlink(missing_ok=True)
+            self.tick(4)
+            self.assertEqual(bool(self.calls("ssd")), held)
 
     def test_not_during_an_update_nor_by_hand(self):
         (self.root / "run_uhguard").unlink()

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 OVERLAY = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay"
 BIN = OVERLAY / "usr/bin"
@@ -195,6 +196,23 @@ class GuardTest(Base):
         self.run_sh(BIN / "uhguard", "tick")
         self.assertNotIn("reboot ", self.calls())
 
+    def update_waits(self, held=True):
+        """uhupgrade's lock; held = it only waits for the landing."""
+        lock = self.root / "upg.lock"
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        if held:
+            (lock / "held").write_text("")
+        patched = mock.patch.dict(os.environ, UHU_LOCK=str(lock))
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_no_reboot_while_an_update_waits_for_the_landing(self):
+        self.update_waits()
+        self.station(seen=1000, now=1903)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("reboot ", self.calls())
+
     def test_3_min_without_the_note_is_no_reason_to_reboot(self):
         # 0.2.20 rebooted after 180 s; 2026-12-11: 15 min
         self.station(seen=1000, now=1183)
@@ -280,6 +298,75 @@ class FlightTest(Base):
         self.station(seen=1000, now=2500, armed=1)
         self.run_sh(BIN / "uhguard", "tick")
         self.assertNotIn("reboot ", self.calls(), "uhguard itself acts only on a station's «not armed»")
+
+    def heard(self, at):
+        (self.root / "uhagent.heard").write_text(f"at={at}\n")
+
+    def test_disarmed_and_then_the_link_lost_with_the_flight_screen_open(self):
+        """MSP or MAVLink: the agent says «u, fly=1» for ever after the station's PC died; the controller said «0» last."""
+        self.controller(0, 1009)
+        self.heard(1009)
+        self.assertFalse(self.rebooted(1010))
+        self.controller("u", 1019, fly=1)
+        self.assertFalse(self.rebooted(1020))
+        self.controller("u", 2499, fly=1)
+        self.assertTrue(self.rebooted(2500))
+
+    def test_the_controller_silent_while_the_station_was_still_there(self):
+        """Its last «not armed» is older than the pilot's last request: it says nothing about the flight that followed."""
+        self.controller(0, 1009)
+        self.assertFalse(self.rebooted(1010))
+        self.heard(1100)
+        self.controller("u", 2499, fly=1)
+        self.assertFalse(self.rebooted(2500))
+
+    def test_another_agent_after_the_link_was_lost_is_not_a_pilot_who_let_go(self):
+        """CRSF: «armed» can never be asked. The new agent has no controls, and nobody is there to give them."""
+        self.controller("u", 1009, fly=1)
+        self.heard(1009)
+        self.assertFalse(self.rebooted(1010))
+        self.controller("u", 2499, fly=0)
+        self.assertFalse(self.rebooted(2500))
+        self.assertFalse(self.rebooted(9000), "the new agent is dead too")
+
+    def test_the_pilot_who_let_the_controls_go_is_on_the_ground(self):
+        self.controller("u", 1009, fly=1)
+        self.assertFalse(self.rebooted(1010))
+        self.controller("u", 1019, fly=0)
+        self.heard(1019)
+        self.assertFalse(self.rebooted(1020))
+        self.assertTrue(self.rebooted(2500))
+
+    def test_the_mark_of_a_restart_in_the_air_holds_after_uhwg_took_it_off(self):
+        """uhwg takes its mark off after 600 s of silence; the drone may still be in the air."""
+        (self.root / "etc/flying").write_text("")
+        self.assertFalse(self.rebooted(1100))
+        (self.root / "etc/flying").unlink()
+        self.assertFalse(self.rebooted(2500))
+        self.controller(0, 2509)
+        self.assertTrue(self.rebooted(2510))
+
+    def test_a_file_that_could_not_be_written_is_no_flight(self):
+        """/tmp was full: an empty uh.armed."""
+        (self.root / "uh.armed").write_text("")
+        self.assertTrue(self.rebooted(2000))
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "needs /dev/full")
+    def test_a_full_tmp_loses_no_word(self):
+        """No page to be had: the word is written over the old one, never into an emptied file; nothing saved at all =
+        the running watcher still knows it."""
+        self.controller(1, 1009)
+        self.station(seen=1000, now=1010)
+        script = f"""
+        . "$UH_LIB"
+        now() {{ in_flight "{self.root}/uh_station" $1 "{self.root}/none" && echo flight || echo ground; }}
+        ln -s /dev/full "{self.root}/uh.armed"
+        now 1010; rm "{self.root}/uhagent.armed"; now 2500
+        """
+        out = subprocess.run(["sh", "-c", script], env=self.env(), capture_output=True, text=True).stdout.split()
+        self.assertEqual(out, ["flight", "flight"])
+        lib = Path(os.environ["UH_LIB"]).read_text(encoding="utf-8")
+        self.assertNotRegex(lib, r'[^&]>"\$(held|HELD|1/uh.armed)"', "never emptied first")
 
 
 class ReasonTest(Base):

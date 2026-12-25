@@ -88,7 +88,7 @@ tick() {
 
 # uhkeep starts our watchers again when they die; this one looks after uhkeep (gone at two looks in a row).
 keeper() {
-	if [ -e /tmp/uhkeep.off ] || updating || pidof uhkeep >/dev/null 2>&1; then
+	if [ -e /tmp/uhkeep.off ] || updating_now || pidof uhkeep >/dev/null 2>&1; then
 		missed=0
 	elif [ "${missed:-0}" = 0 ]; then
 		missed=1

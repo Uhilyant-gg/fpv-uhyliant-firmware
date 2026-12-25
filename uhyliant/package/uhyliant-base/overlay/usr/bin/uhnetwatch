@@ -92,7 +92,7 @@ tick() {
 	carrier=$(cat "$SYS/$IF/carrier" 2>/dev/null)
 	now=$(uptime_s)
 	fc_seen "$RUN" "$now"
-	if [ "$now" -lt "$GRACE_S" ] || updating; then
+	if [ "$now" -lt "$GRACE_S" ] || updating_now; then
 		dead=0 bounced=0 settle=0
 	elif [ "$carrier" != 1 ] && [ $settle -gt 0 ]; then
 		# Our own bounce takes the link down for a few seconds: still dead, not «cable out».
@@ -152,6 +152,7 @@ tick() {
 			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone is or may be in flight: no restart"
 			return 0
 		fi
+		updating && return 0 # one that waited for the landing
 		rm -f "$STATE"
 		restart_camera "$dead" "$count"
 	fi
