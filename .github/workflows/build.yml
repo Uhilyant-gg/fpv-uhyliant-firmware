@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'A trial build X.Y.Z-rcN (never released); empty = 0.0.0-dev-<hash>'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -171,6 +176,15 @@ jobs:
         run: |
           echo "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag $GITHUB_REF_NAME: must be vX.Y.Z = the station release"; exit 1; }
           git tag --points-at HEAD | grep -qx "$GITHUB_REF_NAME"
+      - name: A trial build is named X.Y.Z-rcN, never as a release
+        if: inputs.version != ''
+        env:
+          TRIAL: ${{ inputs.version }}
+        run: |
+          case "$GITHUB_REF" in refs/tags/*) echo "a tag has its own version"; exit 1 ;; esac
+          # The whole text, not line by line (grep): a second line would name a release or set any variable of the later steps.
+          [[ "$TRIAL" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-rc[0-9]{1,2}$ ]] || { echo "must be X.Y.Z-rcN"; exit 1; }
+          echo "UHYLIANT_VERSION=$TRIAL" >> "$GITHUB_ENV"
       - name: Host packages
         run: |
           sudo apt-get update -qq
@@ -193,6 +207,11 @@ jobs:
         env:
           BOARD: ${{ matrix.board }}
         run: ./build.sh
+      - name: The trial image carries its version
+        if: inputs.version != ''
+        env:
+          TRIAL: ${{ inputs.version }}
+        run: grep -Fqx "UHYLIANT_VERSION=$TRIAL" "out/${{ matrix.board }}/os-release"
       - name: Image
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
