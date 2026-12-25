@@ -2,8 +2,10 @@
 
 Fails (exit 1) when the image breaks a rule the station or the camera relies on:
   - our board: the kernel and the root file system each fit their part of a copy (two copies of the firmware on the
-    chip, uhupgrade: 2048 KiB and 5120 KiB); any board: the 16 MB chip;
-  - our board: the packages hold uhupgrade (a camera with one copy takes it from there) and our version; no script of
+    chip, uhupgrade: 2048 KiB and 5120 KiB), and the kernel reaches into its part's last 64 KiB: with one copy the root
+    file system begins right behind the kernel, with two always at 2048 KiB, and the way back to one copy («leave», before
+    the stock firmware) moves nothing; any board: the 16 MB chip;
+  - our board: the packages hold uhupgrade (a camera with one copy takes it from there), our version and the board; no script of
     ours writes over a file of the image (it would stay in the settings and hide the next image's file from both copies);
   - our board: os-release VERSION is ours; the Waybeam settings an update must apply (waybeam-image.conf);
     Waybeam, our agent, guard, forget, first boot, key-only SSH; no Majestic, ZeroTier, NTP, claim page,
@@ -81,7 +83,7 @@ PROGRAMS = ("usr/bin/", "etc/init.d/", "usr/share/udhcpc/default.script")
 BOOT_SCRIPTS = ["usr/share/udhcpc/default.script", "usr/share/udhcpc/default.script.d/*", "etc/init.d/*",
                 "etc/network/*/*", "etc/rc.local"]
 ASKS_TIME = re.compile(r"\b(?:ntpd|ntpdate|rdate|sntp|chronyd)\b")
-PACKAGE_MEMBERS = ["uhupgrade", "uhversion"]
+PACKAGE_MEMBERS = ["uhupgrade", "uhversion", "uhplatform"]
 # OpenIPC's own scripts that must ask uhupgrade first.
 HOOKS = {"init": "uhupgrade guard", "usr/sbin/sysupgrade": "uhupgrade sysupgrade"}
 # Files of the image our scripts may write over, each with its own care for an older or newer image.
@@ -277,6 +279,11 @@ def check(
         errors.append(f"firmware.bin {len(firmware) / KIB:.1f} KiB > {CHIP_FIRMWARE_KIB} KiB")
     if kernel > KERNEL_KIB * KIB:
         errors.append(f"kernel {kernel / KIB:.1f} KiB > {KERNEL_KIB} KiB")
+    if "uhyliant" in board and kernel <= KERNEL_KIB * KIB - BLOCK:
+        errors.append(
+            f"kernel {kernel / KIB:.1f} KiB: it must be more than {KERNEL_KIB - BLOCK // KIB} KiB, or a camera with two "
+            "copies never goes back to one (uhupgrade leave): build more into it, or teach uhupgrade to move the root"
+        )
     info["kernel_left_kib"] = round(KERNEL_KIB - kernel / KIB, 1)
     try:
         rootfs = rootfs_size(firmware, kernel)

@@ -1625,6 +1625,11 @@ class UhwgTest(unittest.TestCase):
             done = self.run_uhwg(*args, stdin=stdin, clock=100)
             self.assertEqual(done.returncode, 5, args)
             self.assertIn("busy", done.stderr)
+        # «Втрачено» as well: it does not say «cleared» about what the restart may bring back
+        files = ("etc/uhyliant/wg.conf", "etc/uhyliant/wg.peers")
+        kept = [(self.root / name).read_text() for name in files]
+        self.assertEqual(self.run_uhwg("clear", clock=100).returncode, 5)
+        self.assertEqual([(self.root / name).read_text() for name in files], kept)
         self.assertEqual(self.now_kept(), before)
         self.assertEqual(self.run_uhwg("token", "hash").stdout.strip(), "none")
         self.assertTrue((self.root / "sys/class/net/wg0").exists(), "the link the update may come over stays")

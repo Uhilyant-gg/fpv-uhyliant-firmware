@@ -21,7 +21,7 @@ def uimage(body: bytes) -> bytes:
     return struct.pack(">IIII", 0x27051956, 0, 0, len(body)) + b"\0" * 48 + body
 
 
-def firmware(kernel: int = 1000, rootfs: int = 5000) -> bytes:
+def firmware(kernel: int = 2000 * 1024, rootfs: int = 5000) -> bytes:
     """A uImage of kernel bytes and, at the next 64 KiB, a squashfs that says it has rootfs bytes."""
     head = uimage(b"k" * (kernel - 64))
     head += b"\0" * (-len(head) % 65536)
@@ -47,7 +47,7 @@ class CheckImage(unittest.TestCase):
             'NAME=Uhiles\nPRETTY_NAME="Uhiles 0.1.0"\nVERSION=0.1.0\nBUILD_OPTION=uhyliant\nUHYLIANT_VERSION=0.1.0\n'
         )
         tool = b"#!/bin/sh\narmed_now() {\n"
-        package(self.out / "uhiles.ssc30kq-nor-split.tgz", "firmware.bin.ssc30kq", "uhversion", uhupgrade=tool)
+        package(self.out / "uhiles.ssc30kq-nor-split.tgz", "firmware.bin.ssc30kq", "uhversion", "uhplatform", uhupgrade=tool)
         for rel in check_image.REQUIRED:
             path = self.target / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +102,7 @@ class CheckImage(unittest.TestCase):
     def test_good_image(self):
         info, errors = self.check()
         self.assertEqual(errors, [])
-        self.assertEqual(info["kernel_size"], 1000)
+        self.assertEqual(info["kernel_size"], 2000 * 1024)
 
     def test_every_script_of_ours_is_required(self):
         """Audit 2.1.48 W17: an image without the network or the video watcher passed."""
@@ -278,7 +278,8 @@ class CheckImage(unittest.TestCase):
     def test_each_part_of_a_copy_has_its_own_limit(self):
         for kernel, rootfs, words in (
             (2048 * 1024 + 1, 5000, "kernel"),
-            (1000, 5120 * 1024 + 1, "root file system"),
+            (1984 * 1024, 5000, "leave"),  # the root would lie one block lower in a camera with one copy
+            (2000 * 1024, 5120 * 1024 + 1, "root file system"),
         ):
             (self.out / "firmware.bin").write_bytes(firmware(kernel, rootfs))
             _, errors = self.check()
@@ -295,14 +296,15 @@ class CheckImage(unittest.TestCase):
     def test_the_package_brings_the_tool(self):
         package(self.out / "uhiles.ssc30kq-nor-split.tgz", "firmware.bin.ssc30kq")
         errors = self.check()[1]
-        self.assertTrue(any("no uhupgrade" in e for e in errors) and any("no uhversion" in e for e in errors))
+        for name in check_image.PACKAGE_MEMBERS:
+            self.assertTrue(any(f"no {name}" in e for e in errors), name)
 
     def test_the_package_s_tool_needs_no_other_file(self):
         """An image up to 2.1.48 has no uh.sh: the tool that comes with the package must hold it."""
         image = "firmware.bin.ssc30kq"
         read = b'#!/bin/sh\n. "${UH_LIB:-/usr/share/uhyliant/uh.sh}"\n'
         for tool, good in ((read, False), (b"#!/bin/sh\narmed_now() {\n", True), (read + b"armed_now() {\n", False)):
-            package(self.out / "uhiles.ssc30kq-nor-split.tgz", image, "uhversion", uhupgrade=tool)
+            package(self.out / "uhiles.ssc30kq-nor-split.tgz", image, "uhversion", "uhplatform", uhupgrade=tool)
             self.assertEqual(any("older camera" in e for e in self.check()[1]), not good, tool)
 
     def test_init_and_sysupgrade_ask_uhupgrade(self):

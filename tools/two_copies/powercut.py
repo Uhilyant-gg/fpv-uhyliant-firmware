@@ -392,7 +392,7 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
         expect(camera.run_up() == [f"up:{image.version}"] and camera.status()["state"] == "ok", "the update")
     # A new image nobody hears: three starts, then the good copy.
     camera.station = False
-    tool("Оновлення, яке не вдасться", "install", packages[first.version], versions=[third], end="reboot")
+    tool("Оновлення, яке не вдасться", "install", packages[first.version], "older", versions=[third], end="reboot")
     for n in (1, 2, 3):
         start(f"Невдала спроба {n}", third)
         expect(camera.image == first and camera.events(), "a trial that ends by a restart")
@@ -401,7 +401,7 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
     camera.station = True
     # A new image over the refused one, whose tries are all used.
     chip = camera.chip.read_bytes()
-    tool("Оновлення після невдалого", "install", packages[second.version], versions=[third, second], end="reboot")
+    tool("Оновлення після невдалого", "install", packages[second.version], "older", versions=[third, second], end="reboot")
     camera.chip.write_bytes(chip)
     expect(camera.run_up() and camera.image == third, "the chip put back")
     # The loader's settings lost: its own defaults start copy A, whose guard puts them back.
@@ -429,9 +429,9 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
     expect(camera.run_up() and camera.status()["layout"] == "one", "one copy")
     chip = camera.chip.read_bytes()
     # Two copies again: here the old firmware has a guard of its own, which must not take a half-made change for two copies.
-    camera.tool("install", packages[first.version])
+    camera.tool("install", packages[first.version], "older")
     expect(camera.run_up() and "uhprobe=ok" in camera.args and camera.image == third, "the loader's answer again")
-    tool("Знову дві копії", "install", packages[first.version], versions=[third, first], end="reboot")
+    tool("Знову дві копії", "install", packages[first.version], "older", versions=[third, first], end="reboot")
     camera.chip.write_bytes(chip)
     writes = []
     for n in range(0, len(stock.firmware), BLOCK):

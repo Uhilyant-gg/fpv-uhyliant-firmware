@@ -16,7 +16,7 @@
 #   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
 # log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, and the last
-# key that may log in is never removed.
+# key that may log in is never removed. Exit 5: a firmware update runs (as in uhwg, may_write), again after it.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
@@ -46,6 +46,15 @@ apply() {
 	[ -f "$AUTH" ] && [ "$new" = "$(cat "$AUTH")" ] && return 0
 	lines "$new" | keep "$AUTH" 600 || failed authorized_keys
 }
+
+case "$1" in
+add | remove | named | apply)
+	if updating; then
+		echo "busy: a firmware update runs, again after it" >&2
+		exit 5
+	fi
+	;;
+esac
 
 case "$1" in
 add)
