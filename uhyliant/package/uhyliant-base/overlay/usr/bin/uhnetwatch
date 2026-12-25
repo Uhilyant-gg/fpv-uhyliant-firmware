@@ -17,7 +17,8 @@
 # while the last word was «armed» (the agent's failsafe stays in charge; the link is still bounced once: nobody reaches
 # the camera any more, and it may bring it back), and after a last «unknown» only UNKNOWN_S later.
 # The flight controller's own word counts the same way (uh.sh, in_flight): it is remembered at every look, because it is
-# there only until the network dies. Armed by it, however long ago = no restart until it, or a station, says «not armed».
+# there only until the network dies. Armed by it, however long ago = no restart until it, or a station, says «not armed»; it
+# is asked itself when a restart is due (restart_ok), and a silent one means no restart.
 # The bounce stays in flight: after BOUNCE_S without a single frame there is nothing left to cut, the agent and its
 # failsafe do not need the link, and it is the one repair that does not take the camera down.
 #
@@ -126,9 +127,9 @@ tick() {
 	else
 		fine=0
 	fi
-	hold= flight=
+	hold=
 	if [ $dead -ge $BOUNCE_S ]; then
-		in_flight "$STATION" "$now" "$FLYING" && flight=1
+		in_flight "$STATION" "$now" "$FLYING"
 		# somebody talks to the camera or to the controller through it now (a pilot's «fly» stays after his link is gone)
 		case "$ARMED$FC" in 1* | u* | *1) hold=1 ;; esac
 	fi
@@ -146,14 +147,9 @@ tick() {
 	limit=$((LIMIT_S << shift_by))
 	printf 'dead=%s\nrx=%s\nbounced=%s\nfine=%s\nsettle=%s\n' "$dead" "$now_rx" "$bounced" "$fine" "$settle" >"$STATE"
 	if [ $dead -ge $limit ]; then
-		[ -n "$flight" ] && hold=1
 		[ "$LAST" = u ] && [ $dead -lt $UNKNOWN_S ] && hold=1
-		if [ -n "$hold" ]; then
+		if [ -n "$hold" ] || ! restart_ok "$STATION" "$now" "$FLYING"; then
 			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone is or may be in flight: no restart"
-			return 0
-		fi
-		if ! restart_ok "$RUN" "$now"; then
-			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the flight controller does not say «not armed»: no restart"
 			return 0
 		fi
 		updating && return 0 # one that waited for the landing

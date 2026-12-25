@@ -5,8 +5,8 @@
 #  - Wi-Fi off while armed, unless the station or the default route comes through it;
 #  - only when the last note said "not armed": no station for 90 s -> DHCP asked again, 900 s -> reboot (2026-12-11:
 #    15 min; 3 min since 2026-12-10 was too short while a camera far away finds the PC again through the rendezvous). Never while the drone was last seen armed («u» = unknown counts as
-#    armed), never in flight by the flight controller's own word, however long ago it said «armed» (uh.sh, in_flight; asked
-#    at every look, so the word is remembered before the link is lost), and never while a firmware update runs. The station notes every 20 s, so only a station that is gone
+#    armed) unless the flight controller itself says «not armed» now: it is asked right before the reboot (uh.sh, restart_ok),
+#    and its silence is no answer. Never while a firmware update runs. The station notes every 20 s, so only a station that is gone
 #    (closed, or no link at all for 15 min on the ground) counts; a short loss in flight is armed = never.
 #  - the station is there also while its agent gets signed status requests: uhagent notes the last one in
 #    /tmp/uhagent.heard (at=<uptime>, at most every few seconds). The note over SSH can fail while the agent's UDP
@@ -67,19 +67,19 @@ tick() {
 			ifconfig wlan0 up && wifi_off=0 && logger -t uhguard "wifi on: disarmed"
 		fi
 	fi
-	if [ "$armed" = 0 ] && [ $flight = 0 ]; then
-		if [ $age -lt $RENEW_S ]; then
-			net_done=0
-		elif [ $age -ge $REBOOT_S ] && updating; then
-			: # a firmware update runs: it reboots the camera itself
-		elif [ $age -ge $REBOOT_S ] && ! restart_ok "${NOTE%/*}" "$now"; then
-			: # the flight controller does not say «not armed»
-		elif [ $age -ge $REBOOT_S ]; then
+	if [ $age -ge $REBOOT_S ]; then
+		# The last word may be an old «armed», or none that says it: then only the controller's own «not armed» now counts.
+		# A firmware update that runs reboots the camera itself.
+		if ! updating && restart_ok "$NOTE" "$now" "$FLYING" && { [ "$armed" = 0 ] || [ $AIR = 0 ]; }; then
 			logger -t uhguard "no station for $age s: reboot"
 			uhplanned guard "no station for $age s"
 			rm -f "$NOTE" "$NOTE".* "$STATE"
 			reboot
 			return 0
+		fi
+	elif [ "$armed" = 0 ] && [ $flight = 0 ]; then
+		if [ $age -lt $RENEW_S ]; then
+			net_done=0
 		elif [ "$net_done" = 0 ]; then
 			net_done=1
 			renew_address "$age"

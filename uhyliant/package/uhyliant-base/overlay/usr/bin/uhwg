@@ -208,6 +208,7 @@ AGENT_KEYS=$R/tmp/uhagent.keys # the agent's folder: a file «gone=<name>» ther
 BOOT_AGENT=$R/etc/uhagent.boot
 SKEYS=$R/etc/uhyliant/station_keys # uhkeys' list
 UHKEYS=${UHWG_KEYS:-/usr/bin/uhkeys}
+UPGRADE=${UH_UPGRADE:-$R/usr/bin/uhupgrade}
 PREV=$R/etc/uhyliant/wg.prev       # .conf .peers .keys: what was there before the last `apply`
 PENDING=$R/etc/uhyliant/wg.pending # … not confirmed yet: by=<the station's key>, boot=<this boot's id>, at=<uptime>,
 #                                    rx=<the bytes its tunnel end had received then>
@@ -1205,7 +1206,7 @@ look_take() {
 	# by name. Before that a PC that is not updated yet (or whose named key no station has written here yet) logs in
 	# with a key that bears no name, and dropping it would shut that PC out for good. On the ground only.
 	WHOLE=$whole
-	if [ "$whole" = 1 ] && [ -e "$BOUND" ] && { [ -e "$CLOSED" ] || may_take; } && $UHKEYS named >/dev/null 2>&1; then
+	if [ "$whole" = 1 ] && [ -e "$BOUND" ] && { [ -e "$CLOSED" ] || may_take; } && keys_named; then
 		$UHKEYS hangup >/dev/null 2>&1
 	fi
 	if [ -n "$gone" ]; then
@@ -1267,7 +1268,8 @@ take_away() {
 	for n in "$@"; do
 		# (a key that could not be removed stays in what the camera says it holds: no «доступ забрано ✓» for it. So
 		# does the camera's last key that may log in: uhkeys never removes that one.)
-		$UHKEYS remove "uh-$n" >/dev/null 2>&1 || logger -t uhwg "the SSH key of $n stays (the last one, or not saved)"
+		$UHKEYS remove "uh-$n" >/dev/null 2>&1
+		case $? in 0 | 6) ;; *) logger -t uhwg "the SSH key of $n stays (the last one, or not saved)" ;; esac
 		if [ -d "$AGENT_KEYS" ]; then
 			# whole or not at all: written under a dot name (the agent never reads those), then renamed
 			{ (umask 077 && echo "gone=$n" >"$AGENT_KEYS/.gone-$n.tmp") &&
@@ -1335,6 +1337,12 @@ door_wait() {
 	return 0
 }
 
+keys_named() {
+	# 0 = some were dropped (6: also from the packed settings, later)
+	$UHKEYS named >/dev/null 2>&1
+	case $? in 0 | 6) ;; *) return 1 ;; esac
+}
+
 mark_flying() {
 	# The mark on the flash. A write that fails (no room) is said once and tried again at every turn; until then the
 	# running camera still knows (not_armed, gone_ground read the words themselves), only a restart in flight would not.
@@ -1361,7 +1369,11 @@ flying_turn() {
 	w=$FC kind=k
 	if [ "$w" = u ]; then
 		armed_now "$NOTE" "$now"
-		[ $GROUND = 1 ] && w=0
+		if [ $GROUND = 1 ]; then
+			# a note from before the last «armed» says nothing about this flight (as in_flight)
+			w=0
+			case "$SAID" in 1 | f) [ "$NOTE_0" -ge "$SAID_AT" ] || w=u ;; esac
+		fi
 		[ "$ARMED" = 1 ] && w=1
 		if [ "$w" = u ] && [ "$FLY" = 1 ]; then w=1 kind=h; fi
 		if [ "$w" = u ] && [ "$FLY" = 0 ] && [ "$SAID" != f ]; then
@@ -1864,6 +1876,13 @@ clear)
 		echo "busy: a firmware update runs, again after it" >&2
 		exit 5
 	fi
+	# the settings packed with the first copy of the firmware go too; the trial of a new one still needs them (5)
+	packed=0
+	[ ! -x "$UPGRADE" ] || "$UPGRADE" forget now >/dev/null 2>&1 || packed=$?
+	if [ $packed = 5 ]; then
+		echo "busy: a new firmware is on trial, again after it" >&2
+		exit 5
+	fi
 	rm -f "$CONF" "$MEET_EP" "$MEET_STATE" "$RX" "$KICK" "$PEERS" "$PASS" "$PEER_STATE" "$REMOVED_STATE" "$PEER_RX"
 	rm -f "$BOX" "$WORD" "$RENEW" "$BOUND" "$PENDING" "$PREV.conf" "$PREV.peers" "$PREV.keys" "$FLYING" "$CLOSED"
 	rm -f "$ST" "$STP" "$NEAR" "$LOOK" "$LOOK_ANS" "$LOOK_ASK" "$LOOKING" "$LETTERS".* "$WHERE".* "$FLOWN" "$FLY_FAIL"
@@ -1871,6 +1890,7 @@ clear)
 	for f in "$CONF" "$PEERS" "$PASS" "$BOUND" "$PREV.conf" "$PREV.peers" "$PREV.keys"; do
 		[ ! -e "$f" ] || { echo "not cleared" >&2; exit 4; }
 	done
+	[ $packed = 0 ] || { echo "the packed settings stay" >&2; exit 4; }
 	;;
 status) status ;;
 watch) watch ;;

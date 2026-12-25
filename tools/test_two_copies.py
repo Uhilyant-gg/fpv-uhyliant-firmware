@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -27,6 +28,7 @@ if SANDBOX:
         A_KERNEL,
         B_KERNEL,
         BLOCK,
+        CHIP,
         COPY,
         ENV,
         GOOD,
@@ -38,12 +40,18 @@ if SANDBOX:
         heartbeat,
         make_env,
         msp_status,
+        pack_fs,
         read_env,
     )
     from two_copies.powercut import Bench, build
 
 MARKS = (4096, 8192, 12288)  # of uh_tries: one is programmed at every start on trial
 KEPT = {"etc/uhyliant/wg.key": "the camera's own key\n"}
+
+
+def forks() -> int:
+    with open("/proc/stat") as stat:
+        return next(int(line.split()[1]) for line in stat if line.startswith("processes "))
 
 
 @unittest.skipUnless(SANDBOX, "UHILES_SANDBOX is not set")
@@ -250,8 +258,43 @@ class TwoCopies(unittest.TestCase):
         self.note(camera, "uh_station.0123456789abcdef", "u")
         self.refused(camera, "armed", "install", self.packages["2.1.51"])
         self.note(camera, "uh_station.0123456789abcdef", "0")
+        self.refused(camera, "unknown", "install", self.packages["2.1.51"])
+        camera.controller("MSP", msp_status(False))
         camera.tool("install", self.packages["2.1.51"])
         self.assertIn("done=reboot", camera.said)
+
+    def test_a_station_s_not_armed_does_not_spare_the_question(self):
+        """It may be a minute old: the station closed, then the drone was armed by its own radio."""
+        a, package = "uh_station.0123456789abcdef", self.packages["2.1.51"]
+        for name, wire, code in (("armed", msp_status(True), "armed"), ("silent", b"", "unknown")):
+            with self.subTest(name):
+                camera = self.camera(self.two)
+                self.grounds(camera, notes=[(a, "0", 850)], now=900)
+                camera.controller("MSP", wire)
+                self.refused(camera, code, "install", package)
+                self.refused(camera, code, "leave")
+                camera = self.camera(self.pending)
+                (camera.root / "tmp/uhboot").unlink()
+                self.grounds(camera, notes=[(a, "0", 850)], now=900)
+                camera.controller("MSP", wire)
+                self.assertNotEqual(camera.tool("judge"), 0)
+                self.assertEqual(camera.events(), [], "the end of a trial")
+
+    def test_while_a_station_is_there_the_agent_s_word_is_waited_for(self):
+        """The agent reads the same port for it. No word in ten seconds: nobody reads the port, it is asked."""
+        for word, code in (("0", None), ("1", "armed"), (None, None)):
+            with self.subTest(word):
+                camera = self.camera(self.two)
+                self.grounds(camera, now=100)
+                (camera.root / "tmp/uhagent.heard").write_text("at=99\n")
+                if word:
+                    (camera.where / "on_sleep").write_text(
+                        f'printf "armed={word}\\nat=%s\\nfly=0\\n" "$up" >"$UHU_ROOT/tmp/uhagent.armed"\n'
+                    )
+                camera.tool("install", self.packages["2.1.51"])
+                self.assertIn(f"error={code}" if code else "done=reboot", camera.said)
+                asked = b"$M<\x00ee" in (camera.root / "dev/ttyS3").read_bytes()
+                self.assertEqual(asked, word is None)
 
     def grounds(self, camera, notes=(), fc=None, mark=False, now=10):
         """What the camera can know of the flight: the stations' notes, the agent's note of the controller, uhwg's mark."""
@@ -311,6 +354,8 @@ class TwoCopies(unittest.TestCase):
             self.grounds(camera, notes=[(a, "0", 15)], now=now)
             self.refused(camera, "armed", "install", package)
         self.grounds(camera, notes=[(a, "0", 890)], now=900)
+        self.refused(camera, "unknown", "install", package)
+        camera.controller("MSP", msp_status(False))
         camera.tool("install", package)
         self.assertIn("done=reboot", camera.said)
 
@@ -441,7 +486,8 @@ class TwoCopies(unittest.TestCase):
                     for now in (900, 9000):
                         self.grounds(camera, notes=note, now=now)
                         self.assertNotEqual(camera.tool("judge"), 0)
-                        self.assertEqual((camera.events(), camera.operations()), ([], []))
+                        self.assertEqual(camera.events(), [])
+                        self.assertEqual({at // BLOCK * BLOCK for at, _ in camera.operations()}, {TRIES})
         for word, reads in (("the controller asked by the camera", []), ("a station's note", [(a, "0", 890)])):
             with self.subTest(word):
                 camera = self.camera(self.pending)
@@ -450,6 +496,67 @@ class TwoCopies(unittest.TestCase):
                 self.grounds(camera, notes=reads, now=900)
                 camera.tool("judge")
                 self.assertEqual(camera.events(), ["reboot"], "on the ground the limit holds")
+
+    def test_a_trial_that_cannot_end_by_a_restart_is_the_last_one(self):
+        """No controller, or CRSF, and nobody there: no restart in doubt, but the very next power-on starts the good copy.
+        A station that comes after all still makes the running copy the good one."""
+        for name, protocol, wire in (*self.MUTE, self.SILENT[0]):
+            for comes in (False, True):
+                with self.subTest(name, comes=comes):
+                    camera = self.camera(self.pending)
+                    camera.controller(protocol, wire)
+                    self.grounds(camera, now=900)
+                    (camera.root / "tmp/uhagent.heard").unlink()
+                    camera.env["UHU_LOOKS"] = "20"
+                    camera.tool("watch")
+                    self.assertEqual(camera.events(), [])
+                    self.assertEqual([at for at, data in camera.operations() if data is None], [TRIES], "written once")
+                    self.assertIn("station", (camera.settings_live / "etc/uhyliant/upgrade.why").read_text())
+                    if comes:
+                        up = int((camera.root / "proc/uptime").read_text().split(".")[0])
+                        self.grounds(camera, notes=[("uh_station.0123456789abcdef", "0", up)], now=up)
+                        (camera.root / "tmp/uhagent.heard").write_text(f"at={up}\n")
+                        camera.tool("watch")
+                    camera.store()
+                    camera = self.camera(camera.chip.read_bytes(), up=False)
+                    self.assertEqual(camera.run_up(), ["up:2.1.49" if comes else "up:2.1.50"])
+                    self.assertEqual(camera.status()["state"], "ok" if comes else "failed")
+
+    def test_the_judge_starts_almost_nothing_in_flight(self):
+        """Armed soon after power-on: no flash is read and few processes start for the whole flight, on trial too."""
+        for name, chip, now, most in (
+            ("good copy, armed", self.two, 20, 8),
+            ("trial, armed", self.pending, 20, 8),
+            ("trial, armed after it had begun", self.pending, 700, 8),
+            ("trial on the ground, not proved yet", self.pending, 100, 25),
+        ):
+            with self.subTest(name):
+                counts = {}
+                for looks in (10, 60):
+                    for _ in range(3):
+                        camera = self.camera(chip)
+                        armed = "armed" in name
+                        self.grounds(camera, now=now, fc={"armed": 1, "at": now, "fly": 0} if armed else None)
+                        if not armed:
+                            (camera.root / "tmp/uhboot").unlink()
+                        reads = camera.where / "reads"
+                        camera.env.update(UHU_LOOKS=str(looks), UHC_READS=str(reads))
+                        # the clock goes on, the agent's word with it
+                        (camera.where / "on_sleep").write_text(
+                            'printf "armed=1\\nat=%s\\nfly=0\\n" "$up" >"$UHU_ROOT/tmp/uhagent.armed"\n' if armed else ""
+                        )
+                        before = forks()
+                        camera.tool("watch", sleep=1)
+                        counts[looks] = min(forks() - before, counts.get(looks, 10**9))
+                        if armed:
+                            self.assertFalse(reads.exists() and reads.read_text(), "the flash is not read")
+                per_look = (counts[60] - counts[10]) / 50
+                if per_look > most:  # the counter is the whole machine's: is it somebody else?
+                    before = forks()
+                    time.sleep(2)
+                    if forks() - before > 10:
+                        self.skipTest(f"{per_look:.1f} a look counted, but the machine is busy with something else")
+                self.assertLessEqual(per_look, most)
 
     def test_the_end_of_a_trial_waits_for_the_landing(self):
         """Nobody but the camera asks the controller: «armed», later «not armed»."""
@@ -518,11 +625,26 @@ class TwoCopies(unittest.TestCase):
                 self.assertEqual(camera.events(), [])
                 self.assertNotIn(camera.status()["state"], ("trial", "ready"))
 
+    def test_a_take_off_right_after_the_trial_s_record(self):
+        """The record is taken back: what was said («the camera stays on the copy that runs») is true at the next start."""
+        camera = self.camera(self.two)
+        self.at_write(camera, 0, "")
+        camera.tool("install", self.packages["2.1.51"])
+        last = int((camera.where / "writes").read_text())
+        camera = self.camera(self.two)
+        self.at_write(camera, last, self.ARMED_NOW)
+        camera.tool("install", self.packages["2.1.51"])
+        self.assertIn("error=armed", camera.said)
+        self.assertEqual(camera.events(), [])
+        self.assertEqual(camera.status()["state"], "ok")
+        self.assertEqual(self.camera(camera.chip.read_bytes(), up=False).run_up(), ["up:2.1.50"])
+
     # Counts the looks at the landing while LOCK/held stands, and lands after 40 of them.
     LANDS_LATER = (
         '[ ! -e "$UHU_ROOT/tmp/uhupgrade.lock/held" ] || echo x >>"$UHC/held"\n'
         'if [ "$(wc -l <"$UHC/held" 2>/dev/null || echo 0)" -ge 40 ]; then\n'
-        '\tprintf "at=%s\\narmed=0\\n" "$up" >"$UHU_ROOT/tmp/uh_station.0123456789abcdef"\nfi\n'
+        '\tprintf "at=%s\\narmed=0\\n" "$up" >"$UHU_ROOT/tmp/uh_station.0123456789abcdef"\n'
+        '\tcat "$UHC/landed" >"$UHU_ROOT/dev/ttyS3"\nfi\n'
     )
 
     def test_the_way_back_to_one_copy_stops_too(self):
@@ -542,8 +664,8 @@ class TwoCopies(unittest.TestCase):
     def test_the_way_back_to_one_copy_waits_when_all_is_written(self):
         """A take-off at its last write: the restart alone is left, it waits and lets the watchers work."""
         camera = self.camera(self.two)
-        camera.controller("MSP", b"")
-        self.at_write(camera, 4, self.ARMED_NOW)
+        self.at_write(camera, 4, self.ARMED_NOW + ': >"$UHU_ROOT/dev/ttyS3"\n')
+        (camera.where / "landed").write_bytes(msp_status(False))
         (camera.where / "on_sleep").write_text(self.LANDS_LATER)
         camera.tool("leave")
         self.assertIn("done=one-copy", camera.said)
@@ -553,8 +675,8 @@ class TwoCopies(unittest.TestCase):
     def test_the_first_change_waits_for_the_landing_and_says_so(self):
         """The old settings part is written over: it can only wait. LOCK/held tells the watchers to go on working."""
         camera = self.camera(self.asked)
-        camera.controller("MSP", b"")
-        self.at_write(camera, 4, self.ARMED_NOW)
+        self.at_write(camera, 4, self.ARMED_NOW + ': >"$UHU_ROOT/dev/ttyS3"\n')
+        (camera.where / "landed").write_bytes(msp_status(False))
         (camera.where / "on_sleep").write_text(self.LANDS_LATER)
         camera.tool("install", self.packages["2.1.49"])
         self.assertIn("done=reboot", camera.said)
@@ -562,6 +684,81 @@ class TwoCopies(unittest.TestCase):
         self.assertFalse((camera.root / "tmp/uhupgrade.lock/held").exists())
         self.assertEqual(camera.run_up(), ["up:2.1.49"])
         self.assertEqual(camera.settings()["etc/uhyliant/wg.key"], KEPT["etc/uhyliant/wg.key"])
+
+    def test_the_first_change_waits_for_a_controller_that_fell_silent(self):
+        """Its last answer was before the change began. Silence is no landing: no restart; the power may go meanwhile."""
+        camera = self.camera(self.asked)
+        self.grounds(camera, now=100)
+        (camera.where / "landed").write_bytes(msp_status(False))
+        self.at_write(camera, 4, ': >"$UHU_ROOT/dev/ttyS3"\n')
+        (camera.where / "on_sleep").write_text(
+            '[ ! -e "$UHU_ROOT/tmp/uhupgrade.lock/held" ] || echo x >>"$UHC/held"\n'
+            'if [ "$(wc -l <"$UHC/held" 2>/dev/null || echo 0)" = 40 ]; then\n'
+            '\tcp "$UHC_CHIP" "$UHC/meanwhile"; cat "$UHC/landed" >"$UHU_ROOT/dev/ttyS3"\nfi\n'
+        )
+        camera.tool("install", self.packages["2.1.49"])
+        self.assertIn("done=reboot", camera.said)
+        self.assertGreaterEqual(len((camera.where / "held").read_text().split()), 40)
+        self.assertEqual(camera.events(), ["reboot"])
+        for chip in ((camera.where / "meanwhile").read_bytes(), camera.chip.read_bytes()):
+            camera = self.camera(chip, up=False)
+            self.assertEqual(camera.run_up(), ["up:2.1.49"])
+            self.assertEqual(camera.settings()["etc/uhyliant/wg.key"], KEPT["etc/uhyliant/wg.key"])
+
+    # ---- the settings packed with the first copy
+
+    def changed(self, up=True):
+        """A camera right after the change to two copies: 2.1.49 in B on trial, 2.1.48 in A with its packed settings."""
+        camera = self.camera(self.asked)
+        camera.tool("install", self.packages["2.1.49"])
+        self.assertIn("done=reboot", camera.said)
+        self.assertEqual(camera.power_on(), "up")
+        camera.operations()
+        return camera
+
+    def packed(self, camera):
+        return b"OPENIPC-OVL1" in camera.read(A_KERNEL, B_KERNEL - A_KERNEL)
+
+    def test_the_packed_settings_are_made_unusable_after_the_trial(self):
+        for how in ("later", "now"):
+            with self.subTest(how):
+                camera = self.changed()
+                self.assertEqual(camera.tool("forget", how), 5)
+                self.assertTrue(self.packed(camera), "the trial needs the way back")
+                self.assertEqual(camera.operations(), [])
+                camera.watch()
+                self.assertEqual(self.packed(camera), how == "now", "asked for in the trial: done by itself after it")
+                old = camera.read(A_KERNEL, len(self.old.firmware))
+                self.assertEqual(camera.tool("forget", how), 0)
+                self.assertFalse(self.packed(camera))
+                self.assertEqual(old, self.old.firmware[: len(old)], "the old image itself stays")
+                self.assertEqual(camera.tool("forget", how), 0)
+                self.assertEqual(camera.run_up(), ["up:2.1.49"])
+                self.assertEqual(camera.settings()["etc/uhyliant/wg.key"], KEPT["etc/uhyliant/wg.key"])
+                chip = bytearray(camera.chip.read_bytes())
+                chip[B_KERNEL : B_KERNEL + 64] = bytes(64)  # B does not start any more: the way back
+                camera = self.camera(bytes(chip), up=False)
+                self.assertEqual(camera.run_up()[-1], "up:2.1.48")
+                self.assertNotIn(KEYS, camera.settings())
+
+    def test_the_packed_settings_in_flight_and_after_the_old_image_ran(self):
+        camera = self.changed()
+        camera.watch()
+        at = camera.read(0, CHIP).index(b"OPENIPC-OVL1")
+        self.note(camera, "uh_station", "1", at=int((camera.root / "proc/uptime").read_text().split(".")[0]))
+        self.assertEqual(camera.tool("forget"), 5, "a key taken away waits for the landing")
+        self.assertTrue(self.packed(camera))
+        self.assertEqual(camera.tool("forget", "now"), 0)
+        self.assertFalse(self.packed(camera))
+        camera.write(at, pack_fs({KEYS: "old\n"}))  # its own file system there
+        camera.write(at + 5 * BLOCK, b"node")
+        self.assertEqual(camera.tool("forget", "now"), 0)
+        self.assertEqual(set(camera.read(at, B_KERNEL - at)), {0xFF})
+        camera.env["UHC_BROKEN"] = str(at)
+        camera.write(at, b"x")
+        self.assertEqual(camera.tool("forget", "now"), 1)
+        camera = self.camera(self.two)
+        self.assertEqual((camera.tool("forget", "now"), camera.operations()), (0, []), "the first copy runs")
 
     def test_a_second_run_never_touches_the_first_one_s_files(self):
         """The first one waits for the landing or writes; the second one is refused, for whatever reason."""
@@ -658,7 +855,9 @@ class TwoCopies(unittest.TestCase):
                 self.note(camera, "uh_station", armed, at=890)
                 (camera.root / "proc/uptime").write_text("900.00 1\n")
                 self.assertNotEqual(camera.tool("judge"), 0)
-                self.assertEqual((camera.events(), camera.operations()), ([], []))
+                self.assertEqual(camera.events(), [])
+                written = {at // BLOCK * BLOCK for at, _ in camera.operations()}
+                self.assertEqual(written, {TRIES} if armed == "u" else set(), "in flight nothing at all")
                 self.note(camera, "uh_station", "0", at=890)
                 camera.tool("judge")
                 self.assertEqual(camera.events(), ["reboot"], "on the ground the limit holds")

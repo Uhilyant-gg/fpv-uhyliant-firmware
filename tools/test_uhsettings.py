@@ -224,6 +224,55 @@ class Keys(Base):
         self.assertNotEqual(self.keys("remove", "station-2").returncode, 0)
         self.assertEqual(self.read(self.STATION).splitlines(), [KEY1, KEY2])
 
+    def test_removed_is_said_only_when_it_may_log_in_no_more(self):
+        """The list was saved, authorized_keys was not: asked again, it is still «no» until that is written too."""
+        self.keys("add", KEY1)
+        self.keys("add", KEY2)
+        blocked = self.root / (self.AUTH + ".new")
+        blocked.mkdir()
+        for _ in range(2):
+            self.assertEqual(self.keys("remove", "station-1").returncode, 1)
+            self.assertIn(KEY1, self.read(self.AUTH))
+        blocked.rmdir()
+        self.assertEqual(self.keys("remove", "station-1").returncode, 0)
+        self.assertEqual(self.read(self.AUTH).splitlines(), [KEY2])
+        self.assertEqual(self.keys("remove", "station-1").returncode, 0, "nothing left to do")
+
+    def test_a_key_that_only_the_working_file_holds(self):
+        for station in ("", None):
+            (self.root / self.AUTH).write_text(f"{KEY1}\n{KEY2}\n")
+            (self.root / self.STATION).unlink(missing_ok=True)
+            if station is not None:
+                (self.root / self.STATION).write_text(station)
+            self.assertEqual(self.keys("remove", "station-1").returncode, 0)
+            self.assertEqual(self.read(self.AUTH).splitlines(), [KEY2])
+            self.assertEqual(self.keys("remove", "station-2").returncode, 3, "the last way in")
+            self.assertEqual(self.read(self.AUTH).splitlines(), [KEY2])
+
+    def test_named_does_not_hide_a_failure(self):
+        named = KEY1.replace("station-1", "uh-0123456789")
+        self.keys("add", named)
+        self.keys("add", KEY2)
+        blocked = self.root / (self.AUTH + ".new")
+        blocked.mkdir()
+        for _ in range(2):
+            self.assertEqual(self.keys("named").returncode, 1)
+        blocked.rmdir()
+        self.assertEqual(self.keys("named").returncode, 4)
+        self.assertEqual(self.read(self.AUTH).splitlines(), [named])
+
+    def test_the_settings_packed_with_the_first_copy(self):
+        (self.root / "usr/bin").mkdir(parents=True)
+        for code, answer in ((5, 6), (1, 1), (0, 0)):
+            self.keys("add", KEY1)
+            self.keys("add", KEY2)
+            path = self.root / "usr/bin/uhupgrade"
+            path.write_text(f'#!/bin/sh\n[ "$*" = forget ] || exit 9\nexit {code}\n')
+            path.chmod(0o755)
+            for _ in range(2):
+                self.assertEqual(self.keys("remove", "station-1").returncode, answer)
+                self.assertEqual(self.read(self.AUTH).splitlines(), [KEY2], "gone here in any case")
+
     def test_nothing_changes_while_a_firmware_update_runs(self):
         """It packs the settings and writes them elsewhere: a change made meanwhile would be gone, though «saved»."""
         self.keys("add", KEY1)

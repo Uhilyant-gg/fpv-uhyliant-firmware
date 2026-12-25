@@ -16,11 +16,13 @@
 #   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
 # log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, and the last
-# key that may log in is never removed. Exit 5: a firmware update runs (as in uhwg, may_write), again after it.
+# key that may log in is never removed. Exit 5: a firmware update runs (as in uhwg, may_write), again after it. Exit 6 (remove, named): done; asked
+# again when the trial of a new firmware is over, it answers 0.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
 AUTH=$R/etc/dropbear/authorized_keys
+UPGRADE=${UH_UPGRADE:-$R/usr/bin/uhupgrade}
 LINE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) '
 
 failed() {
@@ -47,6 +49,20 @@ apply() {
 	lines "$new" | keep "$AUTH" 600 || failed authorized_keys
 }
 
+# The settings packed with the first copy of the firmware (uhupgrade, forget).
+packed_too() {
+	local r
+	[ -x "$UPGRADE" ] || return 0
+	r=0
+	"$UPGRADE" forget >/dev/null 2>&1 || r=$?
+	case $r in
+	0) return 0 ;;
+	5) echo "done; once more after the update" >&2 && return 6 ;;
+	esac
+	echo "the packed settings stay" >&2
+	return 1
+}
+
 case "$1" in
 add | remove | named | apply)
 	if updating; then
@@ -70,27 +86,40 @@ add)
 	apply
 	;;
 remove)
-	[ -n "$2" ] && [ -f "$STATION" ] || exit 1
-	grep -qF "$2" "$STATION" || { apply; exit 0; }
-	# the last way in stays, whoever asks: a camera nobody can log in to is lost (a programmer brings it back)
-	if ! grep -vF "$2" "$STATION" | grep -qE "$LINE" && ! cat "$R"/usr/share/uhyliant/keys/*.pub 2>/dev/null | grep -qE "$LINE"; then
-		logger -t uhkeys "that is the last key that may log in: it stays"
-		exit 3
+	[ -n "$2" ] || exit 1
+	from=
+	grep -qF "$2" "$AUTH" 2>/dev/null && from=$AUTH
+	grep -qF "$2" "$STATION" 2>/dev/null && from=$STATION
+	[ -n "$from" ] || [ -f "$STATION" ] || exit 1
+	if [ -n "$from" ]; then
+		# the last way in stays, whoever asks: a camera nobody can log in to is lost (a programmer brings it back)
+		if ! grep -vF "$2" "$from" | grep -qE "$LINE" && ! cat "$R"/usr/share/uhyliant/keys/*.pub 2>/dev/null | grep -qE "$LINE"; then
+			logger -t uhkeys "that is the last key that may log in: it stays"
+			exit 3
+		fi
+		if [ "$from" = "$STATION" ]; then
+			grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
+		fi
 	fi
-	grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
-	apply
+	apply || exit 1
+	# 0 is said only when it can log in no more: the list may have been shorter already, or say nothing at all (apply)
+	if grep -qF "$2" "$AUTH" 2>/dev/null; then
+		grep -vF "$2" "$AUTH" | keep "$AUTH" 600 || { failed authorized_keys; exit 1; }
+	fi
+	packed_too || exit
 	;;
 named)
 	[ -f "$STATION" ] || exit 2
 	NAMED=' uh-[0-9a-f]{10}( |$)'
 	grep -E "$LINE" "$STATION" | grep -qE "$NAMED" || exit 2
 	if ! grep -E "$LINE" "$STATION" | grep -qvE "$NAMED"; then
-		apply # every key bears a name already
+		apply || exit 1 # every key bears a name already
 		exit 4
 	fi
 	grep -E "$LINE" "$STATION" | grep -E "$NAMED" | keep "$STATION" 600 || { failed station_keys; exit 1; }
 	logger -t uhkeys "the keys with no station's name are gone"
-	apply
+	apply || exit 1
+	packed_too || exit
 	;;
 hangup)
 	main=$(cat "$R/var/run/dropbear.pid" 2>/dev/null)

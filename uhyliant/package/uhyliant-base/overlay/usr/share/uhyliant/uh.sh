@@ -262,29 +262,47 @@ fc_ask() {
 	echo "$q_said"
 }
 
-restart_ok() {
-	# Right before a watcher restarts the camera, after in_flight ($1 = the notes' folder, $2 = now) → 0 = go on. Its «no» can
-	# be old: nobody asks a drone armed by its own radio while no station is there. So a controller that was found must
-	# say «not armed» now; its silence is no answer. No controller, or one that cannot say it (CRSF): in_flight alone.
-	# Asked once in FC_ASK_S, and not while a station is there: the agent reads the same port then, its word counts.
-	[ "$FC" != 0 ] || return 0
-	FC_FOUND=${FC_FOUND:-$1/uhfc.state}
-	if ! fc_can; then
-		[ "$SAID" != 0 ] # it has answered the agent before, but where it is this start does not know
-		return
+air_now() {
+	# $1 $2 $3 as in_flight → AIR: 1 = in flight, or may be; 0 = «not armed», said now; u = nobody knows. The one rule before
+	# a restart and before an update. A station's «0» may be a minute old, from before the take-off, and what in_flight
+	# remembers may be long over: so a controller that was found is asked, and only its own «not armed» counts, from the
+	# agent (FC=0) or from fc_ask. Its silence leaves AIR as it was. No controller, or one that cannot say it (CRSF):
+	# in_flight and the stations.
+	# Not asked while a station is there: the agent reads the same port then, its word counts (AIR_BUSY=1; FC_ANYWAY=1 asks
+	# all the same). Not asked again for FC_ASK_S.
+	AIR=1 AIR_BUSY=
+	if in_flight "$1" "$2" "$3"; then
+		[ "$FC" != 1 ] && [ "$ARMED" != 1 ] || return 0
+	elif [ "$FC" = 0 ]; then
+		AIR=0
+		return 0
+	else
+		AIR=u
 	fi
-	heard_at "$1" "$2"
-	[ "$HEARD" -lt 0 ] || [ $(($2 - HEARD)) -gt $FC_FRESH_S ] || return 1
-	[ "$2" -ge "${FC_ASK_AT:-0}" ] || return 1
+	FC_FOUND=${FC_FOUND:-${1%/*}/uhfc.state}
+	if ! fc_can; then
+		# SAID=0: it has answered the agent before, but where it is this start does not know
+		[ $AIR = 1 ] || [ $GROUND = 0 ] || [ "$SAID" = 0 ] || AIR=0
+		return 0
+	fi
+	heard_at "${1%/*}" "$2"
+	if [ -z "$FC_ANYWAY" ] && [ "$HEARD" -ge 0 ] && [ $(($2 - HEARD)) -le $HEARD_S ]; then
+		AIR_BUSY=1
+		return 0
+	fi
+	[ "$2" -ge "${FC_ASK_AT:-0}" ] || return 0
 	FC_ASK_AT=$(($2 + FC_ASK_S))
 	case "$(fc_ask)" in
-	0) held_put 0 "$2" ;;
-	1)
-		held_put 1 "$2"
-		return 1
-		;;
-	*) return 1 ;;
+	0) AIR=0 && held_put 0 "$2" ;;
+	1) AIR=1 && held_put 1 "$2" ;;
 	esac
+}
+
+restart_ok() {
+	# $1 $2 $3 as in_flight: right before a watcher restarts the camera → 0 = go on
+	air_now "$1" "$2" "$3"
+	case "$AIR" in 0) return 0 ;; 1) return 1 ;; esac
+	! fc_can && [ "$SAID" != 0 ]
 }
 
 updating() {

@@ -290,6 +290,17 @@ class UhnetwatchTest(Base):
         self.ticks(1)
         self.assertTrue(self.restarted())
 
+    def test_landed_with_a_dead_network_the_camera_heals_again(self):
+        self.controller(1)
+        self.port("MSP", msp_status(True))
+        self.ticks(1)
+        self.controller("u", fly=1)
+        self.ticks(25)
+        self.assertFalse(self.restarted())
+        self.port("MSP", msp_status(False))
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
     def test_the_controllers_last_word_armed_no_restart(self):
         """The network died in the air: the station's last note is from before the take-off, and the agent, asked by
         nobody any more, says «u» or is dead. The link is bounced once, the camera never restarted."""

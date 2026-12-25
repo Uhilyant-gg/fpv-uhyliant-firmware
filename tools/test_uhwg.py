@@ -1306,6 +1306,37 @@ class UhwgTest(unittest.TestCase):
         self.assertLessEqual(len(said), 5, "at the calm pace")
         self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=500).returncode, 3)
 
+    def test_a_not_armed_from_before_the_take_off_does_not_take_the_mark_off(self):
+        self.direct()
+        mark = self.root / "etc/uhyliant/flying"
+        self.station_note(N1, 0, 100)
+        self.fc(1, 110)
+        self.run_uhwg("watch-turn", clock=110)
+        self.assertTrue(mark.exists())
+        self.run_uhwg("watch-turn", clock=118)  # the link is lost: the agent's word is old, the note is not yet
+        self.assertTrue(mark.exists())
+        self.station_note(N1, 0, 130)
+        self.run_uhwg("watch-turn", clock=131)
+        self.assertFalse(mark.exists(), "said after it")
+
+    def upgrade(self, code):
+        """Stands for `uhupgrade forget`: the settings packed with the first copy of the firmware."""
+        path = self.root / "usr/bin/uhupgrade"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\necho "$*" >>"{self.root}/upgrade"\nexit {code}\n')
+        path.chmod(0o755)
+
+    def test_cleared_is_said_only_when_the_packed_settings_are_gone_too(self):
+        for code, answer, stays in ((5, 5, True), (1, 4, False), (0, 0, False)):
+            with self.subTest(code):
+                self.direct()
+                conf = self.root / "etc/uhyliant/wg.conf"
+                self.assertTrue(conf.exists())
+                self.upgrade(code)
+                self.assertEqual(self.run_uhwg("clear", clock=100).returncode, answer)
+                self.assertEqual(conf.exists(), stays)
+                self.assertEqual((self.root / "upgrade").read_text().split("\n")[0], "forget now")
+
     def test_a_mark_nobody_confirms_for_ten_minutes_is_taken_off(self):
         """The battery was pulled while armed: the next power-on finds the mark and nobody ever says «armed» again."""
         self.door_in_flight()

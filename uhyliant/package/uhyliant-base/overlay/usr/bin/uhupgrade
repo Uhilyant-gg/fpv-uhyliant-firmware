@@ -12,6 +12,7 @@
 #                                ground. It counts only where no flight controller can be asked. older: yes, an older image
 #   uhupgrade confirm            the running copy is good (S98uhupgrade does it by itself: «watch»)
 #   uhupgrade watch              the trial's judge, in the background after every start
+#   uhupgrade forget [now]       the settings packed with the first copy are made unusable (uhkeys, uhwg)
 #   uhupgrade guard              /init, before the settings are mounted: 1 = keep off the flash
 #   uhupgrade sysupgrade ARGS    an older station's «sysupgrade --archive=…» on a camera with two copies
 #
@@ -35,6 +36,7 @@
 # controller is asked (uh.sh, fc_ask), and as long as nobody knows, no update starts and no trial ends by a restart.
 # The package's copy of this tool holds uh.sh in place of the next line (tools/one_file.sh): an older image has none.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
+FC_ASK_S=0 # this program waits by itself between two questions
 ROOT=${UHU_ROOT:-}
 TMP=${UHU_TMP:-$ROOT/tmp}
 PROC=${UHU_PROC:-$ROOT/proc}
@@ -54,6 +56,8 @@ SELF=$0
 SLEEP=${UHU_SLEEP:-sleep} # tests: a stand-in (sleep may be a shell builtin)
 NO_RETURN=  # the settings are written over: only a start brings them back
 OWNER=      # this run holds the lock
+SMALL_WRITE= # one block that does not wait for the landing
+RECORDED=   # the record of the trial is being written, or is
 CANCEL=     # a take-off ends this run: the copy that runs is whole and stays the good one
 ON_GROUND=  # «ground», or «window»: an older station, whose window has asked but which cannot pass the answer on
 OLDER=
@@ -125,7 +129,10 @@ ones() { head -c "$1" "$DEV/zero" | tr '\000' '\377'; }
 
 size_of() { wc -c <"$1" | tr -d ' '; }
 
-uptime_s() { cut -d. -f1 "$PROC/uptime"; }
+uptime_s() {
+	read -r t_up t_rest <"$PROC/uptime"
+	echo "${t_up%%.*}"
+}
 
 version() { sed -n 's/^UHYLIANT_VERSION=//p' "$OS_RELEASE" 2>/dev/null | tr -cd 'A-Za-z0-9._-'; }
 
@@ -136,27 +143,21 @@ version() { sed -n 's/^UHYLIANT_VERSION=//p' "$OS_RELEASE" 2>/dev/null | tr -cd 
 # UNSURE=1: a station says now that it does not know, and none knows better.
 armed() { in_flight "$NOTE" "$(uptime_s)" "$FLYING"; }
 
-# AIR: 1 = in flight, or may be; 0 = «not armed», said now; u = nobody knows.
+# AIR (uh.sh, air_now): 1 = in flight, or may be; 0 = «not armed», said now; u = nobody knows. While a station is there the
+# agent reads the controller's port for it and its word comes within seconds. When none comes in ten, the controller is
+# silent, or no station wants its data and nobody reads the port: then it is asked here, nobody's answer is taken away.
 air() {
-	AIR=0
-	if armed; then
-		AIR=1
-		[ "$FC" != 1 ] && [ "$ARMED" != 1 ] && [ "$FLY" != 1 ] || return 0 # else an old word, which only the controller ends
-	elif [ "$FC" = 0 ] || [ $GROUND = 1 ]; then
-		return 0
-	else
-		AIR=u
-	fi
-	case "$(fc_ask)" in
-	1)
-		AIR=1
-		held_put 1 "$(uptime_s)"
-		;;
-	0)
-		AIR=0
-		held_put 0 "$(uptime_s)"
-		;;
-	esac
+	a_n=0 FC_ANYWAY=
+	while :; do
+		air_now "$NOTE" "$(uptime_s)" "$FLYING"
+		[ -n "$AIR_BUSY" ] && [ "$FLY" != 1 ] || return 0
+		[ $a_n -lt 5 ] || break
+		a_n=$((a_n + 1))
+		$SLEEP 2
+	done
+	FC_ANYWAY=1
+	air_now "$NOTE" "$(uptime_s)" "$FLYING"
+	FC_ANYWAY=
 }
 
 # Before an update begins and before its trial start: never in flight, and never on «nobody knows». A controller that was found
@@ -171,20 +172,29 @@ on_ground() { # on_ground WORDS: how the camera stays
 
 # A take-off while this program works. What can stop stops. What cannot (the first change to two copies; settings already
 # packed) waits for the landing and says so in LOCK/held: a flight without the camera's watchers is worse than a late restart.
+# RECORDED: the trial's record may be on the chip already. It is taken back, one block, also in the air: a camera that
+# restarted there would start the new copy.
 stop_or_wait() {
+	[ -z "$SMALL_WRITE" ] || return 0
 	armed || return 0
-	[ -z "$CANCEL" ] || die armed "the drone took off; the camera stays on the copy that runs"
-	land
+	[ -n "$CANCEL" ] || { land && return 0; }
+	if [ -n "$RECORDED" ]; then
+		SMALL_WRITE=1
+		clear_tries || die armed "the drone took off; the new copy could not be put off, it starts at the next power-on"
+	fi
+	die armed "the drone took off; the camera stays on the copy that runs"
 }
 
+# Waits until the drone is on the ground. A controller that was found and is silent is waited for too: silence is no landing,
+# and a power cut is safe wherever this waits (all is written, or the next start does what a cut at that block leaves).
+# Without one that can be asked nobody would ever say it: the start of this run had the operator's word, and it goes on.
 land() {
-	l_tries=0
+	l_said=
 	while air; [ $AIR != 0 ]; do
-		if [ $AIR = u ]; then # it was on the ground when this began: silence is not waited for without an end
-			l_tries=$((l_tries + 1))
-			fc_can && [ $l_tries -lt 10 ] || break
-		fi
+		[ $AIR = 1 ] || fc_can || break
 		[ -z "$OWNER$NO_RETURN" ] || : >"$LOCK/held"
+		[ -n "$l_said" ] || log "waiting: nobody says that the drone is on the ground"
+		l_said=1
 		$SLEEP 2
 	done
 	[ -z "$OWNER$NO_RETURN" ] || rm -f "$LOCK/held"
@@ -691,6 +701,7 @@ update() {
 	# Writing took a minute or more, and a drone flown by its own radio tells no station that it took off.
 	on_ground "the other copy is written, but does not start"
 	sector try "$u_to" "to=$NEW from=$(version)" >"$WORK/tries.new"
+	RECORDED=1
 	put_sure "$WORK/tries.new" $TRIES || {
 		clear_tries
 		die write "the trial does not start; the camera stays as it was"
@@ -926,35 +937,75 @@ waits_for() {
 	echo "${w_list# }"
 }
 
-# One look of the judge: 0 = nothing left to do.
+# No restart while nobody knows whether the drone flies (no controller that can be asked, or a silent one, and no station).
+# But a copy that did not prove itself must not get its other tries: they are marked as used, so whatever start comes next
+# is the good copy's. Proved later in this start, it is good all the same (confirm). The record is the block's last part, so
+# a power cut here leaves no record: the good copy too.
+spend_tries() {
+	{
+		head -c 4096 "$WORK/tries.now"
+		for s_n in 1 2 3; do zeros 256 && ones 3840; done
+		tail -c +16385 "$WORK/tries.now"
+	} >"$WORK/tries.new"
+	ZONES="$TRIES-$CHIP"
+	put_sure "$WORK/tries.new" $TRIES
+}
+
+why_not() { # why_not WORDS: for the station, after the good copy is back
+	mkdir -p "$ETC/uhyliant"
+	echo "$(version) $1" >"$ETC/uhyliant/upgrade.why.new" && mv "$ETC/uhyliant/upgrade.why.new" "$ETC/uhyliant/upgrade.why"
+}
+
+# One look of the judge: 0 = nothing left to do. In flight, and before CONFIRM_AFTER, it reads nothing from the flash; what it
+# has read of a trial is kept between the looks (J_KNOWN; an update that ran meanwhile clears it).
 J_FAILED=0
 J_NEXT=0
+J_KNOWN=
+J_SPENT=
 judge() {
-	read_state
-	j_up=$(uptime_s)
+	read -r j_up j_rest <"$PROC/uptime"
+	j_up=${j_up%%.*}
+	[ "$j_up" -ge $CONFIRM_AFTER ] || return 1
+	j_air=
+	if in_flight "$NOTE" "$j_up" "$FLYING"; then
+		# the end of a trial may ask the controller whether an old «armed» is over
+		[ "$FC" != 1 ] && [ "$ARMED" != 1 ] && [ "$j_up" -ge $TRIAL_LIMIT ] && [ "$j_up" -ge $J_NEXT ] || return 1
+		j_air=1
+	fi
+	if [ -z "$J_KNOWN" ]; then
+		read_state
+		J_KNOWN=$OUTCOME
+	elif [ "$J_KNOWN" != trial ] && [ -z "$j_air" ]; then
+		read_state
+	fi
 	if [ "$OUTCOME" = trial ]; then
 		j_waits=$(waits_for)
-		echo "$j_waits" >"$WAITS"
-		if [ -z "$j_waits" ]; then
-			armed && return 1
-			[ "$j_up" -ge $CONFIRM_AFTER ] || return 1
-			confirm && return 1
+		[ "$j_waits" = "$j_told" ] && [ -f "$WAITS" ] || echo "$j_waits" >"$WAITS"
+		j_told=$j_waits
+		if [ -z "$j_waits" ] && [ -z "$j_air" ]; then
+			if confirm; then
+				J_KNOWN=
+				return 1
+			fi
 			# A record that does not stick is not erased again and again: the next start decides, as after a power cut.
 			J_FAILED=$((J_FAILED + 1))
 			[ $J_FAILED -ge 3 ] || return 1
 			log "the record of the good copy cannot be written"
 			return 0
 		fi
-		# A restart in the air is worse than a trial that goes on: it ends by itself only when somebody says now that the drone is
-		# not armed. Without a controller that can be asked and without a station that is the next power-on.
 		if [ "$j_up" -ge $TRIAL_LIMIT ] && [ "$j_up" -ge $J_NEXT ]; then
 			J_NEXT=$((j_up + 30))
 			air
-			[ $AIR = 0 ] || return 1
+			[ $AIR != 1 ] && [ -n "$j_waits" ] || return 1
+			if [ $AIR = u ]; then
+				[ -z "$J_SPENT" ] || return 1
+				J_SPENT=1
+				why_not "$j_waits"
+				spend_tries && log "the trial of $(version) failed (no $j_waits): the next start is the good copy's"
+				return 1
+			fi
 			log "the trial of $(version) ends: no $j_waits"
-			mkdir -p "$ETC/uhyliant"
-			echo "$(version) $j_waits" >"$ETC/uhyliant/upgrade.why.new" &&
-				mv "$ETC/uhyliant/upgrade.why.new" "$ETC/uhyliant/upgrade.why"
+			why_not "$j_waits"
 			uhplanned upgrade "trial of $(version): no $j_waits" 2>/dev/null
 			sync
 			reboot
@@ -962,8 +1013,8 @@ judge() {
 		fi
 		return 1
 	fi
-	armed && return 1
-	[ "$j_up" -ge $CONFIRM_AFTER ] || return 1
+	J_NEXT=$((j_up + 30))
+	[ -z "$j_air" ] || return 1
 	if [ -z "$GOOD_SLOT" ]; then
 		# Cleared by `leave`, which has ended while the camera still goes down: the loader's settings know one copy.
 		# A record written now would keep the next start off its settings (E3822A, 2026-12-23).
@@ -978,7 +1029,69 @@ judge() {
 		clear_tries
 	fi
 	copy_refresh
+	[ ! -e "$FORGET" ] || forget later >/dev/null
 	return 0
+}
+
+# ---------------------------------------------------------------- the packed settings of the first copy
+
+# The change to two copies leaves the settings packed behind the old image in A (migrate_go), its way back. When a station
+# is taken away or the camera forgets everybody, they are made unusable: the old image, should it ever start again, then has
+# no settings. Not during the trial of the new copy: the way back is needed.
+# 0 = nothing is packed there any more; 5 = later (a trial, an update, a flight: asked again; for a key taken away the
+# judge does it after the trial); 1 = it did not stick. «now»: in flight too (one or two blocks), nothing is left for later.
+FORGET=$ETC/uhyliant/forget.packed
+forget() {
+	[ "$(layout)" = ab ] || return 0
+	read_state
+	[ "$SLOT" = b ] || { rm -f "$FORGET" && return 0; } # the first copy runs: its old image is written over
+	# shellcheck disable=SC2046
+	set -- "$1" $(packed)
+	[ $# -gt 1 ] || { rm -f "$FORGET" && return 0; }
+	if [ "$OUTCOME" = trial ] || { [ "$1" != now ] && armed; }; then
+		[ "$1" = now ] || : >"$FORGET"
+		return 5
+	fi
+	f_mode=$1 SMALL_WRITE=1
+	shift
+	ones $BLOCK >"$WORK/blank"
+	ZONES="$A_KERNEL-$B_KERNEL"
+	f_rc=0
+	for f_at in "$@"; do put_sure "$WORK/blank" "$f_at" || f_rc=1; done
+	SMALL_WRITE=
+	if [ $f_rc = 0 ]; then rm -f "$FORGET"; elif [ "$f_mode" != now ]; then : >"$FORGET"; fi
+	return $f_rc
+}
+
+# The blocks of the packed settings, the last one first (the first makes them valid): from the end of A's image, our
+# archive by its size; anything else there (an old image that ran has made its own file system of it): all that is not blank.
+packed() {
+	[ "$(read_at $A_KERNEL 4 | hex)" = 27051956 ] || return 0
+	k_at=$((A_KERNEL + (64 + 0x$(read_at $A_KERNEL 16 | tail -c 4 | hex) + BLOCK - 1) / BLOCK * BLOCK))
+	[ $k_at -lt $B_KERNEL ] && [ "$(read_at $k_at 4 | hex)" = 68737173 ] || return 0
+	k_used=$(read_at $k_at 48 | tail -c 8 | head -c 4 | hex | sed 's/\(..\)\(..\)\(..\)\(..\)/\4\3\2\1/')
+	k_at=$((k_at + (0x$k_used + BLOCK - 1) / BLOCK * BLOCK))
+	[ $k_at -lt $B_KERNEL ] || return 0
+	k_n=$(((B_KERNEL - k_at) / BLOCK))
+	k_head=$(read_at $k_at 24 | tr -d '\000')
+	case "$k_head" in
+	OPENIPC-OVL1*)
+		k_size=$(echo "${k_head#OPENIPC-OVL1}" | tr -cd 0-9 | sed 's/^0*//')
+		k_size=$(((${k_size:-0} + 24 + BLOCK - 1) / BLOCK))
+		[ $k_size -gt $k_n ] || k_n=$k_size
+		while [ $k_n -gt 0 ]; do
+			k_n=$((k_n - 1))
+			echo $((k_at + k_n * BLOCK))
+		done
+		;;
+	*)
+		[ -n "$(read_at $k_at $((k_n * BLOCK)) | tr -d '\377' | head -c 1 | hex)" ] || return 0
+		while [ $k_n -gt 0 ]; do
+			k_n=$((k_n - 1))
+			[ -z "$(read_at $((k_at + k_n * BLOCK)) $BLOCK | tr -d '\377' | head -c 1 | hex)" ] || echo $((k_at + k_n * BLOCK))
+		done
+		;;
+	esac
 }
 
 copy_refresh() {
@@ -993,7 +1106,14 @@ copy_refresh() {
 
 watch() {
 	[ "$(layout)" = ab ] || exit 0
-	while { [ -s "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; } || ! judge; do
+	w_looks=0
+	while [ "$w_looks" != "$UHU_LOOKS" ]; do # UHU_LOOKS: tests, that many looks
+		w_looks=$((w_looks + 1))
+		if [ -s "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then
+			J_KNOWN=
+		elif judge; then
+			return 0
+		fi
 		$SLEEP 5
 	done
 }
@@ -1102,6 +1222,10 @@ confirm)
 	;;
 watch) own_work && watch ;;
 judge) own_work && judge ;;
+forget) # forget [now]: for uhkeys and uhwg
+	if [ -s "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then exit 5; fi
+	own_work && forget "${2:-later}"
+	;;
 guard) guard ;;
 sysupgrade)
 	shift

@@ -408,13 +408,32 @@ class FlightTest(Base):
         script = f"""
         . "$UH_LIB"
         for now in 2000 2010 2050 2060 2070; do
-            in_flight "{self.root}/uh_station" $now "{self.root}/none" || restart_ok "{self.root}" $now || echo $now
+            restart_ok "{self.root}/uh_station" $now "{self.root}/none" || echo $now
         done
         """
         shell = os.environ.get("UHWG_SH", "sh").split()
         out = subprocess.run([*shell, "-c", script], env=self.env(), capture_output=True, text=True).stdout.split()
         self.assertEqual(len(out), 5, "never")
         self.assertEqual(self.asked(), 6, "two questions, three tries each")
+
+    def test_landed_without_a_station_the_camera_heals_again(self):
+        """«Armed» is remembered; the controller, asked when a restart is due, says that it is over. Nobody else can."""
+        for name, note, fly in (("its own radio", 0, 0), ("the station's last word is «armed»", 1, 0), ("the screen left open", 0, 1)):
+            with self.subTest(name):
+                (self.root / "uh.armed").unlink(missing_ok=True)
+                self.controller(1, 1009)
+                self.port("MSP", msp_status(True))
+                for now in (1010, 2000):
+                    self.station(seen=1000, now=now, armed=note)
+                    self.run_sh(BIN / "uhguard", "tick")
+                    self.controller("u", now + 499, fly=fly)
+                self.port("MSP")
+                self.station(seen=1000, now=2500, armed=note)
+                self.run_sh(BIN / "uhguard", "tick")
+                self.assertNotIn("reboot ", self.calls(), "silent: no restart")
+                self.port("MSP", msp_status(False))
+                self.run_sh(BIN / "uhguard", "tick")
+                self.assertIn("reboot ", self.calls())
 
     def test_a_real_port(self):
         """An old «not armed» lies in it; the watcher leads its session, so the port must not become its terminal: the

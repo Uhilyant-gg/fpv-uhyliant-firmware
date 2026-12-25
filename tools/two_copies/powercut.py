@@ -31,6 +31,7 @@ from .camera import (
     Camera,
     Image,
     make_env,
+    msp_status,
     read_env,
     region,
     round_up,
@@ -384,6 +385,12 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
     tool("Перехід на дві копії", "install", packages[first.version], versions=[old, first], end="reboot")
     start("Перший старт копії B", old, first)
     expect(camera.run_up() and camera.status().get("good") == "b", "two copies")
+    # The settings packed with the old image are made unusable (a station was taken away).
+    before = camera.chip.read_bytes()
+    camera.operations()
+    expect(camera.tool("forget", "now") == 0, "forget")
+    noted("Спаковані налаштування стираються", before, camera.operations(), first)
+    camera.chip.write_bytes(before)
     settings["etc/uhyliant/later"] = "changed with two copies\n"
     camera.set("etc/uhyliant/later", settings["etc/uhyliant/later"])
     for image, before, where in ((second, first, "A"), (third, second, "B")):
@@ -393,6 +400,18 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
     # A new image nobody hears: three starts, then the good copy.
     camera.station = False
     tool("Оновлення, яке не вдасться", "install", packages[first.version], "older", versions=[third], end="reboot")
+    # Nobody can say whether it flies: no restart, the tries are marked as used.
+    chip = camera.chip.read_bytes()
+    camera.protocol, camera.wire = "", b""
+    expect(camera.power_on() == "up" and camera.image == first, "the trial start")
+    before = camera.chip.read_bytes()
+    camera.operations()
+    (camera.root / "proc/uptime").write_text("900.00 1\n")
+    camera.tool("judge")
+    noted("Невдала спроба без перезапуску", before, camera.operations(), third)
+    expect(camera.run_up() == [f"up:{third.version}"], "the next start is the good copy's")
+    camera.protocol, camera.wire = "MSP", msp_status(False)
+    camera.chip.write_bytes(chip)
     for n in (1, 2, 3):
         start(f"Невдала спроба {n}", third)
         expect(camera.image == first and camera.events(), "a trial that ends by a restart")
