@@ -1335,7 +1335,52 @@ class UhwgTest(unittest.TestCase):
                 self.upgrade(code)
                 self.assertEqual(self.run_uhwg("clear", clock=100).returncode, answer)
                 self.assertEqual(conf.exists(), stays)
-                self.assertEqual((self.root / "upgrade").read_text().split("\n")[0], "forget now")
+                self.assertEqual((self.root / "upgrade").read_text().split("\n")[0], "forget")
+
+    def test_nobody_is_taken_away_while_a_new_firmware_is_on_trial(self):
+        """The camera goes on naming what it holds, does it after the trial by itself, and only then says that it is done."""
+        for closed in (False, True):
+            with self.subTest("the door is closed" if closed else "the door is open"):
+                self.setUp()
+                self.upgrade(5)
+                keys = self.root / "etc/uhyliant/station_keys"
+                held = f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n"
+                keys.write_text(held)
+                self.meet.gone = {N1}
+                if closed:
+                    self.door(clock=99)
+                else:
+                    self.direct()
+                self.fc(0, 100)
+                self.run_uhwg("look", clock=100)
+                self.assertEqual(keys.read_text(), held)
+                self.assertIn(ST1, self.peers_now())
+                self.upgrade(0)
+                asked = len(self.meet.looks)
+                for clock in range(101, 235, 3):
+                    self.fc(0, clock)
+                    self.run_uhwg("watch-turn", clock=clock)
+                again = [b for _, b in self.meet.looks[asked:] if "have" in b]
+                self.assertIn(N1, again[0]["keys"], "still named, so the cloud says it again")
+                self.assertIn(N1, again[0]["have"])
+                self.assertEqual(keys.read_text(), f"ssh-ed25519 AAAAtwo uh-{N2}\n")
+                self.assertEqual(set(self.peers_now()), {ST2})
+                self.assertNotIn(N1, again[-1]["keys"])
+
+    def test_a_key_that_uhkeys_does_not_take_away_is_still_named(self):
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        keys.write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n")
+        self.upgrade(0)  # the trial's answer comes only to uhkeys: 6
+        path = self.root / "usr/bin/uhupgrade"
+        path.write_text(f'#!/bin/sh\necho x >>"{self.root}/n"\n[ "$(wc -l <"{self.root}/n")" = 1 ] || exit 5\n')
+        self.meet.gone = {N1}
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertIn(f"uh-{N1}", keys.read_text())
+        self.fc(0, 101)
+        self.run_uhwg("watch-turn", clock=101)
+        self.assertIn(N1, self.meet.looks[-1][1]["keys"])
 
     def test_a_mark_nobody_confirms_for_ten_minutes_is_taken_off(self):
         """The battery was pulled while armed: the next power-on finds the mark and nobody ever says «armed» again."""

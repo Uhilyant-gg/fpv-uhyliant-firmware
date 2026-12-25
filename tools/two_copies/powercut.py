@@ -388,7 +388,7 @@ def scenarios(bench: Bench, old: Image, first: Image, second: Image, third: Imag
     # The settings packed with the old image are made unusable (a station was taken away).
     before = camera.chip.read_bytes()
     camera.operations()
-    expect(camera.tool("forget", "now") == 0, "forget")
+    expect(camera.tool("forget") == 0, "forget")
     noted("Спаковані налаштування стираються", before, camera.operations(), first)
     camera.chip.write_bytes(before)
     settings["etc/uhyliant/later"] = "changed with two copies\n"

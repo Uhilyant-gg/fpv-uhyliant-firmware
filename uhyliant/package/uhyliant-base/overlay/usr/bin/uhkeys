@@ -16,8 +16,8 @@
 #   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
 # log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, and the last
-# key that may log in is never removed. Exit 5: a firmware update runs (as in uhwg, may_write), again after it. Exit 6 (remove, named): done; asked
-# again when the trial of a new firmware is over, it answers 0.
+# key that may log in is never removed. Exit 5: a firmware update runs (as in uhwg, may_write), again after it. Exit 6 (remove,
+# named): a new firmware is on trial, nothing was removed, again after it.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
@@ -49,18 +49,18 @@ apply() {
 	lines "$new" | keep "$AUTH" 600 || failed authorized_keys
 }
 
-# The settings packed with the first copy of the firmware (uhupgrade, forget).
-packed_too() {
-	local r
+# The settings packed with the first copy of the firmware go first (uhupgrade, forget): when they cannot now, nothing is removed.
+packed_first() {
+	PACKED=0
 	[ -x "$UPGRADE" ] || return 0
-	r=0
-	"$UPGRADE" forget >/dev/null 2>&1 || r=$?
-	case $r in
-	0) return 0 ;;
-	5) echo "done; once more after the update" >&2 && return 6 ;;
-	esac
-	echo "the packed settings stay" >&2
-	return 1
+	"$UPGRADE" forget >/dev/null 2>&1 || PACKED=$?
+	[ $PACKED = 5 ] || return 0
+	echo "busy: a new firmware is on trial, again after it" >&2
+	exit 6
+}
+
+packed_gone() {
+	[ $PACKED = 0 ] || { echo "the packed settings stay" >&2; exit 1; }
 }
 
 case "$1" in
@@ -97,6 +97,9 @@ remove)
 			logger -t uhkeys "that is the last key that may log in: it stays"
 			exit 3
 		fi
+	fi
+	packed_first
+	if [ -n "$from" ]; then
 		if [ "$from" = "$STATION" ]; then
 			grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
 		fi
@@ -106,7 +109,7 @@ remove)
 	if grep -qF "$2" "$AUTH" 2>/dev/null; then
 		grep -vF "$2" "$AUTH" | keep "$AUTH" 600 || { failed authorized_keys; exit 1; }
 	fi
-	packed_too || exit
+	packed_gone
 	;;
 named)
 	[ -f "$STATION" ] || exit 2
@@ -116,10 +119,11 @@ named)
 		apply || exit 1 # every key bears a name already
 		exit 4
 	fi
+	packed_first
 	grep -E "$LINE" "$STATION" | grep -E "$NAMED" | keep "$STATION" 600 || { failed station_keys; exit 1; }
 	logger -t uhkeys "the keys with no station's name are gone"
 	apply || exit 1
-	packed_too || exit
+	packed_gone
 	;;
 hangup)
 	main=$(cat "$R/var/run/dropbear.pid" 2>/dev/null)

@@ -33,6 +33,7 @@ if SANDBOX:
         ENV,
         GOOD,
         KEYS,
+        OVERLAY,
         STOCK_ENV,
         TRIES,
         Image,
@@ -432,9 +433,18 @@ class TwoCopies(unittest.TestCase):
         self.refused(camera, "armed", "install", package, "ground")
 
     def test_an_older_station_s_update_without_an_answer(self):
-        """Up to 2.1.53 it cannot say the word, but its window has asked: only an armed drone stops it."""
+        """Up to 2.1.53 it cannot say the word, but its window has asked. That answers for a drone whose controller
+        cannot be asked, never for one that was found and is silent now: the same rule as for `install`."""
         words = [f"--archive={self.packages['2.1.51']}", "--force_ver", "-z"]
-        for name, protocol, wire in (*self.SILENT, *self.MUTE):
+        for name, protocol, wire in self.SILENT:
+            for note in (("uh_station", "u", 5), ("uh_station", "0", 5)):
+                with self.subTest(name, note=note[1]):
+                    camera = self.camera(self.two)
+                    self.grounds(camera, notes=[note], now=50)
+                    camera.controller(protocol, wire)
+                    self.refused(camera, "unknown", "sysupgrade", *words)
+                    self.assertEqual(camera.events(), [])
+        for name, protocol, wire in self.MUTE:
             with self.subTest(name):
                 camera = self.camera(self.two)
                 self.grounds(camera, notes=[("uh_station", "u", 5)])
@@ -445,6 +455,23 @@ class TwoCopies(unittest.TestCase):
         self.grounds(camera, notes=[("uh_station", "u", 5)])
         camera.controller("MSP", msp_status(True))
         self.refused(camera, "armed", "sysupgrade", *words)
+
+    def test_the_port_is_not_touched_while_a_pilot_holds_the_controls(self):
+        """The controller said «not armed» and fell silent, the pilot's commands go on over the same port."""
+        camera = self.camera(self.two)
+        self.grounds(camera, now=100)
+        camera.controller("MSP", b"")
+        (camera.root / "tmp/uh.armed").write_text("0 98\n")
+        now = (
+            'printf "armed=u\\nat=%s\\nfly=1\\n" "$up" >"$UHU_ROOT/tmp/uhagent.armed"\n'
+            'echo "at=$up" >"$UHU_ROOT/tmp/uhagent.heard"\n'
+        )
+        (camera.root / "tmp/uhagent.armed").write_text("armed=u\nat=100\nfly=1\n")
+        (camera.root / "tmp/uhagent.heard").write_text("at=100\n")
+        (camera.where / "on_sleep").write_text(now)
+        self.assertNotEqual(camera.tool("install", self.packages["2.1.51"], "ground"), 0)
+        self.assertIn("error=", camera.said)
+        self.assertEqual((camera.root / "dev/ttyS3").read_bytes(), b"")
 
     def test_an_old_answer_in_the_port_does_not_count(self):
         """Nobody has read the port since the agent stopped: a «not armed» from before the take-off still lies in it."""
@@ -720,45 +747,129 @@ class TwoCopies(unittest.TestCase):
         return b"OPENIPC-OVL1" in camera.read(A_KERNEL, B_KERNEL - A_KERNEL)
 
     def test_the_packed_settings_are_made_unusable_after_the_trial(self):
-        for how in ("later", "now"):
-            with self.subTest(how):
-                camera = self.changed()
-                self.assertEqual(camera.tool("forget", how), 5)
-                self.assertTrue(self.packed(camera), "the trial needs the way back")
-                self.assertEqual(camera.operations(), [])
-                camera.watch()
-                self.assertEqual(self.packed(camera), how == "now", "asked for in the trial: done by itself after it")
-                old = camera.read(A_KERNEL, len(self.old.firmware))
-                self.assertEqual(camera.tool("forget", how), 0)
-                self.assertFalse(self.packed(camera))
-                self.assertEqual(old, self.old.firmware[: len(old)], "the old image itself stays")
-                self.assertEqual(camera.tool("forget", how), 0)
-                self.assertEqual(camera.run_up(), ["up:2.1.49"])
-                self.assertEqual(camera.settings()["etc/uhyliant/wg.key"], KEPT["etc/uhyliant/wg.key"])
-                chip = bytearray(camera.chip.read_bytes())
-                chip[B_KERNEL : B_KERNEL + 64] = bytes(64)  # B does not start any more: the way back
-                camera = self.camera(bytes(chip), up=False)
-                self.assertEqual(camera.run_up()[-1], "up:2.1.48")
-                self.assertNotIn(KEYS, camera.settings())
+        camera = self.changed()
+        self.assertEqual(camera.tool("forget"), 5)
+        self.assertTrue(self.packed(camera), "the trial needs the way back")
+        self.assertEqual(camera.operations(), [])
+        camera.watch()
+        self.assertTrue(self.packed(camera), "nothing was asked for that would be done later")
+        self.assertEqual(camera.tool("forget"), 0)
+        self.assertFalse(self.packed(camera))
+        old = camera.read(A_KERNEL, len(self.old.firmware))
+        self.assertEqual(old, self.old.firmware[: len(old)], "the old image itself stays")
+        self.assertEqual(camera.tool("forget"), 0)
+        self.assertEqual(camera.run_up(), ["up:2.1.49"])
+        self.assertEqual(camera.settings()["etc/uhyliant/wg.key"], KEPT["etc/uhyliant/wg.key"])
+        chip = bytearray(camera.chip.read_bytes())
+        chip[B_KERNEL : B_KERNEL + 64] = bytes(64)  # B does not start any more: the way back
+        camera = self.camera(bytes(chip), up=False)
+        self.assertEqual(camera.run_up()[-1], "up:2.1.48")
+        self.assertNotIn(KEYS, camera.settings())
+
+    TWO_KEYS = "ssh-ed25519 AAAAgone uh-1111111111\nssh-ed25519 AAAAstay uh-2222222222\n"
+
+    def keys_tool(self, camera, *args):
+        """The image's own uhkeys on this camera, with its own uhupgrade."""
+        upgrade = camera.where / "uhupgrade"
+        upgrade.write_text(f'#!/bin/sh\nexec {camera.busybox} sh {OVERLAY}/usr/bin/uhupgrade "$@"\n')
+        upgrade.chmod(0o755)
+        env = dict(camera.env, UH_ROOT=str(camera.root), UH_UPGRADE=str(upgrade))
+        done = camera.run([camera.busybox, "sh", OVERLAY / "usr/bin/uhkeys", *args], env)
+        camera.store()
+        return done.returncode
+
+    def test_a_removal_is_not_reported_done_during_a_trial(self):
+        """The whole way, whichever image is left in the end."""
+        settings = {KEYS: self.TWO_KEYS, "etc/dropbear/authorized_keys": self.TWO_KEYS}
+        for good in (False, True):
+            with self.subTest("the new image is good" if good else "the old image comes back"):
+                camera = self.camera(self.asked)
+                for name, text in settings.items():
+                    path = camera.settings_live / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                camera.store()
+                camera.tool("install", self.packages["2.1.49"])
+                self.assertEqual((camera.power_on(), camera.image.version), ("up", "2.1.49"))
+                self.assertEqual(self.keys_tool(camera, "remove", "uh-1111111111"), 6)
+                self.assertEqual(camera.settings()[KEYS], self.TWO_KEYS, "still held, and named")
+                camera.station = good
+                self.assertEqual(camera.run_up(6)[-1], "up:2.1.49" if good else "up:2.1.48")
+                self.assertEqual(camera.settings()["etc/dropbear/authorized_keys"], self.TWO_KEYS)
+                if good:
+                    self.assertEqual(self.keys_tool(camera, "remove", "uh-1111111111"), 0)
+                    self.assertFalse(self.packed(camera))
+                    self.assertNotIn("uh-1111111111", camera.settings()["etc/dropbear/authorized_keys"])
+
+    def test_nothing_changes_the_settings_after_they_were_packed(self):
+        """The settings part stops before it is packed. Whatever refuses after that gives it back."""
+        camera = self.camera(self.asked)
+        path = camera.bin / "gzip"
+        path.write_text(
+            '#!/bin/sh\n[ ! -e "$UHU_ROOT/tmp/uhu/blob.d" ] || grep jffs2 "$UHU_ROOT/proc/mounts" >>"$UHC/packed_when"\n'
+            'exec "$UHC_BUSYBOX" gzip "$@"\n'
+        )
+        path.chmod(0o755)
+        camera.tool("install", self.packages["2.1.49"])
+        self.assertIn("done=reboot", camera.said)
+        self.assertIn(" jffs2 ro", (camera.where / "packed_when").read_text())
+        self.assertNotIn(" jffs2 rw", (camera.where / "packed_when").read_text())
+        for name, program, code in (
+            ("no room", "exit 1", "settings"),
+            ("armed meanwhile", self.ARMED_NOW + 'exec "$UHC_BUSYBOX" gzip "$@"', "armed"),
+            ("the controller fell silent", ': >"$UHU_ROOT/dev/ttyS3"; exec "$UHC_BUSYBOX" gzip "$@"', "unknown"),
+        ):
+            with self.subTest(name):
+                camera = self.camera(self.asked)
+                if code == "unknown":
+                    self.grounds(camera)
+                mounts = camera.root / "proc/mounts"
+                path = camera.bin / "gzip"
+                path.write_text(
+                    f'#!/bin/sh\nif [ -e "$UHU_ROOT/tmp/uhu/blob.d" ]; then\n{program}\nfi\nexec "$UHC_BUSYBOX" gzip "$@"\n'
+                )
+                path.chmod(0o755)
+                self.refused(camera, code, "install", self.packages["2.1.49"])
+                self.assertIn(" jffs2 rw", mounts.read_text())
+
+    # Everything the station can read in the state file, in its order.
+    SAID = 'cat "$UHU_ROOT/tmp/uhupgrade.state" >>"$UHC/said"\n'
+
+    def test_done_is_said_after_the_last_wait_for_the_landing(self):
+        for name, chip, command, number in (
+            ("first change", self.asked, ["install", self.packages["2.1.49"]], 4),
+            ("one copy again", self.two, ["leave"], 4),
+        ):
+            with self.subTest(name):
+                camera = self.camera(chip)
+                self.at_write(camera, number, self.ARMED_NOW + ': >"$UHU_ROOT/dev/ttyS3"\n')
+                (camera.where / "landed").write_bytes(msp_status(False))
+                (camera.where / "on_sleep").write_text(
+                    f'if [ -e "$UHU_ROOT/tmp/uhupgrade.lock/held" ]; then {self.SAID.strip()}; fi\n' + self.LANDS_LATER
+                )
+                camera.tool(*command)
+                said = (camera.where / "said").read_text()
+                self.assertIn("step=landing\npercent=0\n", said)
+                self.assertNotIn("done=", said, "while it waits")
+                self.assertEqual(camera.events(), ["reboot"])
+                self.assertIn("done=", (camera.root / "tmp/uhupgrade.state").read_text())
 
     def test_the_packed_settings_in_flight_and_after_the_old_image_ran(self):
         camera = self.changed()
         camera.watch()
         at = camera.read(0, CHIP).index(b"OPENIPC-OVL1")
         self.note(camera, "uh_station", "1", at=int((camera.root / "proc/uptime").read_text().split(".")[0]))
-        self.assertEqual(camera.tool("forget"), 5, "a key taken away waits for the landing")
-        self.assertTrue(self.packed(camera))
-        self.assertEqual(camera.tool("forget", "now"), 0)
+        self.assertEqual(camera.tool("forget"), 0, "one or two blocks: in flight too")
         self.assertFalse(self.packed(camera))
         camera.write(at, pack_fs({KEYS: "old\n"}))  # its own file system there
         camera.write(at + 5 * BLOCK, b"node")
-        self.assertEqual(camera.tool("forget", "now"), 0)
+        self.assertEqual(camera.tool("forget"), 0)
         self.assertEqual(set(camera.read(at, B_KERNEL - at)), {0xFF})
         camera.env["UHC_BROKEN"] = str(at)
         camera.write(at, b"x")
-        self.assertEqual(camera.tool("forget", "now"), 1)
+        self.assertEqual(camera.tool("forget"), 1)
         camera = self.camera(self.two)
-        self.assertEqual((camera.tool("forget", "now"), camera.operations()), (0, []), "the first copy runs")
+        self.assertEqual((camera.tool("forget"), camera.operations()), (0, []), "the first copy runs")
 
     def test_a_second_run_never_touches_the_first_one_s_files(self):
         """The first one waits for the landing or writes; the second one is refused, for whatever reason."""

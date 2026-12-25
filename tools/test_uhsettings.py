@@ -263,7 +263,7 @@ class Keys(Base):
 
     def test_the_settings_packed_with_the_first_copy(self):
         (self.root / "usr/bin").mkdir(parents=True)
-        for code, answer in ((5, 6), (1, 1), (0, 0)):
+        for code, answer, left in ((5, 6, [KEY1, KEY2]), (1, 1, [KEY2]), (0, 0, [KEY2])):
             self.keys("add", KEY1)
             self.keys("add", KEY2)
             path = self.root / "usr/bin/uhupgrade"
@@ -271,7 +271,7 @@ class Keys(Base):
             path.chmod(0o755)
             for _ in range(2):
                 self.assertEqual(self.keys("remove", "station-1").returncode, answer)
-                self.assertEqual(self.read(self.AUTH).splitlines(), [KEY2], "gone here in any case")
+                self.assertEqual(self.read(self.AUTH).splitlines(), left, "on trial nothing is removed")
 
     def test_nothing_changes_while_a_firmware_update_runs(self):
         """It packs the settings and writes them elsewhere: a change made meanwhile would be gone, though «saved»."""

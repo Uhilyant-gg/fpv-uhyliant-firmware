@@ -135,10 +135,11 @@ held_put() {
 }
 
 fc_seen() {
-	# $1 = the notes' folder (/tmp), $2 = now → FC and FLY as fc_word, but FLY=0 when it does not count (above);
+	# $1 = the notes' folder (/tmp), $2 = now → FC and FLY as fc_word, but FLY=0 when it does not count (above); PILOT: as said;
 	# SAID SAID_AT: what was said last. Starts no process: the watchers ask at every look, because the controller's word is
 	# there only until the link is lost.
 	fc_word "$1/uhagent.armed" "$2"
+	PILOT=$FLY
 	FC_HELD=$1/uh.armed SAID='' SAID_AT=''
 	[ -f "$FC_HELD" ] && read -r SAID SAID_AT <"$FC_HELD"
 	if [ -z "$SAID_AT" ]; then
@@ -269,7 +270,8 @@ air_now() {
 	# agent (FC=0) or from fc_ask. Its silence leaves AIR as it was. No controller, or one that cannot say it (CRSF):
 	# in_flight and the stations.
 	# Not asked while a station is there: the agent reads the same port then, its word counts (AIR_BUSY=1; FC_ANYWAY=1 asks
-	# all the same). Not asked again for FC_ASK_S.
+	# all the same, but never while the pilot of a station that is there holds the controls: his commands go over that port).
+	# Not asked again for FC_ASK_S.
 	AIR=1 AIR_BUSY=
 	if in_flight "$1" "$2" "$3"; then
 		[ "$FC" != 1 ] && [ "$ARMED" != 1 ] || return 0
@@ -286,7 +288,7 @@ air_now() {
 		return 0
 	fi
 	heard_at "${1%/*}" "$2"
-	if [ -z "$FC_ANYWAY" ] && [ "$HEARD" -ge 0 ] && [ $(($2 - HEARD)) -le $HEARD_S ]; then
+	if { [ -z "$FC_ANYWAY" ] || [ "$PILOT" = 1 ]; } && [ "$HEARD" -ge 0 ] && [ $(($2 - HEARD)) -le $HEARD_S ]; then
 		AIR_BUSY=1
 		return 0
 	fi

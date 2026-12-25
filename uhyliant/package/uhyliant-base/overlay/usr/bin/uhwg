@@ -1206,7 +1206,7 @@ look_take() {
 	# by name. Before that a PC that is not updated yet (or whose named key no station has written here yet) logs in
 	# with a key that bears no name, and dropping it would shut that PC out for good. On the ground only.
 	WHOLE=$whole
-	if [ "$whole" = 1 ] && [ -e "$BOUND" ] && { [ -e "$CLOSED" ] || may_take; } && keys_named; then
+	if [ "$whole" = 1 ] && [ -e "$BOUND" ] && { [ -e "$CLOSED" ] || may_take; } && $UHKEYS named >/dev/null 2>&1; then
 		$UHKEYS hangup >/dev/null 2>&1
 	fi
 	if [ -n "$gone" ]; then
@@ -1260,6 +1260,12 @@ take_away() {
 		{ [ -n "$hub" ] && case "$gone" in *" $(node_of "$hub") "*) false ;; esac; } ||
 			{ logger -t uhwg "everybody would have to go: nobody goes"; return 1; }
 	fi
+	# The first trial after a change to two copies: its way back needs the settings packed with the old image. Nobody goes
+	# now, the camera goes on naming what it holds, and the cloud's next answer (GONE_S) brings it here again.
+	if [ -x "$UPGRADE" ]; then
+		"$UPGRADE" forget >/dev/null 2>&1
+		[ $? != 5 ] || { logger -t uhwg "a new firmware is on trial: nobody is taken away until it is over"; return 1; }
+	fi
 	trap '' HUP # this very command may run in a session that is closed below: it finishes
 	if [ "$left" != "$(peers)" ]; then
 		{ [ -n "$left" ] && echo "$left"; } | peers_write || return 1
@@ -1268,8 +1274,7 @@ take_away() {
 	for n in "$@"; do
 		# (a key that could not be removed stays in what the camera says it holds: no «доступ забрано ✓» for it. So
 		# does the camera's last key that may log in: uhkeys never removes that one.)
-		$UHKEYS remove "uh-$n" >/dev/null 2>&1
-		case $? in 0 | 6) ;; *) logger -t uhwg "the SSH key of $n stays (the last one, or not saved)" ;; esac
+		$UHKEYS remove "uh-$n" >/dev/null 2>&1 || logger -t uhwg "the SSH key of $n stays (the last one, or not saved)"
 		if [ -d "$AGENT_KEYS" ]; then
 			# whole or not at all: written under a dot name (the agent never reads those), then renamed
 			{ (umask 077 && echo "gone=$n" >"$AGENT_KEYS/.gone-$n.tmp") &&
@@ -1335,12 +1340,6 @@ door_wait() {
 	done
 	[ -e "$CLOSED" ] && door_opens "nobody opened it in ${1:-30} s"
 	return 0
-}
-
-keys_named() {
-	# 0 = some were dropped (6: also from the packed settings, later)
-	$UHKEYS named >/dev/null 2>&1
-	case $? in 0 | 6) ;; *) return 1 ;; esac
 }
 
 mark_flying() {
@@ -1878,7 +1877,7 @@ clear)
 	fi
 	# the settings packed with the first copy of the firmware go too; the trial of a new one still needs them (5)
 	packed=0
-	[ ! -x "$UPGRADE" ] || "$UPGRADE" forget now >/dev/null 2>&1 || packed=$?
+	[ ! -x "$UPGRADE" ] || "$UPGRADE" forget >/dev/null 2>&1 || packed=$?
 	if [ $packed = 5 ]; then
 		echo "busy: a new firmware is on trial, again after it" >&2
 		exit 5

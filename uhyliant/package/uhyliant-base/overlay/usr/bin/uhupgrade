@@ -12,7 +12,7 @@
 #                                ground. It counts only where no flight controller can be asked. older: yes, an older image
 #   uhupgrade confirm            the running copy is good (S98uhupgrade does it by itself: «watch»)
 #   uhupgrade watch              the trial's judge, in the background after every start
-#   uhupgrade forget [now]       the settings packed with the first copy are made unusable (uhkeys, uhwg)
+#   uhupgrade forget             the settings packed with the first copy are made unusable (uhkeys, uhwg)
 #   uhupgrade guard              /init, before the settings are mounted: 1 = keep off the flash
 #   uhupgrade sysupgrade ARGS    an older station's «sysupgrade --archive=…» on a camera with two copies
 #
@@ -55,6 +55,7 @@ WAITS=$TMP/uhupgrade.waits
 SELF=$0
 SLEEP=${UHU_SLEEP:-sleep} # tests: a stand-in (sleep may be a shell builtin)
 NO_RETURN=  # the settings are written over: only a start brings them back
+STOPPED=    # the settings part, while nothing may write there and all can still be taken back
 OWNER=      # this run holds the lock
 SMALL_WRITE= # one block that does not wait for the landing
 RECORDED=   # the record of the trial is being written, or is
@@ -96,11 +97,10 @@ finish() { # finish KEY VALUE [words]: the last line of a run, read by the stati
 }
 
 die() { # die CODE words
+	[ -z "$NO_RETURN" ] || land
 	finish error "$1" "$2"
-	if [ -n "$NO_RETURN" ]; then
-		land
-		reboot -f
-	fi
+	[ -z "$NO_RETURN" ] || reboot -f
+	[ -z "$STOPPED" ] || mount -o remount,rw "$STOPPED" 2>/dev/null
 	[ -z "$OWNER" ] || rm -rf "$WORK" "$LOCK"
 	exit 1
 }
@@ -165,9 +165,9 @@ air() {
 on_ground() { # on_ground WORDS: how the camera stays
 	air
 	[ $AIR != 1 ] || die armed "the drone is armed; $1"
-	[ $AIR = u ] && [ "$ON_GROUND" != window ] || return 0
+	[ $AIR = u ] || return 0
 	! fc_can || die unknown "the flight controller does not answer: nobody knows whether the drone is on the ground; $1"
-	[ "$ON_GROUND" = ground ] || die unknown "nobody has said that the drone is on the ground; $1"
+	[ -n "$ON_GROUND" ] || die unknown "nobody has said that the drone is on the ground; $1"
 }
 
 # A take-off while this program works. What can stop stops. What cannot (the first change to two copies; settings already
@@ -193,7 +193,10 @@ land() {
 	while air; [ $AIR != 0 ]; do
 		[ $AIR = 1 ] || fc_can || break
 		[ -z "$OWNER$NO_RETURN" ] || : >"$LOCK/held"
-		[ -n "$l_said" ] || log "waiting: nobody says that the drone is on the ground"
+		[ -n "$l_said" ] || {
+			log "waiting: nobody says that the drone is on the ground"
+			say landing 0
+		}
 		l_said=1
 		$SLEEP 2
 	done
@@ -634,8 +637,9 @@ write_slot() {
 	return 1
 }
 
-restart() { # restart WHY
+restart() { # restart WHY RESULT WORDS: «done» is said after the last wait for the landing, and nothing holds the restart then
 	stop_or_wait
+	finish done "$2" "$3"
 	uhplanned upgrade "$1" 2>/dev/null
 	sync
 	reboot
@@ -706,8 +710,7 @@ update() {
 		clear_tries
 		die write "the trial does not start; the camera stays as it was"
 	}
-	finish done reboot "copy $u_to holds $NEW: trial start"
-	restart "trial start of $NEW"
+	restart "trial start of $NEW" reboot "copy $u_to holds $NEW: trial start"
 }
 
 # ---------------------------------------------------------------- one copy -> two copies
@@ -764,8 +767,7 @@ ask_loader() { # 0 = its script works; else the camera restarts with the questio
 	{ env_lines "$WORK/env.now" | not_ours && echo "uh_was=$WAS" && probe_script &&
 		echo "bootcmd=sf probe 0; run uh_probe; $WAS"; } | env_make "$WORK/env.new" &&
 		put_sure "$WORK/env.new" $ENV || die env "the loader's settings do not take the question"
-	finish done probe "the loader is asked at this restart"
-	restart "the loader is asked about two copies"
+	restart "the loader is asked about two copies" probe "the loader is asked at this restart"
 	exit 0
 }
 
@@ -774,6 +776,14 @@ migrate() {
 	say settings 0
 	m_mount=$(settings_mount)
 	[ -n "$m_mount" ] || die settings "the settings are not on the flash; nothing was written"
+	on_ground "nothing was written"
+	# From here on nothing may write to the settings part the camera runs on: what is packed is what it goes on with.
+	# A refusal below gives it back (die); later it is written over.
+	sync
+	STOPPED=$m_mount
+	mount -o remount,ro "$m_mount" 2>/dev/null
+	awk '$3 == "jffs2" { print $4 }' "$PROC/mounts" | grep -Eq '^ro(,|$)' ||
+		die busy "the settings part does not stop; nothing was written"
 	blob_make "$m_mount" "$WORK/blob" || die settings "the settings cannot be copied; nothing was written"
 	# The same settings in the gap behind the old image: where the old firmware looks for them if it has to come back.
 	[ $((m_old + $(size_of "$WORK/blob"))) -le "$B_KERNEL" ] ||
@@ -785,8 +795,7 @@ migrate() {
 	sector try b "to=$NEW from=$(version)" >"$WORK/tries.new"
 	printf 'K_LEN=%s R_FROM=%s R_LEN=%s K_SUM=%s R_SUM=%s NEW=%s M_OLD=%s\n' \
 		"$K_LEN" "$R_FROM" "$R_LEN" "$K_SUM" "$R_SUM" "$NEW" "$m_old" >"$WORK/plan"
-	# From here on the settings part the camera runs on is written over: nothing may write there any more, and the
-	# program goes on from the image alone (copy A is not touched).
+	# The program goes on from the image alone (copy A is not touched).
 	m_rom=
 	if [ -d "$ROM/bin" ] && grep -q " $ROM " "$PROC/mounts"; then
 		m_rom=1
@@ -795,13 +804,7 @@ migrate() {
 			mount -o bind "/$m_dir" "$ROM/$m_dir" || die busy "the image's own root cannot be used; nothing was written"
 		done
 	fi
-	on_ground "nothing was written"
-	sync
-	mount -o remount,ro "$m_mount" 2>/dev/null
-	if ! awk '$3 == "jffs2" { print $4 }' "$PROC/mounts" | grep -Eq '^ro(,|$)'; then
-		mount -o remount,rw "$m_mount" 2>/dev/null
-		die busy "the settings part does not stop; nothing was written"
-	fi
+	on_ground "nothing was written" # a take-off while they were packed
 	if [ -n "$m_rom" ]; then
 		chroot "$ROM" /bin/sh "$WORK/uhupgrade" migrate-go
 		# Back here only when it never began (or died on the way: then only a start brings the settings back).
@@ -810,7 +813,6 @@ migrate() {
 			land
 			reboot -f
 		fi
-		mount -o remount,rw "$m_mount" 2>/dev/null
 		die busy "the image's own root cannot be used; nothing was written"
 	fi
 	migrate_go
@@ -819,7 +821,7 @@ migrate() {
 migrate_go() {
 	# shellcheck disable=SC1091
 	. "$WORK/plan" || return 1
-	NO_RETURN=1 CANCEL=
+	NO_RETURN=1 CANCEL= STOPPED=
 	: >"$WORK/begun"
 	RUN_END=$M_OLD
 	ZONES="$M_OLD-$CHIP"
@@ -831,12 +833,12 @@ migrate_go() {
 		ZONES="$ENV-$((ENV + BLOCK)) $TRIES-$CHIP"
 		put_sure "$WORK/env.new" $ENV && put_sure "$WORK/tries.new" $TRIES || m_ok=0
 	fi
+	land
 	if [ $m_ok = 1 ]; then
 		finish done reboot "two copies: trial start of $NEW"
 	else
 		finish error write "the second copy could not be written; the old firmware comes back with its settings"
 	fi
-	land
 	sync
 	usb_quiet
 	reboot -f
@@ -907,9 +909,8 @@ leave() { # leave WORDS
 	# uh_copy last: as long as it is there, a cut start finds it and the camera has two copies again (guard).
 	put_sure "$WORK/blob" "$l_data" && put_sure "$WORK/env.new" $ENV && put_sure "$WORK/blank" $GOOD &&
 		on_ground "two copies again from the next start" && put_sure "$WORK/blank" $COPY || die write "something did not stick; the camera sorts it out at its next start"
-	finish done one-copy "one copy from the next start"
 	CANCEL= # the next start takes the settings as they were packed
-	restart "back to one copy"
+	restart "back to one copy" one-copy "one copy from the next start"
 }
 
 # ---------------------------------------------------------------- after a start
@@ -1029,7 +1030,6 @@ judge() {
 		clear_tries
 	fi
 	copy_refresh
-	[ ! -e "$FORGET" ] || forget later >/dev/null
 	return 0
 }
 
@@ -1037,29 +1037,23 @@ judge() {
 
 # The change to two copies leaves the settings packed behind the old image in A (migrate_go), its way back. When a station
 # is taken away or the camera forgets everybody, they are made unusable: the old image, should it ever start again, then has
-# no settings. Not during the trial of the new copy: the way back is needed.
-# 0 = nothing is packed there any more; 5 = later (a trial, an update, a flight: asked again; for a key taken away the
-# judge does it after the trial); 1 = it did not stick. «now»: in flight too (one or two blocks), nothing is left for later.
-FORGET=$ETC/uhyliant/forget.packed
+# no settings. Not during the trial of the new copy: the way back is needed, so whoever takes away asks here first and does
+# nothing on 5. In flight too: it is one or two blocks.
+# 0 = nothing is packed there any more; 5 = not now (that trial, or an update runs): ask again; 1 = it did not stick.
 forget() {
 	[ "$(layout)" = ab ] || return 0
 	read_state
-	[ "$SLOT" = b ] || { rm -f "$FORGET" && return 0; } # the first copy runs: its old image is written over
+	[ "$SLOT" = b ] || return 0 # the first copy runs: its old image is written over
 	# shellcheck disable=SC2046
-	set -- "$1" $(packed)
-	[ $# -gt 1 ] || { rm -f "$FORGET" && return 0; }
-	if [ "$OUTCOME" = trial ] || { [ "$1" != now ] && armed; }; then
-		[ "$1" = now ] || : >"$FORGET"
-		return 5
-	fi
-	f_mode=$1 SMALL_WRITE=1
-	shift
+	set -- $(packed)
+	[ $# != 0 ] || return 0
+	[ "$OUTCOME" != trial ] || return 5
+	SMALL_WRITE=1
 	ones $BLOCK >"$WORK/blank"
 	ZONES="$A_KERNEL-$B_KERNEL"
 	f_rc=0
 	for f_at in "$@"; do put_sure "$WORK/blank" "$f_at" || f_rc=1; done
 	SMALL_WRITE=
-	if [ $f_rc = 0 ]; then rm -f "$FORGET"; elif [ "$f_mode" != now ]; then : >"$FORGET"; fi
 	return $f_rc
 }
 
@@ -1222,9 +1216,9 @@ confirm)
 	;;
 watch) own_work && watch ;;
 judge) own_work && judge ;;
-forget) # forget [now]: for uhkeys and uhwg
+forget) # for uhkeys and uhwg
 	if [ -s "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then exit 5; fi
-	own_work && forget "${2:-later}"
+	own_work && forget
 	;;
 guard) guard ;;
 sysupgrade)
