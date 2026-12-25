@@ -55,7 +55,7 @@ start() {
 sure() {
 	# 1 = a firmware update. Asked once a look, and only when there is something to do: before the first thing done
 	[ $asked = 1 ] && return 0
-	updating && return 1
+	updating_now && return 1
 	asked=1
 }
 

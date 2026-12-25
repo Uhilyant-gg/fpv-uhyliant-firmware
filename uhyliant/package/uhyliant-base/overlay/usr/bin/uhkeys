@@ -1,16 +1,33 @@
 #!/bin/sh
 # FPV Uhyliant: the keys that may log in over SSH (no passwords exist on this camera).
 #   uhkeys add "<public key line>"     a station's key (kept in /etc/uhyliant/station_keys)
-#   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment)
+#   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment). Never
+#                                      the camera's last way in (exit 3, nothing removed): there is no password here.
+#   uhkeys named                       only the station keys that bear a station's name (« uh-<node>») stay: one
+#                                      with no name was written the older way and nobody can tell whose it is (uhwg,
+#                                      when a station is taken out of the group). Nothing is done when no named key
+#                                      would be left (exit 2): the camera must not lose its last way in. Exit 4: none to drop
+#                                      (what may log in is still made anew from the list: a power cut between the two
+#                                      files must not leave a dropped key working).
+#   uhkeys hangup                      the SSH sessions that are open now are closed (uhwg, after a station was taken
+#                                      out of the camera's group: dropbear does not say whose session is whose, so
+#                                      every one goes; the listener stays and the others log in again)
 #   uhkeys list                        what may log in now
-#   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
+#   uhkeys apply [start]               authorized_keys made anew: station keys + the image's developer keys. «start»: at the
+#                                      camera's start, in the air after a restart too (uhwg's mark): nobody is taken away then
+#   uhkeys ready <list                 may this list of station keys be written? A key would go and it cannot now: 5 or 1
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
-# log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, unless the last key was
-# just removed on purpose.
+# log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, and the last
+# key that may log in is never removed. A key in authorized_keys that the list no longer has is still to be taken away: every command goes on with it (settle).
+# Exit 5: not now, a firmware update runs or a new firmware is on trial: no key was taken away (new ones in the list may log
+# in already), ask again. Exit 1: failed, the key may still log in.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
 AUTH=$R/etc/dropbear/authorized_keys
+FLYING=$R/etc/uhyliant/flying # uhwg's mark: in flight, also before this start
+AGENT_KEYS=$R/tmp/uhagent.keys # the agent's folder (uh.sh, let_back)
+UPGRADE=${UH_UPGRADE:-$R/usr/bin/uhupgrade}
 LINE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) '
 
 failed() {
@@ -21,21 +38,85 @@ failed() {
 
 lines() { [ -z "$1" ] || printf '%s\n' "$1"; }
 
-apply() {
-	mkdir -p "$R/etc/dropbear"
-	chmod 700 "$R/etc/dropbear"
-	new=$({
+may_log_in() {
+	{
 		[ -f "$STATION" ] && grep -E "$LINE" "$STATION"
 		for f in "$R"/usr/share/uhyliant/keys/*.pub; do [ -f "$f" ] && grep -E "$LINE" "$f"; done
-	} | awk '!seen[$2]++')
-	[ -z "$new" ] && [ ! -e "$AUTH" ] && return 0 # nobody yet: no empty file either
-	if [ -z "$new" ] && [ -s "$AUTH" ] && [ "$1" != empty ]; then
-		logger -t uhkeys "no station keys left in the list: the keys that work now stay"
-		return 0
-	fi
-	[ -f "$AUTH" ] && [ "$new" = "$(cat "$AUTH")" ] && return 0
-	lines "$new" | keep "$AUTH" 600 || failed authorized_keys
+	} | awk '!seen[$2]++'
 }
+
+goes() { # stdin: key lines, $1 = the keys that may log in → those of them that may not
+	NEW=$1 awk '
+		BEGIN { n = split(ENVIRON["NEW"], line, "\n"); for (i = 1; i <= n; i++) { split(line[i], f, " "); stays[f[2]] = 1 } }
+		/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) / && !($2 in stays) && !seen[$2]++'
+}
+
+# May a key be taken away now? The settings packed with the first copy of the firmware go first (uhupgrade, forget). 0, 5 or 1.
+way_free() {
+	updating && return 5
+	[ -x "$UPGRADE" ] || return 0
+	"$UPGRADE" forget >/dev/null 2>&1
+	case $? in 0) return 0 ;; 5) return 5 ;; esac
+	return 1
+}
+
+said() { # said CODE: why
+	case $1 in
+	5) echo "busy: a firmware update runs or a new firmware is on trial, again after it" >&2 ;;
+	1) echo "failed: the packed settings stay, no key was taken away" >&2 ;;
+	esac
+	return "$1"
+}
+
+# The one place where authorized_keys is written: what the list says. A key that has to go and cannot now stays in it, the new
+# ones are let in all the same. Without one working key there it is made anew first of all. TOOK=1: somebody was taken away.
+settle() { # settle [start]
+	local new now more rc
+	TOOK=
+	mkdir -p "$R/etc/dropbear"
+	chmod 700 "$R/etc/dropbear"
+	new=$(may_log_in)
+	now=$(grep -E "$LINE" "$AUTH" 2>/dev/null)
+	if [ -z "$new" ]; then
+		[ -n "$now" ] || return 0 # nobody yet: no empty file either
+		logger -t uhkeys "no station keys left in the list: the keys that work now stay"
+		return 1
+	fi
+	rc=0
+	! updating || rc=5
+	more=$(lines "$now" | goes "$new")
+	if [ -n "$more" ]; then
+		if [ "$1" = start ] && [ -e "$FLYING" ]; then
+			rc=5
+		else
+			way_free
+			rc=$?
+		fi
+		[ $rc != 0 ] || { more='' && TOOK=1; }
+	fi
+	new=$(lines "$new" && lines "$more")
+	if [ ! -f "$AUTH" ] || [ "$new" != "$(cat "$AUTH")" ]; then
+		lines "$new" | keep "$AUTH" 600 || { failed authorized_keys; [ $rc != 0 ] || rc=1; return $rc; }
+		# whose key was not there before: that station is let in
+		# shellcheck disable=SC2046
+		let_back "$AGENT_KEYS" $(lines "$new" | goes "$now" | sed -nE 's/.* uh-([0-9a-f]{10})( .*)?$/\1/p')
+	fi
+	said $rc
+}
+
+# Before a key leaves the list: what the list has and authorized_keys has not (it was lost, or nobody said `apply`) is put
+# there first, or nothing would remember the key that has to go.
+let_in() {
+	[ -n "$(goes "$(grep -E "$LINE" "$AUTH" 2>/dev/null)" <"$STATION")" ] || return 0
+	settle
+	[ $? != 1 ]
+}
+
+case "$1" in
+add | remove | named) # what they would write to the list could be gone after the update
+	! updating || { said 5; exit; }
+	;;
+esac
 
 case "$1" in
 add)
@@ -48,14 +129,67 @@ add)
 	if ! lines "$old" | grep -qF "$(echo "$2" | cut -d' ' -f2)"; then
 		{ lines "$old"; echo "$2"; } | keep "$STATION" 600 || { failed station_keys; exit 1; }
 	fi
-	apply
+	settle
+	rc=$?
+	# its own key may log in: said so, whatever is still to be taken away
+	! grep -qF "$(echo "$2" | cut -d' ' -f2)" "$AUTH" 2>/dev/null || exit 0
+	exit $rc
 	;;
 remove)
-	[ -n "$2" ] && [ -f "$STATION" ] || exit 1
-	grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
-	apply empty
+	[ -n "$2" ] || exit 1
+	from=
+	grep -qF "$2" "$AUTH" 2>/dev/null && from=$AUTH
+	grep -qF "$2" "$STATION" 2>/dev/null && from=$STATION
+	[ -n "$from" ] || [ -f "$STATION" ] || exit 1
+	if [ -n "$from" ]; then
+		# the last way in stays, whoever asks: a camera nobody can log in to is lost (a programmer brings it back)
+		if ! grep -vF "$2" "$from" | grep -qE "$LINE" && ! cat "$R"/usr/share/uhyliant/keys/*.pub 2>/dev/null | grep -qE "$LINE"; then
+			logger -t uhkeys "that is the last key that may log in: it stays"
+			exit 3
+		fi
+	fi
+	if [ "$from" = "$STATION" ]; then
+		let_in || exit 1
+		grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
+	elif [ -n "$from" ] && ! grep -qE "$LINE" "$STATION" 2>/dev/null; then
+		# no list: it is what works now, without this one
+		mkdir -p "$R/etc/uhyliant"
+		grep -vF "$2" "$AUTH" | grep -E "$LINE" | keep "$STATION" 600 || { failed station_keys; exit 1; }
+	fi
+	settle || exit
+	# 0 is said only when it can log in no more
+	! grep -qF "$2" "$AUTH" 2>/dev/null || exit 1
+	;;
+named)
+	[ -f "$STATION" ] || exit 2
+	NAMED=' uh-[0-9a-f]{10}( |$)'
+	grep -E "$LINE" "$STATION" | grep -qE "$NAMED" || exit 2
+	if ! grep -E "$LINE" "$STATION" | grep -qvE "$NAMED"; then
+		settle || exit # every key bears a name already
+		[ -n "$TOOK" ] || exit 4
+		exit 0
+	fi
+	let_in || exit 1
+	grep -E "$LINE" "$STATION" | grep -E "$NAMED" | keep "$STATION" 600 || { failed station_keys; exit 1; }
+	logger -t uhkeys "the keys with no station's name are gone"
+	settle
+	;;
+hangup)
+	main=$(cat "$R/var/run/dropbear.pid" 2>/dev/null)
+	[ -n "$main" ] || exit 0 # which one is the listener is not known: nobody is touched
+	for p in $(${UH_PIDOF:-pidof} dropbear 2>/dev/null); do
+		[ "$p" = "$main" ] || ${UH_KILL:-kill} "$p" 2>/dev/null
+	done
+	logger -t uhkeys "the open sessions closed"
 	;;
 list) cat "$AUTH" 2>/dev/null ;;
-apply) apply ;;
-*) echo "usage: uhkeys add|remove|list|apply" >&2; exit 1 ;;
+apply) settle "$2" ;;
+ready)
+	new=$({ cat; cat "$R"/usr/share/uhyliant/keys/*.pub 2>/dev/null; } | grep -E "$LINE")
+	[ -n "$new" ] || exit 0
+	[ -n "$(cat "$AUTH" "$STATION" 2>/dev/null | goes "$new")" ] || exit 0
+	way_free
+	said $?
+	;;
+*) echo "usage: uhkeys add|remove|named|hangup|list|apply|ready" >&2; exit 1 ;;
 esac

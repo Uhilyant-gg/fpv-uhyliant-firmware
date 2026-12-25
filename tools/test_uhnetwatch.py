@@ -5,9 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from two_copies.camera import msp_status  # noqa: E402
 
 BIN = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base/overlay/usr/bin"
 
@@ -58,6 +63,7 @@ class Base(unittest.TestCase):
             os.environ,
             UHT=str(self.root),
             PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            DEV=str(self.root / "dev"),
             UHNW_SYS=str(self.root / "sys"),
             UHNW_RUN=str(self.root / "run"),
             UHNW_PIDS=str(self.root / "pids"),
@@ -258,6 +264,128 @@ class UhnetwatchTest(Base):
         (self.root / "run/uh_station").write_text("at=900\narmed=0\nstation=x\n")
         self.ticks(1)
         self.assertTrue(self.restarted())
+
+    def controller(self, armed, at=999, fly=0):
+        (self.root / "run/uhagent.armed").write_text(f"armed={armed}\nat={at}\nfly={fly}\n")
+
+    def port(self, protocol, wire=b""):
+        """The controller this start found and what its port holds: a file, so the answer is there at every look."""
+        (self.root / "dev").mkdir(exist_ok=True)
+        (self.root / "dev/ttyS3").write_bytes(wire)
+        found = f"status=found\nport=/dev/ttyS3\nbaud=115200\nprotocol={protocol}\n"
+        (self.root / "run/uhfc.state").write_text(found if protocol else "status=none\n")
+
+    def asked(self):
+        return (self.root / "dev/ttyS3").read_bytes().count(b"$M<\x00ee")
+
+    def test_the_controller_is_asked_before_the_restart(self):
+        """Armed by its own radio after everybody's «not armed»; then the network died."""
+        (self.root / "run/uh_station").write_text("at=900\narmed=0\nstation=x\n")
+        for ticks, wire in ((26, msp_status(True)), (1, b"")):
+            (self.root / "run/uh.armed").unlink(missing_ok=True)
+            self.port("MSP", wire)
+            self.ticks(ticks)
+            self.assertFalse(self.restarted(), wire)
+        self.port("MSP", msp_status(False))
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
+    def test_landed_with_a_dead_network_the_camera_heals_again(self):
+        self.controller(1)
+        self.port("MSP", msp_status(True))
+        self.ticks(1)
+        self.controller("u", fly=1)
+        self.ticks(25)
+        self.assertFalse(self.restarted())
+        self.port("MSP", msp_status(False))
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
+    def test_the_controllers_last_word_armed_no_restart(self):
+        """The network died in the air: the station's last note is from before the take-off, and the agent, asked by
+        nobody any more, says «u» or is dead. The link is bounced once, the camera never restarted."""
+        (self.root / "run/uh_station").write_text("at=900\narmed=0\nstation=x\n")
+        self.controller(1)
+        self.set_link(rx=101)
+        self.ticks(1)
+        for word in ("u", None):
+            self.controller(word) if word else (self.root / "run/uhagent.armed").unlink()
+            self.ticks(30)
+            self.assertFalse(self.restarted(), word)
+        self.assertEqual(self.calls().count("ip link set eth0 down"), 1, "the bounce may bring the link back")
+        self.controller(0)
+        self.ticks(1)
+        self.assertTrue(self.restarted(), "the controller says «disarmed»")
+
+    def test_the_last_word_armed_without_any_station_note(self):
+        self.controller(1)
+        self.ticks(1)
+        self.controller("u")
+        self.ticks(30)
+        self.assertFalse(self.restarted())
+        (self.root / "run/uh_station").write_text("at=1000\narmed=0\nstation=x\n")  # a station is back: landed
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
+    def test_a_pilot_at_the_controls_or_a_restart_in_the_air(self):
+        self.controller("u", fly=1)
+        self.ticks(30)
+        self.assertFalse(self.restarted())
+        self.assertIn("ip link set eth0 down", self.calls(), "it may bring the pilot back")
+        self.controller("u")
+        self.ticks(1)
+        self.assertFalse(self.restarted(), "another agent, without the controls: nobody let them go")
+        (self.root / "run/uhagent.heard").write_text("at=1000\n")
+        self.ticks(1)
+        self.assertTrue(self.restarted(), "his station is there and he let them go")
+
+    def test_a_restart_in_the_air(self):
+        (self.root / "etc/flying").write_text("")
+        self.ticks(30)
+        self.assertFalse(self.restarted())
+        (self.root / "etc/flying").unlink()  # uhwg, after 600 s of silence
+        self.ticks(1)
+        self.assertFalse(self.restarted())
+        self.controller(0)
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
+    def test_disarmed_and_then_the_link_lost_with_the_flight_screen_open(self):
+        """The agent says «fly=1» for ever then: the controller's «not armed» before it counts."""
+        self.controller(0)
+        self.set_link(rx=101)
+        self.ticks(1)
+        self.controller("u", fly=1)
+        self.port("MSP", msp_status(False))
+        self.ticks(30)
+        self.assertTrue(self.restarted())
+
+    def test_on_the_ground_or_without_a_controller_the_camera_heals(self):
+        for name, word in (("disarmed", (0, 999)), ("stale, never armed here", (1, 900)), ("no controller", ("u", 999))):
+            with self.subTest(name):
+                for old in (self.root / "calls", self.root / "etc/netwatch.count", self.root / "run/uh.armed"):
+                    old.unlink(missing_ok=True)
+                self.controller(*word)
+                self.ticks(24)
+                self.assertTrue(self.restarted())
+
+    def update_waits(self, held=True):
+        """uhupgrade's lock; held = it only waits for the landing."""
+        lock = self.root / "upg.lock"
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        if held:
+            (lock / "held").write_text("")
+        patched = mock.patch.dict(os.environ, UHU_LOCK=str(lock))
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_an_update_that_waits_for_the_landing(self):
+        """The link is still bounced; no restart: the update goes on the second the drone is down."""
+        self.update_waits()
+        self.ticks(30)
+        self.assertIn("ip link set eth0 down", self.calls())
+        self.assertFalse(self.restarted())
 
     def test_no_petter_means_a_plain_reboot(self):
         (self.root / "watchdog_pid").unlink()

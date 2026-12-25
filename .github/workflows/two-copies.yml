@@ -1,0 +1,72 @@
+# Two copies of the firmware (uhupgrade): the real shell tool, the real boot script under U-Boot's sandbox and a chip that
+# is one file. «power-cut» stops the power at every erase and every write; its tables are in each job's summary.
+name: two-copies
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  simulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: kept
+        with:
+          path: work/uboot-sandbox
+          key: uboot-sandbox-${{ hashFiles('tools/uboot_sandbox/**') }}
+      - name: U-Boot v2015.01 with the camera's memory map and a 16 MiB flash in a file
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y -qq device-tree-compiler
+          sh tools/uboot_sandbox/build.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: uboot-sandbox
+          path: work/uboot-sandbox/
+          retention-days: 5
+
+  tests:
+    needs: simulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, 1/5, 2/5, 3/5, 4/5, 5/5]
+    name: ${{ matrix.part == 'tests' && 'loader and refusals' || format('power-cut {0}', matrix.part) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: uboot-sandbox
+          path: work/box
+      - name: The camera's shell
+        run: |
+          sudo apt-get install -y -qq busybox
+          chmod +x work/box/u-boot
+          mkdir -p work/box/busybox
+          cp "$(command -v busybox)" work/box/busybox/busybox
+          for a in $(busybox --list); do [ "$a" = busybox ] || ln -sf busybox "work/box/busybox/$a"; done
+      - name: Every state of the loader's sectors, refusals, an older station
+        if: matrix.part == 'tests'
+        env:
+          UHILES_SANDBOX: ${{ github.workspace }}/work/box
+          UHILES_SANDBOX_REQUIRED: '1'
+        run: python3 -m unittest -v tools/test_two_copies.py
+      - name: The power goes at every erase and every write
+        if: matrix.part != 'tests'
+        working-directory: tools
+        run: |
+          python3 -m two_copies ../work/box/u-boot ../work/box/busybox ${{ matrix.part }} | tee /tmp/table.md
+          exit "${PIPESTATUS[0]}"
+      - name: The table
+        if: always() && matrix.part != 'tests'
+        run: '[ ! -s /tmp/table.md ] || cat /tmp/table.md >>"$GITHUB_STEP_SUMMARY"'

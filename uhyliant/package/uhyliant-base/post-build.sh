@@ -106,5 +106,15 @@ sed -i -e 's/^NAME=.*/NAME=Uhiles/' \
 	-e"s/^VERSION=.*/VERSION=${UHYLIANT_VERSION:-dev}/" "$T/usr/lib/os-release"
 grep -q '^NAME=Uhiles$' "$T/usr/lib/os-release"
 grep -q '^VERSION=' "$T/usr/lib/os-release" || echo "VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"
+# Two copies of the firmware (uhupgrade). /init asks it before the settings part is mounted: a mount formats what it
+# cannot read, and with the loader's settings lost that part would lie over the second copy. And an older station's
+# «sysupgrade --archive=…» goes to uhupgrade when the camera has two copies.
+sed -i "/^[[:space:]]*grep -q 'nand' \/proc\/cmdline || ! flash_aliased || aliased=true\$/a\\
+\\t\\t\$aliased || /usr/bin/uhupgrade guard || aliased=true" "$T/init"
+grep -q '/usr/bin/uhupgrade guard || aliased=true$' "$T/init"
+# (Not «exec»: that station takes a camera without a process named sysupgrade for one that wrote nothing.)
+sed -i '1a grep -q "(kernel_alt)" /proc/cmdline \&\& { /usr/bin/uhupgrade sysupgrade "$@"; exit; }' "$T/usr/sbin/sysupgrade"
+sed -n 2p "$T/usr/sbin/sysupgrade" | grep -q '{ /usr/bin/uhupgrade sysupgrade "$@"; exit; }$'
+sh -n "$T/init" && sh -n "$T/usr/sbin/sysupgrade"
 # Our version, written last: build.sh takes its presence as «this hook ran to the end».
 echo "UHYLIANT_VERSION=${UHYLIANT_VERSION:-dev}" >>"$T/usr/lib/os-release"

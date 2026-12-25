@@ -16,6 +16,7 @@ PID=${UHAGENT_PID:-/tmp/uhagent.pid}
 SESSION=${UHAGENT_SESSION:-/tmp/uhagent.session}
 UPTIME=${UHAGENT_UPTIME:-/proc/uptime}
 HELD=${UHAGENT_HELD:-/tmp/uh-uart-boot /tmp/uh-fc-speed}
+UHWG=${UHAGENT_UHWG:-/usr/bin/uhwg}
 # Never from the boot file: the controls, the receiver input, failsafe values (the port: below, only when held).
 NOT_AT_BOOT='^(key|control|port|baud|protocol|rc_port|rc_baud|rc_protocol|fs)='
 
@@ -40,6 +41,12 @@ fc_lines() {
 
 case "$1" in
 start)
+	# Direct tunnels: no agent before the door is open (uhwg: a station taken out of the group loses its boot file
+	# first). 30 s at most, then it is opened whatever happened; a missing or broken uhwg is never «closed».
+	if [ -z "$UH_DOOR_WAITED" ] && "$UHWG" door-closed 2>/dev/null; then
+		("$UHWG" door-wait 30; UH_DOOR_WAITED=1 "$0" start) </dev/null >/dev/null 2>&1 &
+		exit 0
+	fi
 	[ -f "$BOOT" ] && [ -x "$AGENT" ] || exit 0
 	grep -q '^key=[0-9a-fA-F]\{32\}$' "$BOOT" || {
 		logger -t uhagent "boot config without a key: not started" 2>/dev/null

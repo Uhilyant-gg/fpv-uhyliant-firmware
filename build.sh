@@ -117,6 +117,12 @@ case "$BOARD" in *uhyliant*)
 	grep -q '^UHYLIANT_VERSION=' "$SRC/output/target/usr/lib/os-release" || {
 		echo "ERROR: our post-build hook did not finish (run it by hand: uhyliant/package/uhyliant-base/post-build.sh)" >&2
 		exit 1
+	}
+	# The kernel must take the layout of two copies from its command line (linux-two-copies.patch): without that the
+	# second copy would run on the first one's settings and root.
+	cat "$SRC"/output/build/linux-*/drivers/mtd/split_layout.o | grep -aqF '(kernel_alt)' || {
+		echo "ERROR: the kernel lacks linux-two-copies.patch" >&2
+		exit 1
 	} ;;
 esac
 
@@ -126,8 +132,22 @@ mkdir -p "$OUT"
 cp "$SRC"/output/images/firmware.bin "$OUT"/
 # The packages under our firmware's name (owner, 2026-12-08: «Uhiles»): openipc.<soc>-nor-uhyliant-split.tgz →
 # uhiles.<soc>-nor-split.tgz. Only the file's name: the camera's sysupgrade reads what is inside.
+# Three members more than OpenIPC's (its sysupgrade does not mind them): uhupgrade, the tool that makes two copies on a
+# camera whose own firmware does not have it yet (and the sign that this image knows two copies), our version and the board
+# (uhupgrade refuses an older image and another board's).
 for f in "$SRC"/output/images/*.tgz; do
-	cp "$f" "$OUT/$(basename "$f" | sed 's/^openipc\.\(.*\)-nor-uhyliant/uhiles.\1-nor/')"
+	pkg="$OUT/$(basename "$f" | sed 's/^openipc\.\(.*\)-nor-uhyliant/uhiles.\1-nor/')"
+	parts=$(mktemp -d)
+	tar -xzf "$f" -C "$parts"
+	if [ -f "$SRC/output/target/usr/bin/uhupgrade" ]; then
+		sh "$ROOT/tools/one_file.sh" "$SRC/output/target/usr/bin/uhupgrade" "$SRC/output/target/usr/share/uhyliant/uh.sh" \
+			>"$parts/uhupgrade"
+		chmod 755 "$parts/uhupgrade"
+		sed -n 's/^UHYLIANT_VERSION=//p' "$SRC/output/target/usr/lib/os-release" >"$parts/uhversion"
+		sed -n 's/^BUILD_PLATFORM=//p' "$SRC/output/target/usr/lib/os-release" | tr -d '"' >"$parts/uhplatform"
+	fi
+	tar -C "$parts" --owner=0 --group=0 -czf "$pkg" $(ls "$parts")
+	rm -rf "$parts"
 done
 cp "$SRC"/output/target/usr/lib/os-release "$OUT"/os-release
 python3 "$ROOT/tools/check_image.py" --board "$BOARD" --out "$OUT" --target "$SRC/output/target" ${RELEASE:+--version "$RELEASE"}

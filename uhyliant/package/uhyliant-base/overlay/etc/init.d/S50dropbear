@@ -22,7 +22,17 @@ listen_args() {
 # rather than start-stop-daemon guessing at it. -x is added to -K purely as a
 # guard, so that a pid reused after an unclean shutdown cannot be signalled.
 
+# FPV Uhyliant, direct tunnels: a camera that keeps stations asks its cloud who has to go before anybody logs in (uhwg,
+# the door). While it is closed the start waits beside the boot: 30 s at most, then it is opened whatever happened, and
+# a missing or broken uhwg is never «closed»: never a camera nobody can log in to.
+UHWG=${UH_UHWG:-/usr/bin/uhwg}
+
 start() {
+	if [ -z "$UH_DOOR_WAITED" ] && "$UHWG" door-closed 2>/dev/null; then
+		echo "Starting $DAEMON: after the cloud's answer (30 s at most)"
+		("$UHWG" door-wait 30; UH_DOOR_WAITED=1 "$0" start) </dev/null >/dev/null 2>&1 &
+		return
+	fi
 	echo -n "Starting $DAEMON: "
 	umask 077
 	start-stop-daemon -S -q -p "$PIDFILE" -x "$DAEMON" -- $DAEMON_ARGS $(listen_args)

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BASE = Path(__file__).resolve().parent.parent / "uhyliant/package/uhyliant-base"
 OVERLAY = BASE / "overlay"
@@ -106,6 +107,24 @@ class Keep(Base):
         self.assertTrue(any(c.endswith("/usr/bin/uhssh watch") for c in self.calls("ssd")))
         self.assertEqual(self.calls("dropbear"), ["dropbear start"])
 
+    def update_waits(self, held=True):
+        """uhupgrade's lock; held = it only waits for the landing."""
+        lock = self.root / "upg.lock"
+        lock.mkdir(exist_ok=True)
+        (lock / "pid").write_text(f"{os.getpid()}\n")
+        if held:
+            (lock / "held").write_text("")
+        patched = mock.patch.dict(os.environ, UHU_LOCK=str(lock))
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_an_update_that_waits_for_the_landing(self):
+        for held in (False, True):
+            self.update_waits(held)
+            (self.root / "run_uhguard").unlink(missing_ok=True)
+            self.tick(4)
+            self.assertEqual(bool(self.calls("ssd")), held)
+
     def test_not_during_an_update_nor_by_hand(self):
         (self.root / "run_uhguard").unlink()
         (self.root / "run_sysupgrade").touch()
@@ -167,6 +186,12 @@ class PostBuild(unittest.TestCase):
             "audio": ("enabled", "codec", "sampleRate", "channels", "mute", "volume"),
         }
         (self.t / "etc/waybeam.json").write_text(json.dumps({s: dict.fromkeys(k, 0) for s, k in keys.items()}))
+        # OpenIPC's /init and sysupgrade: the two places that ask uhupgrade first (two copies of the firmware)
+        (self.t / "usr/sbin").mkdir(parents=True, exist_ok=True)
+        (self.t / "init").write_text(
+            "#!/bin/sh\nif true; then\n\t\tgrep -q 'nand' /proc/cmdline || ! flash_aliased || aliased=true\nfi\n"
+        )
+        (self.t / "usr/sbin/sysupgrade").write_text("#!/bin/sh\necho OpenIPC\n")
         for path in self.t.rglob("*"):
             if path.is_file():
                 path.chmod(0o644)
@@ -188,9 +213,10 @@ class PostBuild(unittest.TestCase):
                 self.assertTrue(os.access(self.t / rel, os.X_OK), rel)
 
     def test_a_changed_openipc_script_stops_the_build(self):
-        for rel in ("usr/share/udhcpc/default.script", "etc/init.d/S95waybeam"):
+        for rel in ("usr/share/udhcpc/default.script", "etc/init.d/S95waybeam", "init"):
             was = (self.t / rel).read_text()
             changed = was.replace("ntpd -q -N -n", "ntpd -q -N -n || echo no time").replace('> "$LOG_PATH"', '>"$OTHER"')
+            changed = changed.replace("flash_aliased", "flash_is_aliased")
             (self.t / rel).write_text(changed)
             self.assertNotEqual(self.build().returncode, 0, rel)
             (self.t / rel).write_text(was)
