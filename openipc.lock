@@ -12,5 +12,5 @@ YAML_CLI_COMMIT=dbde3bdd957e8232ecadfe87e7f6e06d09d65224
 # The camera agent: the station's own build (its tools/build_agent.py) at this commit, byte for byte, and its md5
 # (tools/sync_agent.py writes both; CI builds it again and compares).
 STATION_REPO=Uhilyant-gg/fpv-uhyliant-updates
-AGENT_COMMIT=ac9c9da023be619e2c9f9112a356577cab6619a5
-AGENT_MD5=7145b1db225908e4da06283879b7c8ba
+AGENT_COMMIT=809e0f0366e6429e4d8e914c4ac3b8398efbcd4f
+AGENT_MD5=4974955d7cf039772511f3026a7faf7b
