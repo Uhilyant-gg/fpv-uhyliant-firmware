@@ -370,6 +370,12 @@ peer_down() {
 	return 0
 }
 
+names_back() {
+	# $1 = lines that begin with a station's key: everybody in them is let in (uh.sh, let_back)
+	# shellcheck disable=SC2046
+	let_back "$AGENT_KEYS" $(echo "$1" | while read -r k _; do [ -z "$k" ] || node_of "$k"; done)
+}
+
 peers_write() {
 	# stdin = the new list (checked lines); kept, then the running link brought in line with it. 4 = not saved.
 	old=$(peers)
@@ -396,6 +402,7 @@ peer_add() {
 		[ -n "$list" ] && echo "$list"
 		echo "$1 $2 ${3:--} ${4:--}"
 	} | peers_write || return
+	let_back "$AGENT_KEYS" "$(node_of "$1")"
 	logger -t uhwg "station added: $1 $2"
 }
 
@@ -424,6 +431,7 @@ peer_set() {
 	peers_check "$list" "$(hub_key)" || return 2
 	may_write || return
 	echo "$list" | awk 'NF { print $1, $2, ($3 == "" ? "-" : $3), ($4 == "" ? "-" : $4) }' | peers_write || return
+	names_back "$list"
 	logger -t uhwg "stations set: $(echo "$list" | grep -c .)"
 }
 
@@ -1240,6 +1248,16 @@ letters_take() {
 }
 
 # --- taking a station away -------------------------------------------------------------------------------------------
+keys_unread() {
+	# $1 = a station's name: its key files the agent has not read yet go (an agent that is not running reads them at its
+	# start, and may take them for newer than «gone»: the camera's clock can be set back)
+	local f
+	for f in "$AGENT_KEYS"/*; do
+		[ -f "$f" ] && grep -qE "^(id|node)=$1$" "$f" 2>/dev/null && rm -f "$f"
+	done
+	return 0
+}
+
 take_away() {
 	# $* = the names of the stations that are no longer in the camera's group. One act: the tunnel, the SSH key with
 	# the open sessions, the agent's control slot (never the pilot's while armed: the agent's own rule), the note, the
@@ -1276,6 +1294,7 @@ take_away() {
 		# does the camera's last key that may log in: uhkeys never removes that one.)
 		$UHKEYS remove "uh-$n" >/dev/null 2>&1 || logger -t uhwg "the SSH key of $n stays (the last one, or not saved)"
 		if [ -d "$AGENT_KEYS" ]; then
+			keys_unread "$n"
 			# whole or not at all: written under a dot name (the agent never reads those), then renamed
 			{ (umask 077 && echo "gone=$n" >"$AGENT_KEYS/.gone-$n.tmp") &&
 				mv -f "$AGENT_KEYS/.gone-$n.tmp" "$AGENT_KEYS/gone-$n"; } ||
@@ -1496,6 +1515,8 @@ apply() {
 	is_num "$RXK" && rx0=$RXK
 	printf 'by=%s\nboot=%s\nat=%s\nrx=%s\n' "$bykey" "$(boot_id)" "$(uptime_s)" "${rx0:-0}" | keep "$PENDING" 600
 	rm -f "$LETTERS".* "$WHERE".* "$STP"
+	names_back "$hub
+$list"
 	look_due
 	logger -t uhwg "written by station $by: $(echo "$list" | grep -c .) stations; kept when it comes within $APPLY_S s"
 	return 0
@@ -1863,6 +1884,7 @@ set)
 	r=$?
 	rm -f "$RUN/uhwg.set"
 	[ $r = 0 ] || { no_room wg.conf; exit 4; }
+	names_back "$(hub_key)"
 	;;
 up) up ;;
 down)

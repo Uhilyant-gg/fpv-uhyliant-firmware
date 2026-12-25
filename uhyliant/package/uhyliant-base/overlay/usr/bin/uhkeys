@@ -26,6 +26,7 @@ R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
 AUTH=$R/etc/dropbear/authorized_keys
 FLYING=$R/etc/uhyliant/flying # uhwg's mark: in flight, also before this start
+AGENT_KEYS=$R/tmp/uhagent.keys # the agent's folder (uh.sh, let_back)
 UPGRADE=${UH_UPGRADE:-$R/usr/bin/uhupgrade}
 LINE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) '
 
@@ -96,6 +97,9 @@ settle() { # settle [start]
 	new=$(lines "$new" && lines "$more")
 	if [ ! -f "$AUTH" ] || [ "$new" != "$(cat "$AUTH")" ]; then
 		lines "$new" | keep "$AUTH" 600 || { failed authorized_keys; [ $rc != 0 ] || rc=1; return $rc; }
+		# whose key was not there before: that station is let in
+		# shellcheck disable=SC2046
+		let_back "$AGENT_KEYS" $(lines "$new" | goes "$now" | sed -nE 's/.* uh-([0-9a-f]{10})( .*)?$/\1/p')
 	fi
 	said $rc
 }

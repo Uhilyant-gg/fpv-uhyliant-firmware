@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -113,13 +114,31 @@ log = sys.argv[1]
 def note(name):
     def h(*_):
         with open(log, "a") as f:
-            f.write(name + "\\n")
+            f.write(f"{name} {time.monotonic()}\\n")
     return h
 signal.signal(signal.SIGUSR1, note("USR1"))
 signal.signal(signal.SIGUSR2, note("USR2"))
 open(log, "a").close()
 while True:
     time.sleep(0.1)
+"""
+# uh.sh with a `kill` that comes back when the stand-in above has written the signal down (uh.sh's own path in UH_LIB_REAL).
+# Two signals that wait for a stalled process are delivered by their numbers, USR1 before USR2, whatever was sent first.
+KILL_WAITS = """
+. "$UH_LIB_REAL"
+kill() {
+	local log had n
+	log=$UHWG_ROOT/udhcpc.signals
+	had=$(wc -l <"$log")
+	command kill "$@" || return
+	[ "$2" = "$(cat "$UHWG_ROOT/var/run/udhcpc.eth0.pid" 2>/dev/null)" ] || return 0
+	n=0
+	while [ "$(wc -l <"$log")" -le "$had" ] && [ $n -lt 300 ]; do
+		sleep 0.1
+		n=$((n + 1))
+	done
+	return 0
+}
 """
 
 
@@ -245,6 +264,9 @@ class UhwgTest(unittest.TestCase):
         env.update(UH_ROOT=str(self.root), UHWG_BOOT=str(self.root / "boot_id"))
         env["UHWG_KEYS"] = f"{os.environ.get('UHWG_SH', 'sh')} {UHKEYS}"
         env["UHU_LOCK"] = str(self.root / "tmp/uhupgrade.lock")
+        if (self.root / "udhcpc.signals").exists():
+            (self.root / "uh-kill-waits.sh").write_text(KILL_WAITS, newline="\n")
+            env.update(UH_LIB=str(self.root / "uh-kill-waits.sh"), UH_LIB_REAL=os.environ["UH_LIB"])
         env.update(env_extra or {})
         if clock is not None:
             (self.root / "clock").write_text(f"{clock}\n")
@@ -613,11 +635,14 @@ class UhwgTest(unittest.TestCase):
     def got(self, want):
         """The signals the DHCP client got (they arrive a moment after uhwg sent them)."""
         for _ in range(30):
-            got = self.signals.read_text().split() if self.signals.exists() else []
+            got = [x.split() for x in self.signals.read_text().splitlines()] if self.signals.exists() else []
             if len(got) >= len(want):
                 break
             time.sleep(0.1)
-        return got
+        for (first, at), (then, after) in zip(got, got[1:]):
+            if (first, then) == ("USR2", "USR1"):
+                self.assertGreaterEqual(float(after) - float(at), 0.9, "the lease is given back first, a second for it")
+        return [name for name, _at in got]
 
     def started(self):
         for _ in range(20):
@@ -2125,6 +2150,96 @@ class UhwgTest(unittest.TestCase):
         for t in range(100, 131):
             self.run_uhwg("watch-turn", clock=t)
         self.assertEqual(self.got(["USR2", "USR1"]), ["USR2", "USR1"], "nobody there for 30 s and no gateway")
+
+    def test_a_stalled_dhcp_client_still_shows_the_order_of_the_signals(self):
+        """The test's own stand-in: it did not run for 2 s while both signals were sent (a loaded PC)."""
+        self.cable()
+        self.put("route", "192.168.1.0/24 dev eth0 scope link\ndefault via 192.168.1.1 dev eth0")  # does not answer
+        self.direct(hub=False)
+        for t in range(100, 130):
+            self.run_uhwg("watch-turn", clock=t)
+        pid = int((self.root / "var/run/udhcpc.eth0.pid").read_text())
+        os.kill(pid, signal.SIGSTOP)
+        wakes = threading.Timer(2.5, os.kill, (pid, signal.SIGCONT))
+        wakes.start()
+        self.addCleanup(wakes.join)
+        self.run_uhwg("watch-turn", clock=130)
+        wakes.join()
+        self.assertEqual(self.got(["USR2", "USR1"]), ["USR2", "USR1"])
+
+    def key_file(self, name, node, at, station="0a1b2c3d4e5f"):
+        """A station's control key for the agent, as a station writes it (camera_agent_wire.join_command); at: its time."""
+        path = self.root / "tmp/uhagent.keys" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"id={station}\nkey={'5' * 32}\nname=PC\nstart=1\nnode={node}\n")
+        os.utime(path, (at, at))
+        return path
+
+    def test_who_is_taken_away_leaves_no_unread_key_for_the_agent(self):
+        """No agent runs, so the key files wait. Their times say nothing: the camera's clock may have been set back since."""
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        keys.write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n")
+        soon = time.time() + 86400  # written before the clock went back: «newer» than everything that comes
+        by_node = self.key_file("0a1b2c3d4e5f", N1, soon)
+        half = self.key_file("0a1b2c3d4e5f.tmp", N1, soon)
+        by_id = self.key_file(N1, "", soon, station=N1)
+        other = self.key_file("1a1b2c3d4e5f", N2, soon, station="1a1b2c3d4e5f")
+        like = self.key_file("2a1b2c3d4e5f", N1[:-1], soon, station=N1 + "0")
+        self.meet.gone = {N1}
+        self.station_note(N2, 0, 100)
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertEqual(set(self.peers_now()), {ST2})
+        self.assertEqual([p.exists() for p in (by_node, half, by_id)], [False] * 3, "its own keys are gone")
+        self.assertTrue(other.exists() and like.exists(), "nobody else's")
+        self.assertTrue((self.root / f"tmp/uhagent.keys/gone-{N1}").exists())
+
+    def test_who_is_let_in_again_is_not_forgotten_by_an_older_word(self):
+        """«gone=» still unread when its station is let in: it goes, by whatever way it is let in, and only its own."""
+        gone = {n: self.root / f"tmp/uhagent.keys/gone-{n}" for n in (N1, N2, N3, HN)}
+
+        def words():
+            for n, path in gone.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"gone={n}\n")
+
+        def left():
+            return {n for n, path in gone.items() if path.exists()}
+
+        words()
+        self.assertEqual(self.run_uhwg("set", stdin=self.config()).returncode, 0)
+        self.assertEqual(left(), {N1, N2, N3}, "set: the group's server")
+        words()
+        self.assertEqual(self.run_uhwg("peer", "add", ST1, "10.48.0.2/32", clock=100).returncode, 0)
+        self.assertEqual(left(), {N2, N3, HN}, "peer add")
+        words()
+        whole = f"peer={ST1} 10.48.0.2/32 - -\npeer={ST2} 10.48.0.3/32 - -\n"
+        self.assertEqual(self.run_uhwg("peer", "set", stdin=whole, clock=100).returncode, 0)
+        self.assertEqual(left(), {N3, HN}, "peer set")
+        words()
+        self.assertEqual(self.run_uhwg("peer", "del", ST2, clock=100).returncode, 0)
+        self.assertEqual(left(), set(gone), "peer del lets nobody in")
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(keys=False), clock=100).returncode, 0)
+        self.assertEqual(left(), {N2}, "apply: its stations and the group's server")
+
+        # an SSH key alone (a station that comes through the group's server, or no tunnel at all)
+        def uhkeys(*args):
+            env = dict(os.environ, UH_ROOT=str(self.root), UHU_LOCK=str(self.root / "tmp/uhupgrade.lock"))
+            env["PATH"] = f"{self.bin}{os.pathsep}{env['PATH']}"
+            done = subprocess.run([*os.environ.get("UHWG_SH", "sh").split(), str(UHKEYS), *args], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+        uhkeys("add", f"ssh-ed25519 AAAAone uh-{N1}")
+        words()
+        uhkeys("add", f"ssh-ed25519 AAAAtwo uh-{N2}")
+        self.assertEqual(left(), {N1, N3, HN}, "uhkeys add: the one whose key came")
+        words()
+        (self.root / "etc/uhyliant/station_keys").write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAthree uh-{N3}\n")
+        uhkeys("apply")
+        self.assertEqual(left(), {N1, N2, HN}, "uhkeys apply")
+        uhkeys("remove", f"uh-{N1}")
+        self.assertEqual(left(), {N1, N2, HN}, "a removal lets nobody in")
 
     def test_lost_forgets_stations_and_pass(self):
         self.run_uhwg("set", stdin=self.config())

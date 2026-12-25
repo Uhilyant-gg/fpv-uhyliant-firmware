@@ -307,6 +307,16 @@ restart_ok() {
 	! fc_can && [ "$SAID" != 0 ]
 }
 
+let_back() {
+	# $1 = the agent's folder, then the names (10 hex digits) of the stations a script has just let in: a «gone=<name>»
+	# the agent has not read yet is from before that, so it goes. The files' times are not asked: the clock may be set back.
+	local dir n
+	dir=$1
+	shift
+	for n in "$@"; do rm -f "$dir/gone-$n"; done
+	return 0
+}
+
 updating() {
 	# a firmware update runs (sysupgrade, or uhupgrade with its lock): it restarts the camera itself
 	local upg
