@@ -1339,10 +1339,10 @@ class UhwgTest(unittest.TestCase):
 
     def test_nobody_is_taken_away_while_a_new_firmware_is_on_trial(self):
         """The camera goes on naming what it holds, does it after the trial by itself, and only then says that it is done."""
-        for closed in (False, True):
-            with self.subTest("the door is closed" if closed else "the door is open"):
+        for closed, code in ((False, 5), (True, 5), (False, 1), (False, 127)):
+            with self.subTest("the door is closed" if closed else "the door is open", code=code):
                 self.setUp()
-                self.upgrade(5)
+                self.upgrade(code)
                 keys = self.root / "etc/uhyliant/station_keys"
                 held = f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n"
                 keys.write_text(held)

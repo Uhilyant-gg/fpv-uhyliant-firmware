@@ -13,7 +13,9 @@
 #                                      out of the camera's group: dropbear does not say whose session is whose, so
 #                                      every one goes; the listener stays and the others log in again)
 #   uhkeys list                        what may log in now
-#   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
+#   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys. When a key is no
+#                                      longer in the list: exit 0 = done, 6 = done here, but a new firmware is on trial,
+#                                      ask again after it, 1 = could not, it may still log in
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
 # log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, and the last
 # key that may log in is never removed. Exit 5: a firmware update runs (as in uhwg, may_write), again after it. Exit 6 (remove,
@@ -22,6 +24,7 @@
 R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
 AUTH=$R/etc/dropbear/authorized_keys
+DROPPED=$R/etc/uhyliant/keys.dropped # keys that `apply` took out and has not finished with
 UPGRADE=${UH_UPGRADE:-$R/usr/bin/uhupgrade}
 LINE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) '
 
@@ -33,13 +36,17 @@ failed() {
 
 lines() { [ -z "$1" ] || printf '%s\n' "$1"; }
 
+may_log_in() {
+	{
+		[ -f "$STATION" ] && grep -E "$LINE" "$STATION"
+		for f in "$R"/usr/share/uhyliant/keys/*.pub; do [ -f "$f" ] && grep -E "$LINE" "$f"; done
+	} | awk '!seen[$2]++'
+}
+
 apply() {
 	mkdir -p "$R/etc/dropbear"
 	chmod 700 "$R/etc/dropbear"
-	new=$({
-		[ -f "$STATION" ] && grep -E "$LINE" "$STATION"
-		for f in "$R"/usr/share/uhyliant/keys/*.pub; do [ -f "$f" ] && grep -E "$LINE" "$f"; done
-	} | awk '!seen[$2]++')
+	new=$(may_log_in)
 	[ -z "$new" ] && [ ! -e "$AUTH" ] && return 0 # nobody yet: no empty file either
 	if [ -z "$new" ] && [ -s "$AUTH" ] && [ "$1" != empty ]; then
 		logger -t uhkeys "no station keys left in the list: the keys that work now stay"
@@ -49,11 +56,41 @@ apply() {
 	lines "$new" | keep "$AUTH" 600 || failed authorized_keys
 }
 
+apply_list() {
+	new=$(may_log_in)
+	gone=
+	# (an empty list replaces nothing, see apply)
+	[ -z "$new" ] || gone=$(cat "$AUTH" "$DROPPED" 2>/dev/null | NEW=$new awk '
+		BEGIN { n = split(ENVIRON["NEW"], line, "\n"); for (i = 1; i <= n; i++) { split(line[i], f, " "); stays[f[2]] = 1 } }
+		/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|-) / && !($2 in stays) && !seen[$2]++ { print "-", $2 }')
+	if [ -z "$gone" ] || [ ! -x "$UPGRADE" ]; then
+		[ -z "$new" ] || rm -f "$DROPPED"
+		apply
+		return
+	fi
+	# remembered first: asked again, also after a power cut, it goes on where it was
+	[ "$gone" = "$(cat "$DROPPED" 2>/dev/null)" ] || lines "$gone" | keep "$DROPPED" 600 || { failed keys.dropped; return 1; }
+	apply || return 1
+	packed_try
+	case $PACKED in
+	0) return 0 ;;
+	5) echo "done here; a new firmware is on trial, again after it" >&2 && return 6 ;;
+	esac
+	echo "the packed settings stay" >&2
+	return 1
+}
+
+packed_try() {
+	PACKED=0
+	"$UPGRADE" forget >/dev/null 2>&1 || PACKED=$?
+	[ $PACKED != 0 ] || rm -f "$DROPPED"
+}
+
 # The settings packed with the first copy of the firmware go first (uhupgrade, forget): when they cannot now, nothing is removed.
 packed_first() {
 	PACKED=0
 	[ -x "$UPGRADE" ] || return 0
-	"$UPGRADE" forget >/dev/null 2>&1 || PACKED=$?
+	packed_try
 	[ $PACKED = 5 ] || return 0
 	echo "busy: a new firmware is on trial, again after it" >&2
 	exit 6
@@ -134,6 +171,6 @@ hangup)
 	logger -t uhkeys "the open sessions closed"
 	;;
 list) cat "$AUTH" 2>/dev/null ;;
-apply) apply ;;
+apply) apply_list ;;
 *) echo "usage: uhkeys add|remove|named|hangup|list|apply" >&2; exit 1 ;;
 esac

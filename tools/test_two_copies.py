@@ -801,6 +801,53 @@ class TwoCopies(unittest.TestCase):
                     self.assertFalse(self.packed(camera))
                     self.assertNotIn("uh-1111111111", camera.settings()["etc/dropbear/authorized_keys"])
 
+    def test_a_list_with_a_key_less(self):
+        """`uhkeys apply`, as a station writes the list: during the first trial, after it, with nothing dropped, in an update."""
+        fewer = "ssh-ed25519 AAAAstay uh-2222222222\n"
+        auth = "etc/dropbear/authorized_keys"
+
+        def camera_on_trial():
+            camera = self.camera(self.asked)
+            for name in (KEYS, auth):
+                path = camera.settings_live / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(self.TWO_KEYS)
+            camera.store()
+            camera.tool("install", self.packages["2.1.49"])
+            self.assertEqual((camera.power_on(), camera.image.version), ("up", "2.1.49"))
+            return camera
+
+        for good in (False, True):
+            with self.subTest("the new image is good" if good else "the old image comes back"):
+                camera = camera_on_trial()
+                self.assertEqual(self.keys_tool(camera, "apply"), 0, "nothing dropped")
+                (camera.settings_live / KEYS).write_text(fewer)
+                self.assertEqual(self.keys_tool(camera, "apply"), 6)
+                self.assertEqual((camera.settings()[KEYS], camera.settings()[auth]), (fewer, fewer), "done here")
+                self.assertTrue(self.packed(camera))
+                camera.station = good
+                self.assertEqual(camera.run_up(6)[-1], "up:2.1.49" if good else "up:2.1.48")
+                if good:
+                    self.assertEqual(self.keys_tool(camera, "apply"), 0)
+                    self.assertFalse(self.packed(camera))
+        with self.subTest("after a confirmed change"):
+            camera = camera_on_trial()
+            camera.watch()
+            self.assertEqual(self.keys_tool(camera, "apply"), 0)
+            self.assertTrue(self.packed(camera), "nothing dropped: the way back keeps its settings")
+            (camera.settings_live / KEYS).write_text(fewer)
+            lock = camera.root / "tmp/uhupgrade.lock"
+            lock.mkdir()
+            (lock / "pid").write_text(str(os.getpid()))
+            camera.env["UHU_LOCK"] = str(lock)
+            self.assertEqual(self.keys_tool(camera, "apply"), 5)
+            self.assertEqual(camera.settings()[auth], self.TWO_KEYS, "an update runs: nothing changed")
+            self.assertTrue(self.packed(camera))
+            shutil.rmtree(lock)
+            self.assertEqual(self.keys_tool(camera, "apply"), 0)
+            self.assertEqual(camera.settings()[auth], fewer)
+            self.assertFalse(self.packed(camera))
+
     def test_nothing_changes_the_settings_after_they_were_packed(self):
         """The settings part stops before it is packed. Whatever refuses after that gives it back."""
         camera = self.camera(self.asked)

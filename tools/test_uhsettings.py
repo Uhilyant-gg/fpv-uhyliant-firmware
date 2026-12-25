@@ -273,6 +273,47 @@ class Keys(Base):
                 self.assertEqual(self.keys("remove", "station-1").returncode, answer)
                 self.assertEqual(self.read(self.AUTH).splitlines(), left, "on trial nothing is removed")
 
+    def test_apply_with_a_key_that_is_no_longer_in_the_list(self):
+        self.keys("add", KEY1)
+        self.keys("add", KEY2)
+        (self.root / "usr/bin").mkdir(parents=True)
+        path = self.root / "usr/bin/uhupgrade"
+        asked = self.root / "asked"
+
+        def upgrade(code):
+            path.write_text(f'#!/bin/sh\necho "$*" >>"{asked}"\nexit {code}\n')
+            path.chmod(0o755)
+
+        upgrade(5)
+        self.assertEqual(self.keys("apply").returncode, 0, "nothing dropped: as ever")
+        self.assertEqual(self.keys("add", KEY1).returncode, 0)
+        self.assertFalse(asked.exists())
+        (self.root / self.STATION).write_text(KEY2 + "\n")
+        for code, answer in ((5, 6), (5, 6), (1, 1), (0, 0)):
+            upgrade(code)
+            self.assertEqual(self.keys("apply").returncode, answer, "asked again until it is done")
+            self.assertEqual(self.read(self.AUTH).splitlines(), [KEY2], "done here")
+            self.assertEqual(self.read(self.STATION).splitlines(), [KEY2])
+        asked.unlink()
+        self.assertEqual(self.keys("apply").returncode, 0)
+        self.assertFalse(asked.exists(), "and then nothing is left to do")
+        # written back meanwhile: nothing is dropped any more
+        (self.root / self.STATION).write_text(KEY1 + "\n" + KEY2 + "\n")
+        self.keys("apply")
+        (self.root / self.STATION).write_text(KEY2 + "\n")
+        upgrade(5)
+        self.assertEqual(self.keys("apply").returncode, 6)
+        (self.root / self.STATION).write_text(KEY1 + "\n" + KEY2 + "\n")
+        self.assertEqual(self.keys("apply").returncode, 0)
+        # not saved: it may still log in
+        (self.root / self.STATION).write_text(KEY2 + "\n")
+        blocked = self.root / (self.AUTH + ".new")
+        blocked.mkdir()
+        upgrade(0)
+        self.assertEqual(self.keys("apply").returncode, 1)
+        blocked.rmdir()
+        self.assertEqual(self.keys("apply").returncode, 0)
+
     def test_nothing_changes_while_a_firmware_update_runs(self):
         """It packs the settings and writes them elsewhere: a change made meanwhile would be gone, though «saved»."""
         self.keys("add", KEY1)

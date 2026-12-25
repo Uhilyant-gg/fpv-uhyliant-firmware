@@ -1264,7 +1264,7 @@ take_away() {
 	# now, the camera goes on naming what it holds, and the cloud's next answer (GONE_S) brings it here again.
 	if [ -x "$UPGRADE" ]; then
 		"$UPGRADE" forget >/dev/null 2>&1
-		[ $? != 5 ] || { logger -t uhwg "a new firmware is on trial: nobody is taken away until it is over"; return 1; }
+		[ $? = 0 ] || { logger -t uhwg "a new firmware is on trial, or the flash does not take it: nobody is taken away now"; return 1; }
 	fi
 	trap '' HUP # this very command may run in a session that is closed below: it finishes
 	if [ "$left" != "$(peers)" ]; then
