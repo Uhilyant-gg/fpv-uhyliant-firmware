@@ -62,6 +62,7 @@ class Base(unittest.TestCase):
             UHG_UPTIME=str(self.root / "uptime"),
             UHG_PIDS=str(self.root / "pids"),
             UHG_STATE=str(self.root / "guard.state"),
+            UHG_FLYING=str(self.root / "etc/flying"),
             UHG_KILL=str(self.root / "bin" / "kill"),
             UHPL_DIR=str(self.root / "etc"),
             UHPL_TAPE=str(self.root / "uhtape"),
@@ -222,6 +223,63 @@ class GuardTest(Base):
         self.run_sh(BIN / "uhplanned", "guard", "no station for 903 s")
         self.run_sh(BIN / "uhplanned", "system", "reboot command")  # rcK → S03 stop after uhguard's reboot
         self.assertIn("by=guard", (self.root / "etc/planned").read_text())
+
+
+class FlightTest(Base):
+    """No station for 900 s, and its last note says «not armed» (written before the take-off, or by another station): the
+    flight controller's own word, from the agent, keeps the camera from restarting in the air."""
+
+    def controller(self, armed, at, fly=0):
+        (self.root / "uhagent.armed").write_text(f"armed={armed}\nat={at}\nfly={fly}\n")
+
+    def rebooted(self, now, seen=1000):
+        self.station(seen=seen, now=now)
+        self.run_sh(BIN / "uhguard", "tick")
+        return "reboot " in self.calls()
+
+    def test_armed_now_or_a_pilot_at_the_controls(self):
+        for armed, fly in ((1, 0), ("u", 1)):
+            self.controller(armed, 1999, fly)
+            self.assertFalse(self.rebooted(2000), (armed, fly))
+
+    def test_the_last_word_armed_holds_when_the_link_is_lost(self):
+        """The agent reads the controller only while a station asks: seconds after the loss it says «u», or is dead."""
+        self.controller(1, 1009)
+        self.assertFalse(self.rebooted(1010))
+        self.controller("u", 2499)
+        self.assertFalse(self.rebooted(2500), "the agent lives and does not know any more")
+        (self.root / "uhagent.armed").unlink()
+        self.assertFalse(self.rebooted(9000), "the agent is dead")
+        self.controller(0, 9009)
+        self.assertTrue(self.rebooted(9010), "the controller says «disarmed»")
+
+    def test_a_station_that_is_back_and_says_not_armed_ends_it(self):
+        self.controller(1, 1009)
+        self.assertFalse(self.rebooted(1010))
+        self.assertFalse(self.rebooted(3000, seen=2990), "it is here")
+        self.assertTrue(self.rebooted(3900, seen=2990))
+
+    def test_on_the_ground_or_without_a_controller_the_camera_restarts(self):
+        for name, word in (("disarmed", (0, 1999)), ("stale, never armed", (0, 1000)), ("no controller", ("u", 1999)), ("no agent", None)):
+            with self.subTest(name):
+                (self.root / "uhagent.armed").unlink(missing_ok=True)
+                if word:
+                    self.controller(*word)
+                self.assertTrue(self.rebooted(2000))
+
+    def test_a_restart_in_the_air_is_not_followed_by_another(self):
+        (self.root / "etc/flying").write_text("")
+        self.assertFalse(self.rebooted(2000))
+
+    def test_landed_and_closed_before_the_station_wrote_it(self):
+        """The station's last note is «armed», the controller's «disarmed» came after it."""
+        self.station(seen=1000, now=1010, armed=1)
+        self.controller(0, 1009)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.controller("u", 2499)
+        self.station(seen=1000, now=2500, armed=1)
+        self.run_sh(BIN / "uhguard", "tick")
+        self.assertNotIn("reboot ", self.calls(), "uhguard itself acts only on a station's «not armed»")
 
 
 class ReasonTest(Base):

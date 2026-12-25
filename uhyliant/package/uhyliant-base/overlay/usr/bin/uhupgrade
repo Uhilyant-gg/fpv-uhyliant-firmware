@@ -42,9 +42,7 @@ ROM=${UHU_ROM:-$ROOT/rom}
 WORK=$TMP/uhu
 STATE=$TMP/uhupgrade.state
 LOCK=$TMP/uhupgrade.lock
-HELD=$TMP/uhupgrade.armed
 NOTE=$TMP/uh_station
-FC_NOTE=$TMP/uhagent.armed         # the flight controller's own word, from the agent (uh.sh, fc_word)
 FLYING=$ETC/uhyliant/flying        # uhwg's mark: armed, and nobody has said «disarmed» since (also before this start)
 WAITS=$TMP/uhupgrade.waits
 SELF=$0
@@ -116,35 +114,10 @@ version() { sed -n 's/^UHYLIANT_VERSION=//p' "$OS_RELEASE" 2>/dev/null | tr -cd 
 
 # ---------------------------------------------------------------- armed?
 
-# The stations' notes, read by uh.sh. A fresh «armed=1» of any station wins; then a fresh «0» of one that reads the flight
-# controller; without both the last word stays true: a drone that was armed when its station fell silent, or lost sight of
-# the flight controller, is still in the air (HELD). UNSURE=1: a station says now that it does not know, and none knows better.
-# The flight controller's own word (the agent reads it) counts without any station: a drone flown by its own radio. Its
-# «armed» stands beside a station's; HELD keeps when it was said last, and only a later «0» ends it. Its «not armed» ends
-# what an old note still says. An agent that does not say (up to 2.1.53), a controller that cannot be asked: the notes alone.
-# FLY=1: «armed» cannot be asked on this drone and a pilot holds the controls. FLYING: a camera that restarted in the air.
-armed() {
-	a_now=$(uptime_s) UNSURE= a_ground=
-	fc_word "$FC_NOTE" "$a_now"
-	armed_now "$NOTE" "$a_now"
-	armed_last "$NOTE" "$a_now"
-	[ "$ARMED$GROUND$FC" != u0u ] || UNSURE=1
-	a_said=$(cat "$HELD" 2>/dev/null)
-	is_num "$a_said" || a_said=-1
-	if [ "$FC" = 1 ]; then
-		echo "$a_now" >"$HELD"
-	elif [ "$ARMED" = 1 ]; then
-		[ -f "$HELD" ] || : >"$HELD"
-	elif [ "$FC" = 0 ] || { [ $GROUND = 1 ] && [ "$NOTE_0" -ge "$a_said" ]; }; then
-		a_ground=1
-		rm -f "$HELD"
-	elif [ "$LAST" = 1 ]; then
-		[ -f "$HELD" ] || : >"$HELD"
-	elif [ "$LAST" = 0 ] && [ "$NOTE_0" -ge "$a_said" ]; then
-		rm -f "$HELD"
-	fi
-	[ -f "$HELD" ] || [ "$FLY" = 1 ] || { [ -z "$a_ground" ] && [ -e "$FLYING" ]; }
-}
+# uh.sh, in_flight: the stations' notes, the flight controller's own word (the agent reads it; it counts without any
+# station: a drone flown by its own radio), a pilot at the controls, the mark of a camera that restarted in the air.
+# UNSURE=1: a station says now that it does not know, and none knows better.
+armed() { in_flight "$NOTE" "$(uptime_s)" "$FLYING"; }
 
 hold_while_armed() {
 	while armed; do $SLEEP 2; done

@@ -5,7 +5,8 @@
 #  - Wi-Fi off while armed, unless the station or the default route comes through it;
 #  - only when the last note said "not armed": no station for 90 s -> DHCP asked again, 900 s -> reboot (2026-12-11:
 #    15 min; 3 min since 2026-12-10 was too short while a camera far away finds the PC again through the rendezvous). Never while the drone was last seen armed («u» = unknown counts as
-#    armed) and never while a firmware update runs. The station notes every 20 s, so only a station that is gone
+#    armed), never in flight by the flight controller's own word, however long ago it said «armed» (uh.sh, in_flight; asked
+#    at every look, so the word is remembered before the link is lost), and never while a firmware update runs. The station notes every 20 s, so only a station that is gone
 #    (closed, or no link at all for 15 min on the ground) counts; a short loss in flight is armed = never.
 #  - the station is there also while its agent gets signed status requests: uhagent notes the last one in
 #    /tmp/uhagent.heard (at=<uptime>, at most every few seconds). The note over SSH can fail while the agent's UDP
@@ -24,6 +25,7 @@ AGENT=${UHG_AGENT:-/tmp/uhagent.heard}
 UPTIME=${UHG_UPTIME:-/proc/uptime}
 PIDS=${UHG_PIDS:-/var/run}
 STATE=${UHG_STATE:-/tmp/uhguard.state}
+FLYING=${UHG_FLYING:-/etc/uhyliant/flying} # uhwg's mark
 KEEPER=${UHG_KEEPER:-/usr/bin/uhkeep}
 KILL=${UHG_KILL:-kill} # tests: a stand-in (kill is a shell builtin)
 RENEW_S=90
@@ -44,7 +46,8 @@ tick() {
 	[ -f "$STATE" ] && . "$STATE" 2>/dev/null
 	now=$(cut -d. -f1 "$UPTIME")
 	[ -n "$now" ] || return 0
-	armed_last "$NOTE" "$now"
+	flight=0
+	in_flight "$NOTE" "$now" "$FLYING" && flight=1
 	[ "$LAST" != - ] || return 0
 	seen=$NOTE_AT armed=$LAST
 	heard=$(sed -n 's/^at=\([0-9]*\).*/\1/p' "$AGENT" 2>/dev/null | head -n 1)
@@ -64,7 +67,7 @@ tick() {
 			ifconfig wlan0 up && wifi_off=0 && logger -t uhguard "wifi on: disarmed"
 		fi
 	fi
-	if [ "$armed" = 0 ]; then
+	if [ "$armed" = 0 ] && [ $flight = 0 ]; then
 		if [ $age -lt $RENEW_S ]; then
 			net_done=0
 		elif [ $age -ge $REBOOT_S ] && updating; then

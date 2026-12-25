@@ -118,6 +118,8 @@ restart_camera() {
 	[ "$now" -lt $PLAN_AGAIN_S ] && [ -e "$PLANNED" ] && return 1
 	armed_now "$RUN/uh_station" "$now"
 	[ "$ARMED" = 0 ] || return 1
+	# … and the flight controller's own word: that note may be a minute old, written before the take-off
+	in_flight "$RUN/uh_station" "$now" "$DIR/flying" && return 1
 	# noted first: when that cannot be saved there is no restart, else it could go on for ever
 	mkdir -p "$DIR"
 	echo "no video for $1 s" | keep "$PLANNED" || return 1

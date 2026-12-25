@@ -69,6 +69,11 @@ armed_last() {
 	# $1, $2 as above → LAST: the last word, however old: «1» until somebody said «0» later (notes within a minute of
 	# each other are from the same time, and the more careful one counts), - = no note at all
 	notes_look "$1" "$2"
+	last_word
+}
+
+last_word() {
+	# LAST from the notes read just now
 	LAST=-
 	[ $NOTE_0 -ge 0 ] && LAST=0
 	[ $NOTE_U -ge 0 ] && [ $NOTE_U -ge $((NOTE_0 - NOTE_FRESH_S)) ] && LAST=u
@@ -94,6 +99,60 @@ fc_word() {
 	case "$word" in 1 | 0) FC=$word ;; esac
 	case "$fly" in 1 | 0) FLY=$fly ;; esac
 	return 0
+}
+
+# --- in flight? ------------------------------------------------------------------------------------------------------
+# The one rule for whatever restarts the camera by itself (uhguard, uhnetwatch, uhwbwatch, uhupgrade).
+# The agent reads the controller only while a station asks for its data, so seconds after the link is lost in the air its
+# word is «u»; it may also die. So the last clear word is remembered in uh.armed beside the notes: «1 <uptime>» or
+# «0 <uptime>» (the controller's), «1 -1» (a station's «armed»). «Armed» stands until the controller itself, or a station
+# that reads it, says «not armed» later: no time limit, because no time says that a drone has landed. It is in RAM: a
+# camera switched off and on starts without it. Never said «armed» = the camera heals itself as ever.
+
+fc_seen() {
+	# $1 = the notes' folder (/tmp), $2 = now → FC and FLY as fc_word; a clear word is remembered. Starts no process:
+	# the watchers ask at every look, because the word is there only until the link is lost.
+	fc_word "$1/uhagent.armed" "$2"
+	case "$FC" in 1 | 0) echo "$FC $2" >"$1/uh.armed" ;; esac
+	return 0
+}
+
+in_flight() {
+	# $1 = /tmp/uh_station, $2 = now, $3 = uhwg's mark (armed, and nobody has said «disarmed» since, also before this
+	# start) → 0 = in flight, or may be. Also what armed_now, last_word and fc_seen give, and UNSURE=1: a station says now
+	# that it does not know, and none knows better.
+	local held word at
+	held=${1%/*}/uh.armed word='' at=-1
+	armed_now "$1" "$2"
+	last_word
+	fc_seen "${1%/*}" "$2"
+	UNSURE=''
+	[ "$ARMED$GROUND$FC" != u0u ] || UNSURE=1
+	[ "$FC" != 1 ] || return 0
+	if [ -f "$held" ]; then
+		at=''
+		read -r word at <"$held"
+		[ -n "$at" ] || return 0 # another watcher writes it this very moment
+		is_num "$at" || at=-1
+	fi
+	if [ "$ARMED" = 1 ]; then
+		# said before the controller's «not armed»: true while it is fresh, but not remembered
+		[ "$word" = 1 ] || { [ "$word" = 0 ] && [ "$NOTE_1" -le "$at" ]; } || echo "1 -1" >"$held"
+		return 0
+	fi
+	[ "$FLY" != 1 ] || return 0
+	[ "$FC" != 0 ] || return 1
+	if [ $GROUND = 1 ] && { [ "$word" != 1 ] || [ "$NOTE_0" -ge "$at" ]; }; then
+		[ "$word" != 1 ] || rm -f "$held"
+		return 1
+	fi
+	if [ "$LAST" = 1 ] && [ "$word" != 1 ]; then
+		[ "$word" = 0 ] && [ "$NOTE_1" -le "$at" ] || { echo "1 -1" >"$held"; word=1; }
+	elif [ "$LAST" = 0 ] && [ "$word" = 1 ] && [ "$NOTE_0" -ge "$at" ]; then
+		rm -f "$held"
+		word=''
+	fi
+	[ "$word" = 1 ] || [ -e "$3" ]
 }
 
 updating() {

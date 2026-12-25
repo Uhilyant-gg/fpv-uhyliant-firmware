@@ -16,6 +16,10 @@
 # station's note says armed or «unknown» now (uh.sh, the notes). When the notes stopped with the network: no restart
 # while the last word was «armed» (the agent's failsafe stays in charge; the link is still bounced once: nobody reaches
 # the camera any more, and it may bring it back), and after a last «unknown» only UNKNOWN_S later.
+# The flight controller's own word counts the same way (uh.sh, in_flight): it is remembered at every look, because it is
+# there only until the network dies. Armed by it, however long ago = no restart until it, or a station, says «not armed».
+# The bounce stays in flight: after BOUNCE_S without a single frame there is nothing left to cut, the agent and its
+# failsafe do not need the link, and it is the one repair that does not take the camera down.
 #
 #   uhnetwatch          watch (S41uhnetwatch)
 #   uhnetwatch tick     one look (tests)
@@ -37,6 +41,7 @@ WAIT_RESET_S=20
 
 STATE=$RUN/uhnetwatch.state
 STATION=$RUN/uh_station
+FLYING=$DIR/flying # uhwg's mark
 COUNT=$DIR/netwatch.count
 DIED=$DIR/netwatch.last
 
@@ -85,7 +90,9 @@ tick() {
 	dead=$(num "$dead") bounced=$(num "$bounced") fine=$(num "$fine") settle=$(num "$settle")
 	now_rx=$(num "$(cat "$SYS/$IF/statistics/rx_packets" 2>/dev/null)")
 	carrier=$(cat "$SYS/$IF/carrier" 2>/dev/null)
-	if [ "$(uptime_s)" -lt "$GRACE_S" ] || updating; then
+	now=$(uptime_s)
+	fc_seen "$RUN" "$now"
+	if [ "$now" -lt "$GRACE_S" ] || updating; then
 		dead=0 bounced=0 settle=0
 	elif [ "$carrier" != 1 ] && [ $settle -gt 0 ]; then
 		# Our own bounce takes the link down for a few seconds: still dead, not «cable out».
@@ -119,10 +126,11 @@ tick() {
 	else
 		fine=0
 	fi
-	hold=
+	hold= flight=
 	if [ $dead -ge $BOUNCE_S ]; then
-		armed_now "$STATION" "$(uptime_s)"
-		case "$ARMED" in 1 | u) hold=1 ;; esac
+		in_flight "$STATION" "$now" "$FLYING" && flight=1
+		# somebody talks to the camera or to the controller through it now (a pilot's «fly» stays after his link is gone)
+		case "$ARMED$FC" in 1* | u* | *1) hold=1 ;; esac
 	fi
 	if [ $dead -ge $BOUNCE_S ] && [ $bounced = 0 ] && [ -z "$hold" ]; then
 		bounced=1 settle=$SETTLE_S
@@ -138,11 +146,10 @@ tick() {
 	limit=$((LIMIT_S << shift_by))
 	printf 'dead=%s\nrx=%s\nbounced=%s\nfine=%s\nsettle=%s\n' "$dead" "$now_rx" "$bounced" "$fine" "$settle" >"$STATE"
 	if [ $dead -ge $limit ]; then
-		armed_last "$STATION" "$(uptime_s)"
-		[ "$LAST" = 1 ] && hold=1
+		[ -n "$flight" ] && hold=1
 		[ "$LAST" = u ] && [ $dead -lt $UNKNOWN_S ] && hold=1
 		if [ -n "$hold" ]; then
-			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone is or may be armed: no restart"
+			[ $((dead % 60)) -lt $STEP ] && say "network dead ${dead} s, but the drone is or may be in flight: no restart"
 			return 0
 		fi
 		rm -f "$STATE"

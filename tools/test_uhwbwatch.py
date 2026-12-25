@@ -275,6 +275,13 @@ class UhwbwatchTest(unittest.TestCase):
             self.sick(now, 5)
         self.assertEqual(self.planned(), [])
 
+    def test_never_when_the_controller_says_armed(self):
+        """The station's «not armed» is still fresh, the controller's own «armed» came after it."""
+        for now in range(1000, 1400, 5):
+            (self.root / "run/uhagent.armed").write_text(f"armed=1\nat={now}\nfly=0\n")
+            self.sick(now, 5)
+        self.assertEqual(self.planned(), [])
+
     def test_at_most_one_an_hour(self):
         self.sick(1000, 400)
         self.assertEqual(len(self.planned()), 2)

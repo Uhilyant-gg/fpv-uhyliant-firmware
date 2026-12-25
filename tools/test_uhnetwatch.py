@@ -259,6 +259,57 @@ class UhnetwatchTest(Base):
         self.ticks(1)
         self.assertTrue(self.restarted())
 
+    def controller(self, armed, at=999, fly=0):
+        (self.root / "run/uhagent.armed").write_text(f"armed={armed}\nat={at}\nfly={fly}\n")
+
+    def test_the_controllers_last_word_armed_no_restart(self):
+        """The network died in the air: the station's last note is from before the take-off, and the agent, asked by
+        nobody any more, says «u» or is dead. The link is bounced once, the camera never restarted."""
+        (self.root / "run/uh_station").write_text("at=900\narmed=0\nstation=x\n")
+        self.controller(1)
+        self.set_link(rx=101)
+        self.ticks(1)
+        for word in ("u", None):
+            self.controller(word) if word else (self.root / "run/uhagent.armed").unlink()
+            self.ticks(30)
+            self.assertFalse(self.restarted(), word)
+        self.assertEqual(self.calls().count("ip link set eth0 down"), 1, "the bounce may bring the link back")
+        self.controller(0)
+        self.ticks(1)
+        self.assertTrue(self.restarted(), "the controller says «disarmed»")
+
+    def test_the_last_word_armed_without_any_station_note(self):
+        self.controller(1)
+        self.ticks(1)
+        self.controller("u")
+        self.ticks(30)
+        self.assertFalse(self.restarted())
+        (self.root / "run/uh_station").write_text("at=1000\narmed=0\nstation=x\n")  # a station is back: landed
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
+    def test_a_pilot_at_the_controls_or_a_restart_in_the_air(self):
+        self.controller("u", fly=1)
+        self.ticks(30)
+        self.assertFalse(self.restarted())
+        self.assertIn("ip link set eth0 down", self.calls(), "it may bring the pilot back")
+        self.controller("u")
+        (self.root / "etc/flying").write_text("")
+        self.ticks(1)
+        self.assertFalse(self.restarted())
+        (self.root / "etc/flying").unlink()
+        self.ticks(1)
+        self.assertTrue(self.restarted())
+
+    def test_on_the_ground_or_without_a_controller_the_camera_heals(self):
+        for name, word in (("disarmed", (0, 999)), ("stale, never armed here", (1, 900)), ("no controller", ("u", 999))):
+            with self.subTest(name):
+                for old in (self.root / "calls", self.root / "etc/netwatch.count", self.root / "run/uh.armed"):
+                    old.unlink(missing_ok=True)
+                self.controller(*word)
+                self.ticks(24)
+                self.assertTrue(self.restarted())
+
     def test_no_petter_means_a_plain_reboot(self):
         (self.root / "watchdog_pid").unlink()
         self.ticks(24)
