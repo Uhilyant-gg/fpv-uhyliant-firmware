@@ -244,6 +244,7 @@ class UhwgTest(unittest.TestCase):
         env = dict(os.environ, UHWG_ROOT=str(self.root), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
         env.update(UH_ROOT=str(self.root), UHWG_BOOT=str(self.root / "boot_id"))
         env["UHWG_KEYS"] = f"{os.environ.get('UHWG_SH', 'sh')} {UHKEYS}"
+        env["UHU_LOCK"] = str(self.root / "tmp/uhupgrade.lock")
         env.update(env_extra or {})
         if clock is not None:
             (self.root / "clock").write_text(f"{clock}\n")
@@ -1597,6 +1598,94 @@ class UhwgTest(unittest.TestCase):
         # no SSH keys given: the keys stay as they are
         self.assertEqual(self.run_uhwg("apply", stdin=self.written(keys=False), clock=300).returncode, 0)
         self.assertEqual(self.now_kept()["station_keys"], before["station_keys"])
+
+    # --- a firmware update runs (uhupgrade's lock): what is written meanwhile may be gone after the restart ------------
+    def update_runs(self, runs=True, pid=None):
+        lock = self.root / "tmp/uhupgrade.lock"
+        shutil.rmtree(lock, True)
+        if runs:
+            lock.mkdir(parents=True)
+            (lock / "pid").write_text(f"{pid or os.getpid()}\n")
+
+    def test_every_change_of_a_station_waits_for_a_firmware_update(self):
+        before = self.before_apply()
+        other = self.config().replace("192.0.2.1", "192.0.2.99")
+        changes = (
+            (("set",), other),
+            (("restart",), ""),
+            (("peer", "add", ST2, "10.48.0.3/32"), ""),
+            (("peer", "del", ST1), ""),
+            (("peer", "set"), ""),
+            (("token", "set"), "p" * 40),
+            (("token", "clear"), ""),
+            (("apply",), self.written()),
+        )
+        self.update_runs()
+        for args, stdin in changes:
+            done = self.run_uhwg(*args, stdin=stdin, clock=100)
+            self.assertEqual(done.returncode, 5, args)
+            self.assertIn("busy", done.stderr)
+        self.assertEqual(self.now_kept(), before)
+        self.assertEqual(self.run_uhwg("token", "hash").stdout.strip(), "none")
+        self.assertTrue((self.root / "sys/class/net/wg0").exists(), "the link the update may come over stays")
+        self.assertIn("pending=no", self.run_uhwg("status", clock=100).stdout)
+        self.assertEqual([p.name for p in (self.root / "var/run").glob("uhwg.apply*")], [], "no keys are left lying about")
+        # armed goes first: the station then says «after landing», which is true
+        self.note(1, 100)
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=100).returncode, 3)
+        self.note(0, 100)
+        # the lock of an update that has died counts for nothing
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        self.update_runs(pid=gone.pid)
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=100).returncode, 0)
+        self.assertNotEqual(self.now_kept(), before)
+
+    def test_nobody_is_taken_away_while_a_firmware_update_runs(self):
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        text = f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\nssh-ed25519 AAAAold\n"
+        keys.write_text(text)
+        self.put("etc/uhyliant/box.bound", "")
+        self.meet.gone, self.meet.whole = {N1}, True
+        self.update_runs()
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertTrue(self.meet.looks[-1][1]["fly"], "what it holds is said, nobody is asked to go")
+        self.assertEqual((set(self.peers_now()), keys.read_text()), ({ST1, ST2}, text))
+        # over (refused, or this is after the restart): asked again within seconds, not in two minutes
+        self.update_runs(False)
+        self.fc(0, 111)
+        self.run_uhwg("watch-turn", clock=111)
+        self.assertEqual(set(self.peers_now()), {ST2})
+        self.assertEqual(keys.read_text(), f"ssh-ed25519 AAAAtwo uh-{N2}\n")
+
+    def test_an_update_that_began_while_the_cloud_was_answering(self):
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        text = f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\nssh-ed25519 AAAAold\n"
+        keys.write_text(text)
+        self.put("etc/uhyliant/box.bound", "")
+        self.meet.gone, self.meet.whole = {N1}, True
+        lock = self.root / "tmp/uhupgrade.lock"
+        (self.bin / "curl").write_text(
+            f'#!/bin/sh\n"{shutil.which("curl")}" "$@"\nr=$?\nmkdir -p "{lock}"\necho {os.getpid()} >"{lock}/pid"\nexit $r\n'
+        )
+        (self.bin / "curl").chmod(0o755)
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertNotIn("fly", self.meet.looks[-1][1])
+        self.assertEqual((set(self.peers_now()), keys.read_text()), ({ST1, ST2}, text))
+
+    def test_what_a_station_wrote_is_not_taken_back_while_a_firmware_update_runs(self):
+        before = self.before_apply()
+        self.assertEqual(self.run_uhwg("apply", stdin=self.written(), clock=100).returncode, 0)
+        self.update_runs()
+        self.run_uhwg("watch-turn", clock=230)
+        self.assertNotEqual(self.now_kept(), before)
+        self.update_runs(False)
+        self.run_uhwg("watch-turn", clock=231)
+        self.assertEqual(self.now_kept(), before)
 
     # --- the group's server and ONE member PC; what the camera says it holds ------------------------------------------
     def one_station(self, hub=True):

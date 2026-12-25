@@ -224,6 +224,96 @@ class TwoCopies(unittest.TestCase):
         camera.tool("install", self.packages["2.1.49"])
         self.assertIn("done=reboot", camera.said)
 
+    def grounds(self, camera, notes=(), fc=None, mark=False, now=10):
+        """What the camera can know of the flight: the stations' notes, the agent's note of the controller, uhwg's mark."""
+        for old in (camera.root / "tmp").glob("uh_station*"):
+            old.unlink()
+        for note in notes:
+            self.note(camera, *note)
+        word = camera.root / "tmp/uhagent.armed"
+        word.unlink(missing_ok=True)
+        if fc:
+            word.write_text("".join(f"{k}={v}\n" for k, v in fc.items()))
+        flying = camera.settings_live / "etc/uhyliant/flying"
+        flying.unlink(missing_ok=True)
+        if mark:
+            flying.write_text("")
+        (camera.root / "proc/uptime").write_text(f"{now}.00 1\n")
+
+    def test_the_flight_controller_s_own_word(self):
+        """The agent reads «armed» from the controller: it counts without any station (a drone flown by its own radio)."""
+        package = self.packages["2.1.49"]
+        a = "uh_station.0123456789abcdef"
+        yes, no, unknown = ({"armed": word, "at": 9, "fly": 0} for word in "10u")
+        for name, armed, how in (
+            ("no station, armed", True, dict(fc=yes)),
+            ("no station, not armed", False, dict(fc=no)),
+            ("an old note of a station that is gone", False, dict(notes=[(a, "1", 5)], fc=dict(no, at=899), now=900)),
+            ("a station that cannot tell", False, dict(notes=[(a, "u", 5)], fc=no)),
+            ("a station says «not armed»", True, dict(notes=[(a, "0", 5)], fc=yes)),
+            ("a station says «armed»", True, dict(notes=[(a, "1", 5)], fc=no)),
+            ("cannot be asked, a pilot holds the controls", True, dict(fc=dict(unknown, fly=1))),
+            ("cannot be asked, nobody does", False, dict(fc=unknown)),
+            ("a word from long ago says nothing", False, dict(fc=yes, now=900)),
+            ("restarted in the air, nobody has said a word yet", True, dict(mark=True)),
+            ("… a station that cannot tell", True, dict(mark=True, notes=[(a, "u", 5)])),
+            ("… the controller says «not armed»", False, dict(mark=True, fc=no)),
+            ("… a station says «not armed»", False, dict(mark=True, notes=[(a, "0", 5)])),
+        ):
+            with self.subTest(name):
+                camera = self.camera(self.two)
+                self.grounds(camera, **how)
+                if armed:
+                    self.refused(camera, "armed", "install", package)
+                    self.refused(camera, "armed", "leave")
+                else:
+                    camera.tool("install", package)
+                    self.assertIn("done=reboot", camera.said)
+
+    def test_the_controller_said_armed_and_then_nothing(self):
+        """The agent starts again in flight: a station's «not armed» from before the flight ends nothing."""
+        camera, package = self.camera(self.two), self.packages["2.1.49"]
+        a = "uh_station.0123456789abcdef"
+        self.grounds(camera, notes=[(a, "0", 15)], fc={"armed": 1, "at": 30}, now=30)
+        self.refused(camera, "armed", "install", package)
+        for now in (40, 900):
+            self.grounds(camera, notes=[(a, "0", 15)], now=now)
+            self.refused(camera, "armed", "install", package)
+        self.grounds(camera, notes=[(a, "0", 890)], now=900)
+        camera.tool("install", package)
+        self.assertIn("done=reboot", camera.said)
+
+    def test_a_trial_with_no_station_never_restarts_in_the_air(self):
+        """Nobody connected, the drone flown by its own radio: the limit of the trial waits for the landing."""
+        for name, how in (
+            ("the controller", dict(fc={"armed": 1, "at": 899, "fly": 0})),
+            ("a pilot at the controls", dict(fc={"armed": "u", "at": 899, "fly": 1})),
+            ("the mark", dict(mark=True)),
+        ):
+            with self.subTest(name):
+                camera = self.camera(self.pending)
+                self.grounds(camera, now=900, **how)
+                (camera.root / "tmp/uhagent.heard").unlink(missing_ok=True)
+                self.assertNotEqual(camera.tool("judge"), 0)
+                self.assertEqual((camera.events(), camera.operations()), ([], []))
+                self.grounds(camera, fc={"armed": 0, "at": 899, "fly": 0}, now=900)
+                camera.tool("judge")
+                self.assertEqual(camera.events(), ["reboot"], "on the ground the limit holds")
+
+    def test_the_lock_stands_until_the_camera_is_down(self):
+        """«leave» has packed the settings and said «restart»: who asks `updating` still hears yes."""
+        for command in (["install", self.packages["2.1.49"]], ["leave"]):
+            with self.subTest(command[0]):
+                camera = self.camera(self.two)
+                # here `reboot` is as on the camera: it only asks, and the camera goes down later
+                (camera.bin / "reboot").write_text('#!/bin/sh\necho reboot >>"$UHC/events"\n')
+                (camera.where / "on_sleep").write_text(
+                    '[ ! -f "$UHC/events" ] || ! kill -0 "$(cat "$UHU_ROOT/tmp/uhupgrade.lock/pid")" || : >"$UHC/held"\n'
+                )
+                camera.tool(*command)
+                self.assertEqual(camera.events(), ["reboot"])
+                self.assertTrue((camera.where / "held").exists(), camera.said)
+
     def test_packages_that_are_not_for_this_camera(self):
         def made(name, image, **how):
             return image.package(self.where / f"{name}.tgz", **how)
@@ -409,7 +499,7 @@ class Neighbours(unittest.TestCase):
     UH_SH = OVERLAY / "usr/share/uhyliant/uh.sh"
 
     def test_they_ask_whether_an_update_runs(self):
-        for name in ("uhguard", "uhnetwatch", "uhwbwatch", "uhkeep"):
+        for name in ("uhguard", "uhnetwatch", "uhwbwatch", "uhkeep", "uhwg"):
             text = (self.OVERLAY / "usr/bin" / name).read_text()
             self.assertIn("/usr/share/uhyliant/uh.sh", text, name)
             self.assertIn("updating", text, name)

@@ -59,6 +59,7 @@
 # (cloud.token) is no longer used for it: the commands stay for the stations that still set it.
 # `clear` («Втрачено», a lost drone) is a person's own decision and is never refused.
 # What is kept (wg.conf, wg.peers, the pass) is written whole or not at all: exit 4 = no room, the old one stays.
+# The same commands and `apply` answer 5 while a firmware update runs (may_write): the station tries again after it.
 #
 # Direct tunnels (plan «прямі тунелі», 2026-12-23, PR 2): every station is a first-class end, not only the hub.
 #  - Each station's own liveness, from the one look at the counters a second (ST): one whose heartbeat was flowing and
@@ -291,6 +292,16 @@ not_armed() {
 	return 0
 }
 
+may_write() {
+	# … and while a firmware update runs (uh.sh, updating). A change to two copies of the firmware and the way back pack
+	# the settings and write them again elsewhere: what is written in between is gone after the restart, though the
+	# station heard «written» (a key taken away would be back). 3 = armed, 5 = an update: the station tries again.
+	not_armed || return 3
+	updating || return 0
+	echo "busy: a firmware update runs, again after it" >&2
+	return 5
+}
+
 gone_ground() {
 	# «on the ground» for what the camera does by itself (taking a station away, taking back what a station wrote):
 	# never in a flight that was armed (the mark: a restart in flight and a lost pilot included), never while a pilot
@@ -304,6 +315,9 @@ gone_ground() {
 	armed_now "$NOTE" "$T"
 	[ "$ARMED" != 1 ] && [ "$ARMED" != u ]
 }
+
+# … and no firmware update runs (may_write). Asked only where something is about to be written: it starts a process.
+may_take() { gone_ground && ! updating; }
 
 maybe_armed() {
 	# some station says «armed» or «unknown» now: it talks to the camera, so its address and link stay as they are
@@ -374,7 +388,7 @@ peer_add() {
 	# $1 key, $2 ip/32, $3 meet id, $4 endpoint
 	peer_ok "$1" "$2" "${3:--}" "${4:--}" || { echo "bad peer" >&2; return 2; }
 	[ "$1" != "$(hub_key)" ] || { echo "that is the hub" >&2; return 2; }
-	not_armed || return 3
+	may_write || return
 	list=$(peers | awk -v k="$1" '$1 != k')
 	[ "$(echo "$list" | grep -c .)" -lt $MAX_PEERS ] || { echo "too many" >&2; return 2; }
 	{
@@ -385,7 +399,7 @@ peer_add() {
 }
 
 peer_del() {
-	not_armed || return 3
+	may_write || return
 	peers | awk -v k="$1" '$1 == k { f = 1 } END { exit !f }' || return 0
 	peers | awk -v k="$1" '$1 != k' | peers_write || return
 	logger -t uhwg "station removed: $1"
@@ -407,7 +421,7 @@ peer_set() {
 	# stdin: «peer=<key> <ip/32> <meet id>|- <endpoint>|-» lines; the whole list or nothing
 	list=$(sed -n 's/^peer=//p' | awk 'NF' | head -n $((MAX_PEERS + 1)))
 	peers_check "$list" "$(hub_key)" || return 2
-	not_armed || return 3
+	may_write || return
 	echo "$list" | awk 'NF { print $1, $2, ($3 == "" ? "-" : $3), ($4 == "" ? "-" : $4) }' | peers_write || return
 	logger -t uhwg "stations set: $(echo "$list" | grep -c .)"
 }
@@ -429,7 +443,7 @@ peers_up() { peers | while read -r k a m e; do peer_up "$k" "$a" "$m" "$e"; done
 token_set() {
 	t=$(head -n 1 | tr -d '\r\n')
 	echo "$t" | grep -qE '^[A-Za-z0-9_-]{32,128}$' || { echo "bad token" >&2; return 2; }
-	not_armed || return 3
+	may_write || return
 	mkdir -p "$R/etc/uhyliant"
 	printf '%s' "$t" | keep "$PASS" 600 || { no_room cloud.token; return 4; }
 	rm -f "$REMOVED_STATE" # asked with the new pass at the next turn
@@ -1063,6 +1077,8 @@ look_turn() {
 		fi
 	fi
 	[ $have = 1 ] && hasked=$now
+	# a firmware update runs: as in flight, what it holds is said and nobody is taken away; asked again soon after
+	[ $have = 1 ] && [ $fly = 0 ] && [ ! -e "$CLOSED" ] && updating && fly=1
 	echo "$now $ok $hasked $gone_ok 0" >"$LOOK"
 	look_ask $have $fly
 }
@@ -1189,12 +1205,12 @@ look_take() {
 	# by name. Before that a PC that is not updated yet (or whose named key no station has written here yet) logs in
 	# with a key that bears no name, and dropping it would shut that PC out for good. On the ground only.
 	WHOLE=$whole
-	if [ "$whole" = 1 ] && [ -e "$BOUND" ] && { [ -e "$CLOSED" ] || gone_ground; } && $UHKEYS named >/dev/null 2>&1; then
+	if [ "$whole" = 1 ] && [ -e "$BOUND" ] && { [ -e "$CLOSED" ] || may_take; } && $UHKEYS named >/dev/null 2>&1; then
 		$UHKEYS hangup >/dev/null 2>&1
 	fi
 	if [ -n "$gone" ]; then
-		# armed while the cloud was answering: nothing is done, asked again after landing
-		if [ -e "$CLOSED" ] || gone_ground; then
+		# armed, or an update began, while the cloud was answering: nothing is done, asked again afterwards
+		if [ -e "$CLOSED" ] || may_take; then
 			# shellcheck disable=SC2086
 			take_away $gone
 		fi
@@ -1379,7 +1395,7 @@ flying_turn() {
 
 # --- everything a station writes, at once, and back by itself -------------------------------------------------------
 apply() {
-	local inp by word keys list hub bykey changed rx0 was a
+	local inp by word keys list hub bykey changed rx0 was a n
 	mkdir -p "$R/etc/uhyliant" "$RUN"
 	chmod 700 "$R/etc/uhyliant"
 	inp=$RUN/uhwg.apply
@@ -1404,7 +1420,7 @@ apply() {
 			! echo "$keys" | grep -qvE '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+( [ -~]*)?$' &&
 			echo "$keys" | grep -qE " uh-$by( |\$)"; } || { rm -f "$inp.conf"; echo "bad ssh keys" >&2; return 2; }
 	fi
-	not_armed || { rm -f "$inp.conf"; return 3; }
+	may_write || { n=$?; rm -f "$inp.conf"; return $n; }
 	# what is there now, to come back to (an earlier `apply` still waiting: its «before» stays the one)
 	if [ ! -e "$PENDING" ]; then
 		rm -f "$PREV.conf" "$PREV.peers" "$PREV.keys"
@@ -1522,7 +1538,7 @@ pending_turn() {
 		return 0
 	fi
 	[ $((now - at)) -ge $APPLY_S ] || return 0
-	gone_ground || return 0 # in flight, or it cannot be told: not now
+	may_take || return 0 # in flight, or it cannot be told, or a firmware update runs: not now
 	apply_back "its station did not come"
 }
 
@@ -1822,7 +1838,7 @@ set)
 		echo "bad config" >&2
 		exit 2
 	fi
-	not_armed || { rm -f "$RUN/uhwg.set"; exit 3; }
+	may_write || { r=$?; rm -f "$RUN/uhwg.set"; exit $r; }
 	keep "$CONF" 600 <"$RUN/uhwg.set"
 	r=$?
 	rm -f "$RUN/uhwg.set"
@@ -1835,7 +1851,7 @@ down)
 	true
 	;;
 restart)
-	not_armed || exit 3
+	may_write || exit
 	if [ -x "$R/etc/init.d/S42uhwg" ]; then "$R/etc/init.d/S42uhwg" restart; else
 		ip link del dev "$DEV" 2>/dev/null
 		up
@@ -1889,7 +1905,7 @@ token)
 	set) token_set ;;
 	hash) token_hash ;;
 	clear)
-		not_armed || exit 3
+		may_write || exit
 		rm -f "$PASS" "$REMOVED_STATE"
 		;;
 	*) echo "usage: uhwg token set|hash|clear" >&2 && exit 1 ;;
