@@ -45,6 +45,7 @@ f.write(text); f.close()
 """
 KEY1 = "ssh-ed25519 " + "A" * 60 + " station-1"
 KEY2 = "ssh-ed25519 " + "B" * 60 + " station-2"
+KEY3 = "ssh-ed25519 " + "C" * 60 + " station-3"
 WG_CONF = (
     "address=10.47.1.5/16;allowed=10.47.0.0/24;hub_key=" + "H" * 43 + "=;endpoint=192.0.2.1:51847;keepalive=15"
 )
@@ -258,61 +259,122 @@ class Keys(Base):
         for _ in range(2):
             self.assertEqual(self.keys("named").returncode, 1)
         blocked.rmdir()
-        self.assertEqual(self.keys("named").returncode, 4)
+        self.assertEqual(self.keys("named").returncode, 0, "one was still to go")
         self.assertEqual(self.read(self.AUTH).splitlines(), [named])
+        self.assertEqual(self.keys("named").returncode, 4)
 
-    def test_the_settings_packed_with_the_first_copy(self):
-        (self.root / "usr/bin").mkdir(parents=True)
-        for code, answer, left in ((5, 6, [KEY1, KEY2]), (1, 1, [KEY2]), (0, 0, [KEY2])):
-            self.keys("add", KEY1)
-            self.keys("add", KEY2)
-            path = self.root / "usr/bin/uhupgrade"
-            path.write_text(f'#!/bin/sh\n[ "$*" = forget ] || exit 9\nexit {code}\n')
-            path.chmod(0o755)
-            for _ in range(2):
-                self.assertEqual(self.keys("remove", "station-1").returncode, answer)
-                self.assertEqual(self.read(self.AUTH).splitlines(), left, "on trial nothing is removed")
-
-    def test_apply_with_a_key_that_is_no_longer_in_the_list(self):
-        self.keys("add", KEY1)
-        self.keys("add", KEY2)
-        (self.root / "usr/bin").mkdir(parents=True)
+    def upgrade(self, code):
+        """Stands for `uhupgrade forget`: 0, 5 = not now, anything else = it failed. Every question leaves a line in `asked`."""
         path = self.root / "usr/bin/uhupgrade"
-        asked = self.root / "asked"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\necho "$*" >>"{self.root}/asked"\nexit {code}\n')
+        path.chmod(0o755)
 
-        def upgrade(code):
-            path.write_text(f'#!/bin/sh\necho "$*" >>"{asked}"\nexit {code}\n')
-            path.chmod(0o755)
+    def lists(self, station, auth):
+        for name, keys in ((self.STATION, station), (self.AUTH, auth)):
+            path = self.root / name
+            path.unlink(missing_ok=True)
+            if keys is not None:
+                path.write_text("".join(key + "\n" for key in keys))
 
-        upgrade(5)
-        self.assertEqual(self.keys("apply").returncode, 0, "nothing dropped: as ever")
-        self.assertEqual(self.keys("add", KEY1).returncode, 0)
-        self.assertFalse(asked.exists())
-        (self.root / self.STATION).write_text(KEY2 + "\n")
-        for code, answer in ((5, 6), (5, 6), (1, 1), (0, 0)):
-            upgrade(code)
-            self.assertEqual(self.keys("apply").returncode, answer, "asked again until it is done")
-            self.assertEqual(self.read(self.AUTH).splitlines(), [KEY2], "done here")
-            self.assertEqual(self.read(self.STATION).splitlines(), [KEY2])
-        asked.unlink()
+    def asked(self):
+        path = self.root / "asked"
+        said = path.read_text().split() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return said
+
+    def works(self):
+        return self.read(self.AUTH).splitlines()
+
+    def test_nobody_goes_before_the_packed_settings(self):
+        """However a key is taken away: not now = 5, failed = 1, and it stays among those that may log in, with its name."""
+        one, two = KEY1.replace("station-1", "uh-0123456789"), KEY2
+        for how in (("apply",), ("remove", "station-2"), ("named",)):
+            for code, answer in ((5, 5), (1, 1), (127, 1), (0, 0)):
+                with self.subTest(how[0], forget=code):
+                    self.lists([one] if how == ("apply",) else [one, two], [one, two])
+                    self.upgrade(code)
+                    for _ in range(2 if code else 1):
+                        done = self.keys(*how)
+                        self.assertEqual(done.returncode, answer, "asked again until it is done")
+                        self.assertNotIn("not saved", done.stderr, "the real reason")
+                        self.assertEqual(self.works(), [one, two] if code else [one])
+                        self.assertIn("forget", self.asked())
+                    self.upgrade(0)
+                    self.assertEqual(self.keys("apply").returncode, 0, "whoever comes next goes on with it")
+                    self.assertEqual(self.works(), [one])
+                    self.asked()
+                    self.assertEqual((self.keys("apply").returncode, self.asked()), (0, []), "and nothing is left to do")
+
+    def test_new_keys_are_let_in_whatever_has_to_wait(self):
+        for code, answer in ((5, 5), (1, 1)):
+            self.upgrade(code)
+            self.lists([KEY2], [KEY1])
+            self.assertEqual(self.keys("apply").returncode, answer)
+            self.assertEqual(self.works(), [KEY2, KEY1])
+            self.lists([KEY2], [KEY1, KEY2])
+            self.assertEqual(self.keys("add", KEY3).returncode, 0, "its own key may log in")
+            self.assertEqual(self.works(), [KEY2, KEY3, KEY1])
+            self.asked()
+            self.lists([KEY1], [KEY1])
+            self.assertEqual(self.keys("add", KEY2).returncode, 0)
+            self.assertEqual(self.asked(), [], "nobody has to go")
+
+    def test_a_list_put_back_during_a_trial(self):
+        self.upgrade(5)
+        self.lists([KEY1, KEY3], [KEY1, KEY2])
+        self.assertEqual(self.keys("apply").returncode, 5)
+        self.lists([KEY1, KEY2], self.works())
+        self.assertEqual(self.keys("apply", "start").returncode, 5)
+        self.assertEqual(sorted(self.works()), [KEY1, KEY2, KEY3], "nobody is shut out in a trial")
+        self.lists([KEY1, KEY3], self.works())
+        self.upgrade(0)
         self.assertEqual(self.keys("apply").returncode, 0)
-        self.assertFalse(asked.exists(), "and then nothing is left to do")
-        # written back meanwhile: nothing is dropped any more
-        (self.root / self.STATION).write_text(KEY1 + "\n" + KEY2 + "\n")
-        self.keys("apply")
-        (self.root / self.STATION).write_text(KEY2 + "\n")
-        upgrade(5)
-        self.assertEqual(self.keys("apply").returncode, 6)
-        (self.root / self.STATION).write_text(KEY1 + "\n" + KEY2 + "\n")
-        self.assertEqual(self.keys("apply").returncode, 0)
-        # not saved: it may still log in
-        (self.root / self.STATION).write_text(KEY2 + "\n")
-        blocked = self.root / (self.AUTH + ".new")
-        blocked.mkdir()
-        upgrade(0)
-        self.assertEqual(self.keys("apply").returncode, 1)
-        blocked.rmdir()
-        self.assertEqual(self.keys("apply").returncode, 0)
+        self.assertEqual(self.works(), [KEY1, KEY3])
+
+    def test_without_a_working_key_the_list_comes_first(self):
+        self.upgrade(5)
+        for broken in (None, [], ["junk"]):
+            self.lists([KEY1, KEY2], broken)
+            self.assertEqual(self.keys("apply").returncode, 0)
+            self.assertEqual(self.works(), [KEY1, KEY2])
+        self.assertEqual(self.asked(), [])
+
+    def test_the_start_goes_on_with_it_but_never_in_flight(self):
+        self.upgrade(0)
+        self.lists([KEY1], [KEY1, KEY2])
+        mark = self.root / "etc/uhyliant/flying"
+        mark.write_text("")
+        self.assertEqual(self.keys("apply", "start").returncode, 5)
+        self.assertEqual((self.works(), self.asked()), ([KEY1, KEY2], []))
+        mark.unlink()
+        self.assertEqual(self.keys("apply", "start").returncode, 0)
+        self.assertEqual((self.works(), self.asked()), ([KEY1], ["forget"]))
+        start = (OVERLAY / "etc/init.d/S02uhfirstboot").read_text()
+        self.assertIn("uhkeys apply start\n", start)
+
+    def test_a_key_that_only_the_list_has_is_not_forgotten_either(self):
+        named = KEY1.replace("station-1", "uh-0123456789")
+        for how in (("remove", "station-2"), ("named",)):
+            for auth in (None, [named]):
+                self.lists([named, KEY2], auth)
+                self.upgrade(5)
+                self.assertEqual(self.keys(*how).returncode, 5)
+                self.assertEqual(self.works(), [named, KEY2])
+                self.upgrade(0)
+                self.assertEqual(self.keys("apply").returncode, 0)
+                self.assertEqual(self.works(), [named])
+                self.assertIn("forget", self.asked())
+
+    def test_may_this_list_be_written(self):
+        self.lists([KEY1], [KEY1, KEY2])
+        for code, answer in ((5, 5), (3, 1), (0, 0)):
+            self.upgrade(code)
+            for text, gone in ((KEY1, True), (f"{KEY1}\n{KEY2}\n{KEY3}", False), ("", False)):
+                done = self.run_it("usr/bin/uhkeys", "ready", stdin=text + "\n")
+                self.assertEqual(done.returncode, answer if gone else 0)
+                self.assertEqual(self.asked(), ["forget"] if gone else [])
+            self.assertEqual(self.works(), [KEY1, KEY2], "it is only a question")
 
     def test_nothing_changes_while_a_firmware_update_runs(self):
         """It packs the settings and writes them elsewhere: a change made meanwhile would be gone, though «saved»."""
@@ -327,13 +389,18 @@ class Keys(Base):
                 self.assertEqual((args[0], done.returncode), (args[0], 5), done.stderr)
             self.assertEqual(self.keys("list").stdout.splitlines(), [KEY1, KEY2])
             self.assertEqual(self.read(self.STATION).splitlines(), [KEY1, KEY2])
+            # a list that a station has written already: the new key may log in, nobody goes
+            self.lists([KEY2, KEY3], [KEY1, KEY2])
+            self.assertEqual(self.keys("apply").returncode, 5)
+            self.assertEqual(self.works(), [KEY2, KEY3, KEY1])
+            self.lists([KEY1, KEY2], [KEY1, KEY2])
             (lock / "pid").unlink()
             self.assertEqual(self.keys("remove", "station-1").returncode, 0)
 
     def test_an_emptied_list_does_not_lock_everybody_out(self):
         self.keys("add", KEY1)
         (self.root / self.STATION).write_text("")
-        self.keys("apply")
+        self.assertEqual(self.keys("apply").returncode, 1, "nothing was taken away, and it does not say so")
         self.assertEqual(self.read(self.AUTH).splitlines(), [KEY1])
 
 

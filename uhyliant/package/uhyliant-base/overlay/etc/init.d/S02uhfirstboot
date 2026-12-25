@@ -66,7 +66,7 @@ start)
 	if [ ! -s "$R/etc/uhyliant/wg.key" ] && command -v wg >/dev/null; then
 		wg genkey | keep "$R/etc/uhyliant/wg.key" 600 || say "the camera's own tunnel key not saved"
 	fi
-	uhkeys apply
+	uhkeys apply start
 	sync
 	;;
 esac

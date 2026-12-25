@@ -1371,16 +1371,42 @@ class UhwgTest(unittest.TestCase):
         self.direct()
         keys = self.root / "etc/uhyliant/station_keys"
         keys.write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n")
-        self.upgrade(0)  # the trial's answer comes only to uhkeys: 6
+        self.upgrade(0)  # «not now» comes only to uhkeys
         path = self.root / "usr/bin/uhupgrade"
         path.write_text(f'#!/bin/sh\necho x >>"{self.root}/n"\n[ "$(wc -l <"{self.root}/n")" = 1 ] || exit 5\n')
         self.meet.gone = {N1}
         self.fc(0, 100)
         self.run_uhwg("look", clock=100)
-        self.assertIn(f"uh-{N1}", keys.read_text())
+        self.assertIn(f"uh-{N1}", (self.root / "etc/dropbear/authorized_keys").read_text())
         self.fc(0, 101)
         self.run_uhwg("watch-turn", clock=101)
         self.assertIn(N1, self.meet.looks[-1][1]["keys"])
+
+    def test_a_preparation_whose_list_has_a_key_less(self):
+        """Asked before anything is written: not now = 5, failed = 1, nothing changed. Nobody has to go: written as ever."""
+        ours, stale = f"ssh-ed25519 AAAAone uh-{N1}\n", "ssh-ed25519 AAAAstale\n"
+        for code, answer in ((5, 5), (1, 1), (0, 0)):
+            for more in (stale, ""):
+                with self.subTest(forget=code, goes=bool(more)):
+                    self.setUp()
+                    self.direct()
+                    auth = self.root / "etc/dropbear/authorized_keys"
+                    auth.parent.mkdir(parents=True, exist_ok=True)
+                    keys = self.root / "etc/uhyliant/station_keys"
+                    for path in (keys, auth):
+                        path.write_text(ours + more)
+                    self.upgrade(code)
+                    self.fc(0, 100)
+                    files = [self.root / "etc/uhyliant" / name for name in ("wg.conf", "wg.peers", "station_keys")]
+                    before = [path.read_text() for path in (*files, auth)]
+                    done = self.run_uhwg("apply", stdin=self.written(), clock=100)
+                    self.assertEqual(done.returncode, answer if more else 0, done.stderr)
+                    if done.returncode:
+                        self.assertEqual([path.read_text() for path in (*files, auth)], before)
+                        self.assertFalse((self.root / "etc/uhyliant/wg.pending").exists())
+                        self.assertNotIn("no room", done.stderr)
+                    else:
+                        self.assertEqual([line.split()[1] for line in auth.read_text().splitlines()], ["AAAAone", "AAAAthree"])
 
     def test_a_mark_nobody_confirms_for_ten_minutes_is_taken_off(self):
         """The battery was pulled while armed: the next power-on finds the mark and nobody ever says «armed» again."""
@@ -2032,7 +2058,7 @@ class UhwgTest(unittest.TestCase):
         (root / "etc/dropbear/authorized_keys").write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAold\n")
         env = dict(os.environ, UH_ROOT=str(root), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
         done = subprocess.run([*os.environ.get("UHWG_SH", "sh").split(), str(UHKEYS), "named"], env=env, capture_output=True, text=True)
-        self.assertEqual(done.returncode, 4)
+        self.assertEqual(done.returncode, 0, "one went now: its open sessions are closed too")
         self.assertEqual((root / "etc/dropbear/authorized_keys").read_text(), f"ssh-ed25519 AAAAone uh-{N1}\n")
 
     def test_the_cloud_taking_the_camera_is_kept_and_forgotten_with_the_group(self):

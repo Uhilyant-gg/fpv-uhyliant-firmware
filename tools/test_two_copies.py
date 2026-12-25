@@ -791,11 +791,11 @@ class TwoCopies(unittest.TestCase):
                 camera.store()
                 camera.tool("install", self.packages["2.1.49"])
                 self.assertEqual((camera.power_on(), camera.image.version), ("up", "2.1.49"))
-                self.assertEqual(self.keys_tool(camera, "remove", "uh-1111111111"), 6)
-                self.assertEqual(camera.settings()[KEYS], self.TWO_KEYS, "still held, and named")
+                self.assertEqual(self.keys_tool(camera, "remove", "uh-1111111111"), 5)
+                self.assertEqual(sorted(camera.settings()["etc/dropbear/authorized_keys"].splitlines()), sorted(self.TWO_KEYS.splitlines()), "still held, and named")
                 camera.station = good
                 self.assertEqual(camera.run_up(6)[-1], "up:2.1.49" if good else "up:2.1.48")
-                self.assertEqual(camera.settings()["etc/dropbear/authorized_keys"], self.TWO_KEYS)
+                self.assertEqual(sorted(camera.settings()["etc/dropbear/authorized_keys"].splitlines()), sorted(self.TWO_KEYS.splitlines()))
                 if good:
                     self.assertEqual(self.keys_tool(camera, "remove", "uh-1111111111"), 0)
                     self.assertFalse(self.packed(camera))
@@ -822,8 +822,9 @@ class TwoCopies(unittest.TestCase):
                 camera = camera_on_trial()
                 self.assertEqual(self.keys_tool(camera, "apply"), 0, "nothing dropped")
                 (camera.settings_live / KEYS).write_text(fewer)
-                self.assertEqual(self.keys_tool(camera, "apply"), 6)
-                self.assertEqual((camera.settings()[KEYS], camera.settings()[auth]), (fewer, fewer), "done here")
+                for _ in range(2):
+                    self.assertEqual(self.keys_tool(camera, "apply"), 5)
+                    self.assertEqual(sorted(camera.settings()[auth].splitlines()), sorted(self.TWO_KEYS.splitlines()))
                 self.assertTrue(self.packed(camera))
                 camera.station = good
                 self.assertEqual(camera.run_up(6)[-1], "up:2.1.49" if good else "up:2.1.48")
@@ -841,7 +842,7 @@ class TwoCopies(unittest.TestCase):
             (lock / "pid").write_text(str(os.getpid()))
             camera.env["UHU_LOCK"] = str(lock)
             self.assertEqual(self.keys_tool(camera, "apply"), 5)
-            self.assertEqual(camera.settings()[auth], self.TWO_KEYS, "an update runs: nothing changed")
+            self.assertEqual(sorted(camera.settings()[auth].splitlines()), sorted(self.TWO_KEYS.splitlines()), "nobody goes")
             self.assertTrue(self.packed(camera))
             shutil.rmtree(lock)
             self.assertEqual(self.keys_tool(camera, "apply"), 0)

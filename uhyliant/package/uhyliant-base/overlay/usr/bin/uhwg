@@ -1432,6 +1432,12 @@ apply() {
 			echo "$keys" | grep -qE " uh-$by( |\$)"; } || { rm -f "$inp.conf"; echo "bad ssh keys" >&2; return 2; }
 	fi
 	may_write || { n=$?; rm -f "$inp.conf"; return $n; }
+	# a key would go with this list and it cannot now: said before anything is written
+	if [ -n "$keys" ]; then
+		n=0
+		printf '%s\n' "$keys" | $UHKEYS ready || n=$?
+		[ $n = 0 ] || { rm -f "$inp.conf"; return $n; }
+	fi
 	# what is there now, to come back to (an earlier `apply` still waiting: its «before» stays the one)
 	if [ ! -e "$PENDING" ]; then
 		rm -f "$PREV.conf" "$PREV.peers" "$PREV.keys"
@@ -1473,7 +1479,10 @@ apply() {
 	fi
 	rm -f "$inp.conf"
 	if [ -n "$keys" ]; then
-		{ printf '%s\n' "$keys" | keep "$SKEYS" 600 && $UHKEYS apply; } || { apply_back "no room"; return 4; }
+		printf '%s\n' "$keys" | keep "$SKEYS" 600 || { apply_back "no room"; return 4; }
+		n=0
+		$UHKEYS apply || n=$?
+		[ $n = 0 ] || { apply_back "its keys were not taken over ($n)"; return $n; }
 	fi
 	if [ -n "$word" ]; then
 		# somebody was taken away since the last preparation: they could have read the old secret. A new one, and the
