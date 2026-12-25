@@ -1253,7 +1253,10 @@ take_away() {
 		# does the camera's last key that may log in: uhkeys never removes that one.)
 		$UHKEYS remove "uh-$n" >/dev/null 2>&1 || logger -t uhwg "the SSH key of $n stays (the last one, or not saved)"
 		if [ -d "$AGENT_KEYS" ]; then
-			(umask 077 && echo "gone=$n" >"$AGENT_KEYS/gone-$n.tmp") && mv -f "$AGENT_KEYS/gone-$n.tmp" "$AGENT_KEYS/gone-$n"
+			# whole or not at all: written under a dot name (the agent never reads those), then renamed
+			{ (umask 077 && echo "gone=$n" >"$AGENT_KEYS/.gone-$n.tmp") &&
+				mv -f "$AGENT_KEYS/.gone-$n.tmp" "$AGENT_KEYS/gone-$n"; } ||
+				logger -t uhwg "the agent was not told that $n is gone"
 		fi
 		rm -f "$NOTE.$n"
 		grep -qxE "(owner|node)=$n" "$BOOT_AGENT" 2>/dev/null && rm -f "$BOOT_AGENT"
