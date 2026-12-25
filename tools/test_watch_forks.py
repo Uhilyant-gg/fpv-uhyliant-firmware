@@ -253,6 +253,7 @@ class Tunnel(Base):
         )
         self.env.update(UHWG_ROOT=str(self.root), UHWG_CLOCK=str(self.root / "clock"))
         self.stations = False
+        self.flown = False
 
     def prepare(self):
         for name in ("etc", "var", "sys", "tmp"):
@@ -272,6 +273,11 @@ class Tunnel(Base):
             self.put("etc/uhyliant/wg.peers", f"{STATION} 10.47.2.1/32 {'a1' * 16} 198.51.100.7:51847\n")
             self.put("etc/uhyliant/cloud.token", "p" * 40)
             self.put("tmp/uh_station.0a1b2c3d", f"at={self.clock}\narmed=0\nstation=192.168.1.20\n")
+        if self.flown:
+            # the drone is armed: this flight's mark, the agent's word and the station's note say so
+            self.put("etc/uhyliant/flying", "")
+            self.put("tmp/uhagent.armed", f"armed=1\nat={self.clock}\nfly=1\n")
+            self.put("tmp/uh_station.0a1b2c3d", f"at={self.clock}\narmed=1\nstation=192.168.1.20\n")
 
     def per_second(self, name):
         """A turn of an ordinary second, and of every fifth one (the camera's own record is looked at)."""
@@ -295,6 +301,13 @@ class Tunnel(Base):
     def test_forks_per_look_with_stations(self):
         self.stations = True
         self.per_second("uhwg-stations")
+
+    def test_forks_per_look_in_flight(self):
+        """The turns of a flight cost no more than those on the ground: the mark, the notes and the mailbox's pace
+        are read without a process of their own."""
+        self.stations = self.flown = True
+        self.per_second("uhwg-stations")
+        self.assertTrue((self.root / "etc/uhyliant/flying").exists(), "the mark stays while armed")
 
     def test_watch_still_sees_the_hub_lost_after_lost_s(self):
         """The heartbeat stops: lost at the second turn without new bytes (LOST_S = 2), as before; the camera's own

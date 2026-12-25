@@ -207,8 +207,9 @@ class Keys(Base):
         self.assertEqual(self.keys("list").stdout.splitlines(), [KEY1, KEY2])
         self.assertEqual(self.keys("remove", "station-1").returncode, 0)
         self.assertEqual(self.keys("list").stdout.splitlines(), [KEY2])
-        self.assertEqual(self.keys("remove", "station-2").returncode, 0)
-        self.assertEqual(self.keys("list").stdout.strip(), "", "the last one can be taken away on purpose")
+        # the last way in stays, whoever asks: a camera nobody can log in to needs a programmer
+        self.assertEqual(self.keys("remove", "station-2").returncode, 3)
+        self.assertEqual(self.keys("list").stdout.splitlines(), [KEY2])
         self.assertNotEqual(self.keys("add", "junk").returncode, 0)
 
     def test_a_full_partition_keeps_every_key(self):

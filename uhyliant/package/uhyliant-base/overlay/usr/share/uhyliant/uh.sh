@@ -76,6 +76,26 @@ armed_last() {
 	return 0
 }
 
+# --- the flight controller's own word ------------------------------------------------------------------------------
+# The agent reads «armed» from the flight controller's data it carries and writes /tmp/uhagent.armed («armed=1|0|u»,
+# «at=<uptime>», «fly=1|0») every second. «fly=1»: «armed» cannot be asked on this drone and a pilot holds the controls
+# with his channels going out, so it may be flying. Older than FC_FRESH_S, or no file: unknown.
+FC_FRESH_S=5
+
+fc_word() {
+	# $1 = the agent's note, $2 = now (uptime, s) → FC: 1, 0 or u; FLY: 1, 0 or u (an agent that does not say)
+	local k v at word fly
+	FC=u FLY=u at='' word='' fly=''
+	[ -f "$1" ] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in at) at=$v ;; armed) word=$v ;; fly) fly=$v ;; esac
+	done <"$1"
+	is_num "$at" && [ "$at" -le "$2" ] && [ $(($2 - at)) -le $FC_FRESH_S ] || return 0
+	case "$word" in 1 | 0) FC=$word ;; esac
+	case "$fly" in 1 | 0) FLY=$fly ;; esac
+	return 0
+}
+
 updating() {
 	# a firmware update runs (sysupgrade, or uhupgrade with its lock): it restarts the camera itself
 	local upg

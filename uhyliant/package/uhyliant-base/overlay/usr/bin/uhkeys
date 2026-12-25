@@ -1,12 +1,22 @@
 #!/bin/sh
 # FPV Uhyliant: the keys that may log in over SSH (no passwords exist on this camera).
 #   uhkeys add "<public key line>"     a station's key (kept in /etc/uhyliant/station_keys)
-#   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment)
+#   uhkeys remove <text>               remove station keys whose line contains <text> (a key or its comment). Never
+#                                      the camera's last way in (exit 3, nothing removed): there is no password here.
+#   uhkeys named                       only the station keys that bear a station's name (« uh-<node>») stay: one
+#                                      with no name was written the older way and nobody can tell whose it is (uhwg,
+#                                      when a station is taken out of the group). Nothing is done when no named key
+#                                      would be left (exit 2): the camera must not lose its last way in. Exit 4: none to drop
+#                                      (what may log in is still made anew from the list: a power cut between the two
+#                                      files must not leave a dropped key working).
+#   uhkeys hangup                      the SSH sessions that are open now are closed (uhwg, after a station was taken
+#                                      out of the camera's group: dropbear does not say whose session is whose, so
+#                                      every one goes; the listener stays and the others log in again)
 #   uhkeys list                        what may log in now
 #   uhkeys apply                       rebuild authorized_keys: station keys + the image's developer keys
 # A list is written whole or not at all (uh.sh, keep; audit 2.1.48, W5: a full partition left it empty and nobody could
-# log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, unless the last key was
-# just removed on purpose.
+# log in): exit 1 = not saved, the old one stays. An empty list never replaces a working one, and the last
+# key that may log in is never removed.
 . "${UH_LIB:-/usr/share/uhyliant/uh.sh}"
 R=${UH_ROOT:-} # tests only: a folder standing in for /
 STATION=$R/etc/uhyliant/station_keys
@@ -52,10 +62,36 @@ add)
 	;;
 remove)
 	[ -n "$2" ] && [ -f "$STATION" ] || exit 1
+	grep -qF "$2" "$STATION" || { apply; exit 0; }
+	# the last way in stays, whoever asks: a camera nobody can log in to is lost (a programmer brings it back)
+	if ! grep -vF "$2" "$STATION" | grep -qE "$LINE" && ! cat "$R"/usr/share/uhyliant/keys/*.pub 2>/dev/null | grep -qE "$LINE"; then
+		logger -t uhkeys "that is the last key that may log in: it stays"
+		exit 3
+	fi
 	grep -vF "$2" "$STATION" | keep "$STATION" 600 || { failed station_keys; exit 1; }
-	apply empty
+	apply
+	;;
+named)
+	[ -f "$STATION" ] || exit 2
+	NAMED=' uh-[0-9a-f]{10}( |$)'
+	grep -E "$LINE" "$STATION" | grep -qE "$NAMED" || exit 2
+	if ! grep -E "$LINE" "$STATION" | grep -qvE "$NAMED"; then
+		apply # every key bears a name already
+		exit 4
+	fi
+	grep -E "$LINE" "$STATION" | grep -E "$NAMED" | keep "$STATION" 600 || { failed station_keys; exit 1; }
+	logger -t uhkeys "the keys with no station's name are gone"
+	apply
+	;;
+hangup)
+	main=$(cat "$R/var/run/dropbear.pid" 2>/dev/null)
+	[ -n "$main" ] || exit 0 # which one is the listener is not known: nobody is touched
+	for p in $(${UH_PIDOF:-pidof} dropbear 2>/dev/null); do
+		[ "$p" = "$main" ] || ${UH_KILL:-kill} "$p" 2>/dev/null
+	done
+	logger -t uhkeys "the open sessions closed"
 	;;
 list) cat "$AUTH" 2>/dev/null ;;
 apply) apply ;;
-*) echo "usage: uhkeys add|remove|list|apply" >&2; exit 1 ;;
+*) echo "usage: uhkeys add|remove|named|hangup|list|apply" >&2; exit 1 ;;
 esac
