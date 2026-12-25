@@ -1148,6 +1148,30 @@ class UhwgTest(unittest.TestCase):
         self.assertEqual((self.root / f"tmp/uhagent.keys/gone-{N1}").read_text(), f"gone={N1}\n")
         self.assertFalse((self.root / f"tmp/uh_station.{N1}").exists())
         self.assertFalse((self.root / "etc/uhagent.boot").exists(), "that station wrote it")
+
+    def test_the_word_for_the_agent_is_written_under_a_name_the_agent_never_reads(self):
+        """The agent looks at its folder at any moment: a file still being written has a name that begins with a dot
+        (no agent ever read those) and is renamed when whole."""
+        self.direct()
+        keys = self.root / "etc/uhyliant/station_keys"
+        keys.write_text(f"ssh-ed25519 AAAAone uh-{N1}\nssh-ed25519 AAAAtwo uh-{N2}\n")
+        folder = self.root / "tmp/uhagent.keys"
+        folder.mkdir(parents=True)
+        moves = self.root / "moves"
+        real = shutil.which("mv")
+        (self.bin / "mv").write_text(f'#!/bin/sh\necho "$@" >>"{moves}"\nexec "{real}" "$@"\n')
+        (self.bin / "mv").chmod(0o755)
+        self.meet.gone = {N1}
+        self.station_note(N2, 0, 100)
+        self.fc(0, 100)
+        self.run_uhwg("look", clock=100)
+        self.assertEqual((folder / f"gone-{N1}").read_text(), f"gone={N1}\n")
+        mine = [line.split() for line in moves.read_text().splitlines() if "uhagent.keys" in line]
+        self.assertEqual(len(mine), 1, mine)
+        source, target = mine[0][-2], mine[0][-1]
+        self.assertTrue(source.rsplit("/", 1)[-1].startswith("."), source)
+        self.assertEqual(target.rsplit("/", 1)[-1], f"gone-{N1}")
+        self.assertEqual([p.name for p in folder.iterdir()], [f"gone-{N1}"], "nothing else is left there")
         self.assertIn("renew=yes", self.run_uhwg("status", clock=100).stdout)
         self.assertEqual(self.state("endpoint"), "192.0.2.1:51847", "the hub is never the cloud's to take")
         # the camera looks again at once: the cloud keeps what it has now (the owner's «доступ забрано ✓»)
