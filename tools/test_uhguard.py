@@ -400,6 +400,24 @@ class FlightTest(Base):
                 self.assertTrue(self.rebooted(2500))
                 self.assertEqual((self.root / "dev/ttyS3").read_bytes(), b"", "nothing is written to that port")
 
+    def test_a_saved_controller_powered_after_the_start_is_asked(self):
+        """The agent's state has «waiting=» then. Its word counts like a found one's; its silence is no word at all."""
+        for name, protocol, wire, restarts in (
+            ("armed", "MSP BTFL", msp_status(True), False),
+            ("MAVLink armed", "MAVLink ArduPilot", heartbeat(True), False),
+            ("not armed", "MSP BTFL", msp_status(False), True),
+            ("MAVLink not armed", "MAVLink ArduPilot", heartbeat(False), True),
+            ("never powered", "MSP BTFL", b"", True),
+            ("cannot say it", "CRSF ", msp_status(True), True),
+        ):
+            with self.subTest(name):
+                (self.root / "uh.armed").unlink(missing_ok=True)
+                (self.root / "calls").unlink(missing_ok=True)
+                self.port("", wire)
+                (self.root / "uhfc.state").write_text(f"status=none\nwaiting=/dev/ttyS3 115200 {protocol}\nwaiting_rc=/dev/ttyS2 420000 CRSF\n")
+                self.assertEqual(self.rebooted(2500), restarts)
+                self.assertEqual(self.asked() > 0, protocol.startswith("MSP"))
+
     def test_asked_only_before_a_restart_and_once_a_minute(self):
         self.port("MSP")
         for now in (1010, 1093, 1890):
