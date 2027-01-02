@@ -998,6 +998,8 @@ judge() {
 			J_NEXT=$((j_up + 30))
 			air
 			[ $AIR != 1 ] && [ -n "$j_waits" ] || return 1
+			j_waits=$(waits_for) # asking took up to 22 s: what was missing may have come (the next look confirms)
+			[ -n "$j_waits" ] || return 1
 			if [ $AIR = u ]; then
 				[ -z "$J_SPENT" ] || return 1
 				J_SPENT=1
