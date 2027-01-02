@@ -518,9 +518,12 @@ class Camera:
             for name in ("uh_station", "uh_station.0123456789abcdef"):  # camera_guard.py: its own note and the old single one
                 (tmp / name).write_text("at=5\narmed=0\nstation=192.0.2.1\nid=0123456789abcdef\n")
 
-    def controller(self, protocol: str, wire: bytes = b"") -> None:
-        """S00uhfc's result and the port («» = no controller): a file, so what it holds is there at every look."""
+    def controller(self, protocol: str, wire: bytes = b"", late: bool = False) -> None:
+        """S00uhfc's result and the port («» = no controller): a file, so what it holds is there at every look.
+        late = the saved controller was silent at the start and got its power afterwards, or never."""
         found = f"status=found\nport=/dev/ttyS3\nbaud=115200\nprotocol={protocol}\nvariant=BTFL\n"
+        if late:
+            found = f"status=none\nports=2\nwaiting=/dev/ttyS3 115200 {protocol} BTFL\n"
         (self.root / "tmp/uhfc.state").write_text(found if protocol else "status=none\nports=2\n")
         (self.root / "dev/ttyS3").write_bytes(wire)
 

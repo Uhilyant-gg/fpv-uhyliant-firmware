@@ -415,6 +415,26 @@ class TwoCopies(unittest.TestCase):
                         camera.tool("install", package)
                         self.assertIn("done=reboot", camera.said)
 
+    def test_an_update_asks_a_controller_powered_after_the_start(self):
+        """Its word counts also while a station is there that does not read it; its silence is as no controller."""
+        package = self.packages["2.1.51"]
+        a = "uh_station.0123456789abcdef"
+        for name, protocol, armed, silent in (
+            ("MSP", "MSP", msp_status(True), b""),
+            ("MAVLink", "MAVLink", heartbeat(True), b""),
+        ):
+            for notes in ([], [(a, "u", 5)], [(a, "0", 5)]):
+                with self.subTest(name, notes=notes):
+                    camera = self.camera(self.two)
+                    self.grounds(camera, notes=notes)
+                    camera.controller(protocol, armed, late=True)
+                    self.refused(camera, "armed", "install", package, "ground")
+                    camera = self.camera(self.two)
+                    self.grounds(camera, notes=notes)
+                    camera.controller(protocol, silent, late=True)
+                    camera.tool("install", package, "ground")
+                    self.assertIn("done=reboot", camera.said)
+
     def test_without_a_controller_the_station_s_operator_answers(self):
         package = self.packages["2.1.51"]
         for name, protocol, wire in self.MUTE:

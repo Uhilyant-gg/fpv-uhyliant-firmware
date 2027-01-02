@@ -204,6 +204,10 @@ fc_kind() { sed -n 's/^protocol=//p' "$FC_FOUND" 2>/dev/null | head -n 1; }
 
 fc_can() { case "$(fc_kind)" in MSP | MAVLink) ;; *) return 1 ;; esac; } # a controller that can say «armed» was found
 
+# «<port> <protocol>» of the saved controller that was silent at the start (powered later, or never): the scan left its port
+# open at its speed («waiting=», uhagent.c). It may be asked; its silence says nothing, a found one's does.
+fc_waits() { sed -n 's/^waiting=\([^ ]*\) [0-9]* \(MSP\|MAVLink\).*/\1 \2/p' "$FC_FOUND" 2>/dev/null | head -n 1; }
+
 bytes_of() { echo "$1" | sed 's/../ 0x&/g'; }
 
 fc_msp() { # hex of the wire → 1 or 0: the last whole answer to MSP_STATUS. ARM is the first bit of its flags.
@@ -248,8 +252,13 @@ fc_mav() { # hex of the wire → 1 or 0: the HEARTBEATs of a vehicle (autopilot 
 fc_ask() {
 	q_kind=$(fc_kind)
 	q_port=$(sed -n 's/^port=//p' "$FC_FOUND" 2>/dev/null | head -n 1)
+	if ! fc_can; then
+		q_port=$(fc_waits)
+		[ -n "$q_port" ] || return 0
+		q_kind=${q_port#* } q_port=${q_port% *}
+	fi
 	q_port=${DEV:-/dev}/${q_port##*/}
-	fc_can && [ -e "$q_port" ] || return 0
+	[ -e "$q_port" ] || return 0
 	for q_try in 1 2 3; do
 		timeout 1 cat "$q_port" >/dev/null 2>&1
 		if [ "$q_kind" = MSP ]; then
@@ -268,7 +277,7 @@ air_now() {
 	# a restart and before an update. A station's «0» may be a minute old, from before the take-off, and what in_flight
 	# remembers may be long over: so a controller that was found is asked, and only its own «not armed» counts, from the
 	# agent (FC=0) or from fc_ask. Its silence leaves AIR as it was. No controller, or one that cannot say it (CRSF):
-	# in_flight and the stations.
+	# in_flight and the stations; one that was silent at the start (fc_waits) is asked too, and silent again it is as none.
 	# Not asked while a station is there: the agent reads the same port then, its word counts (AIR_BUSY=1; FC_ANYWAY=1 asks
 	# all the same, but never while the pilot of a station that is there holds the controls: his commands go over that port).
 	# Not asked again for FC_ASK_S.
@@ -285,7 +294,7 @@ air_now() {
 	if ! fc_can; then
 		# SAID=0: it has answered the agent before, but where it is this start does not know
 		[ $AIR = 1 ] || [ $GROUND = 0 ] || [ "$SAID" = 0 ] || AIR=0
-		return 0
+		[ -n "$(fc_waits)" ] || return 0
 	fi
 	heard_at "${1%/*}" "$2"
 	if { [ -z "$FC_ANYWAY" ] || [ "$PILOT" = 1 ]; } && [ "$HEARD" -ge 0 ] && [ $(($2 - HEARD)) -le $HEARD_S ]; then
