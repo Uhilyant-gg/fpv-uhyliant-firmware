@@ -544,6 +544,24 @@ class TwoCopies(unittest.TestCase):
                 camera.tool("judge")
                 self.assertEqual(camera.events(), ["reboot"], "on the ground the limit holds")
 
+    def test_what_was_missing_comes_while_the_controller_is_asked(self):
+        """The last look of a trial waits 10 s for the controller's word: the copy proved meanwhile is not given up."""
+        for name, wire in (("silent", b""), ("not armed", msp_status(False))):
+            with self.subTest(name):
+                camera = self.camera(self.pending)
+                boot = camera.root / "tmp/uhboot"
+                boot.unlink()
+                camera.controller("MSP", wire)
+                self.grounds(camera, notes=[("uh_station.0123456789abcdef", "0", 895)], now=900)
+                (camera.root / "tmp/uhagent.heard").write_text("at=899\n")
+                (camera.where / "on_sleep").write_text('echo firstframe=12 >"$UHU_ROOT/tmp/uhboot"\n')
+                self.assertNotEqual(camera.tool("judge"), 0)
+                self.assertTrue(boot.exists(), "it has waited")
+                self.assertEqual(camera.events(), [])
+                self.assertEqual(camera.operations(), [], "the tries are left")
+                camera.tool("judge")
+                self.assertEqual(camera.status()["state"], "ok")
+
     def test_a_trial_that_cannot_end_by_a_restart_is_the_last_one(self):
         """No controller, or CRSF, and nobody there: no restart in doubt, but the very next power-on starts the good copy.
         A station that comes after all still makes the running copy the good one."""
