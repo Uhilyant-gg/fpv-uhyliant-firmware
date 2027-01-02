@@ -63,6 +63,10 @@ jobs:
           gcc -std=c99 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all '-DUH_USBKEEP_SOCK="/tmp/uhuvchold-test.sock"' -Iuhyliant/waybeam/include -o /tmp/test_uh_usbkeep uhyliant/waybeam/tests/test_uh_usbkeep.c
           /tmp/test_uh_usbkeep
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -Os -Iuhyliant/waybeam/include -o /tmp/uhuvchold uhyliant/waybeam/src/uh_uvchold.c
+      - name: The main video's RTP time (host tests)
+        run: |
+          gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_rtp_clock uhyliant/waybeam/tests/test_uh_rtp_clock.c
+          /tmp/test_uh_rtp_clock
       - name: Zone window core (host tests)
         run: |
           gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Iuhyliant/waybeam/include -o /tmp/test_uh_zone_core uhyliant/waybeam/tests/test_uh_zone_core.c uhyliant/waybeam/src/uh_zone_core.c

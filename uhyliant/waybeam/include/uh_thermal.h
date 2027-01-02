@@ -41,15 +41,15 @@ int uh_thermal_can_scale(void);
 void uh_thermal_quality(uint32_t kbps, uint32_t fps, int paused);
 /* The stream's port = the video's + delta (default 1). */
 void uh_thermal_set_port_delta(int delta);
-/* One USB picture (YUYV / UYVY packed, NV12, Y16, GREY) into the encoder; cx,cy,cw,ch: the part with a picture (the
+/* One USB picture (YUYV / UYVY packed, Y16, GREY) into the encoder; cx,cy,cw,ch: the part with a picture (the
  * grabber's black bands cut off, a thermal core's picture without its temperature rows; cw 0 = all), scaled to the
  * whole encoder picture where DIVP does it (YUYV / UYVY), else taken from cx,cy at the encoder's size. 0 = taken,
  * 1 = not wanted now (fewer pictures, overheated), -1 = failed. */
 int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64_t pts_us, uint32_t cx, uint32_t cy,
 	uint32_t cw, uint32_t ch);
-/* The same for a picture made here (a USB camera's MJPG, decoded on the CPU), in two steps: is one wanted now — asked
- * before it is decoded, 1 = yes, and counted as the last one taken — and then the NV12 picture itself (w x h at least
- * the encoder's; its top left part goes in). 0 = taken, -1 = failed. */
+/* The same for an NV12 picture (a USB camera's own, or its MJPG decoded on the CPU), in two steps: is one wanted now —
+ * asked before it is decoded, 1 = yes, and counted as the last one taken — and then the NV12 picture itself (w x h at
+ * least the encoder's; its top left part goes in, nothing is scaled). 0 = taken, -1 = failed. */
 int uh_thermal_take(uint64_t pts_us);
 int uh_thermal_push_nv12(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, uint64_t pts_us);
 void uh_thermal_close(void);

@@ -781,8 +781,6 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 						src + (size_t)(cy + row) * stride + cx, g_w);
 			for (uint32_t row = 0; row < g_h / 2; row++)
 				memset((uint8_t *)d->pVirAddr[1] + (size_t)row * d->u32Stride[1], 0x80, g_w);
-		} else if (fourcc == V4L2_PIX_FMT_NV12) {
-			copy_nv12(d, src, src + (size_t)stride * g_h, stride);
 		} else {
 			yuyv_to_nv12(src, stride, fourcc == V4L2_PIX_FMT_UYVY, d->pVirAddr[0], d->u32Stride[0], d->pVirAddr[1],
 				d->u32Stride[1], g_w, g_h);

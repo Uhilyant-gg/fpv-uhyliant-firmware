@@ -1380,6 +1380,12 @@ static void *worker(void *arg)
 				mjpg_stop(&mj); /* another device, with a raw picture: as ever */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.w, src_h, u.fps,
 				!raw_only && uh_thermal_can_scale(), &q);
+			if (u.fourcc == V4L2_PIX_FMT_NV12) {
+				/* not scaled (uh_thermal gives only YUYV to DIVP): half a picture asked for would be the top
+				 * left quarter. The whole one goes, at the low step's own bitrate: that step is for a weak link */
+				q.w = u.w & ~15u;
+				q.h = src_h & ~1u;
+			}
 			uh_usb_stream_cap(set.preset, set.cap, &q);
 			slow = set.level == 0 || q.kbps <= UH_USB_CRAWL_KBPS ? "link" : "";
 			if (now - heat_at >= 1000000u) {
@@ -1590,8 +1596,12 @@ static void *worker(void *arg)
 			} else if (b.index < (uint32_t)u.nbufs) { /* crop w = 0 (not known yet): the whole picture */
 				/* the pictures the preset and the link want into the encoder (DIVP, or one CPU move) */
 				uint64_t cpu = thread_cpu_us();
-				if (uh_thermal_push((const uint8_t *)u.mem[b.index], u.stride, u.fourcc, pts, crop.x,
-					crop.y, crop.w, crop.h) == 0)
+				const uint8_t *f = (const uint8_t *)u.mem[b.index];
+				if (u.fourcc == V4L2_PIX_FMT_NV12) { /* its colour lies under all the device's rows, sent or not */
+					if (uh_thermal_take(pts) && uh_thermal_push_nv12(f, f + (size_t)u.stride * u.h, u.stride,
+						u.w, u.h, pts) == 0)
+						fps_count++;
+				} else if (uh_thermal_push(f, u.stride, u.fourcc, pts, crop.x, crop.y, crop.w, crop.h) == 0)
 					fps_count++;
 				cpu_us += thread_cpu_us() - cpu;
 			}

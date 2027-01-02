@@ -477,7 +477,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 		f->fmt.pix.width = d->w;
 		f->fmt.pix.height = d->h;
 		f->fmt.pix.pixelformat = d->fourcc;
-		f->fmt.pix.bytesperline = d->fourcc == V4L2_PIX_FMT_MJPEG ? 0 : d->w * 2;
+		f->fmt.pix.bytesperline = d->fourcc == V4L2_PIX_FMT_MJPEG ? 0 : d->fourcc == V4L2_PIX_FMT_NV12 ? d->w : d->w * 2;
 		return 0;
 	}
 	case VIDIOC_S_FMT: {
@@ -491,7 +491,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 			return fail(EIO); /* it is still starting: its answers do not come */
 		d->w = f->fmt.pix.width;
 		d->h = f->fmt.pix.height;
-		f->fmt.pix.bytesperline = d->fourcc == V4L2_PIX_FMT_MJPEG ? 0 : d->w * 2;
+		f->fmt.pix.bytesperline = d->fourcc == V4L2_PIX_FMT_MJPEG ? 0 : d->fourcc == V4L2_PIX_FMT_NV12 ? d->w : d->w * 2;
 		return 0;
 	}
 	case VIDIOC_S_PARM:
@@ -618,6 +618,8 @@ static int fake_select(int nfds, fd_set *rf, struct timeval *tv)
 	return dev_of(nfds - 1) ? 0 : 1;
 }
 
+static Dev card, core, other;
+
 /* ── The second stream's encoder, the picture settings, HTTP ────────────────────────────────────────────────── */
 static struct {
 	int open, paused, opens;
@@ -668,13 +670,15 @@ int uh_thermal_push(const uint8_t *src, uint32_t stride, uint32_t fourcc, uint64
 	uint32_t cw, uint32_t ch)
 {
 	(void)src, (void)pts, (void)cx, (void)cy, (void)ch;
-	CHECK(E.src_w * 2 == stride, "the encoder is set for another device's picture");
+	CHECK(E.src_w * (fourcc == V4L2_PIX_FMT_NV12 ? 1 : 2) == stride, "the encoder is set for another device's picture");
 	return E.paused ? 1 : taken(fourcc, cw, ch);
 }
 
 int uh_thermal_push_nv12(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, uint64_t pts)
 {
-	(void)y, (void)uv, (void)stride, (void)pts;
+	(void)pts;
+	if (uv == y + (size_t)stride * other.h && other.fourcc == V4L2_PIX_FMT_NV12 && other.streaming)
+		return taken(V4L2_PIX_FMT_NV12, E.w, E.h); /* the device's own buffer, its colour rows where they are */
 	return taken(V4L2_PIX_FMT_MJPEG, w, h);
 }
 
@@ -745,7 +749,12 @@ static const Dev CORE = {.vid = 0x32c9, .pid = 0x2004, .card = "ircam-composite"
 	.size = {{640, 512, 50}}, .node = -1};
 static const Dev WEBCAM = {.vid = 0x046d, .pid = 0x0825, .card = "HD Webcam", .fourcc = V4L2_PIX_FMT_MJPEG,
 	.size = {{640, 512, 30}, {320, 240, 30}}, .node = -1};
-static Dev card, core, other;
+
+static const Dev NV12CAM = {.vid = 0x1e4e, .pid = 0x0109, .card = "NV12 Camera", .fourcc = V4L2_PIX_FMT_NV12,
+	.size = {{640, 480, 30}}, .node = -1};
+
+/* «Мінімум» is for a weak link: 64 kbit/s as with the halved 320x240 before (the whole picture's own would be 111) */
+static void nv12_least_kbps(void) { CHECK(E.kbps == 64 && E.fps == 10, "NV12 on «Мінімум»: more bits than the step has"); }
 
 static void look(void) { E.pictures = 0; }
 
@@ -938,6 +947,13 @@ static void at_64(void)
 }
 static void at_1500(void) { CHECK(E.kbps == 1500 && E.fps == 25 && says("\"slow\":\"\""), "%s", g_json); }
 static void unshared(void) { CHECK(E.kbps == 6144 && says("\"cap\":0,"), "%u kbit/s: %s", E.kbps, g_json); }
+static void preset_min(void) { ask("preset=min"); look(); }
+static void nv12_whole(void)
+{
+	CHECK(E.pictures && E.fourcc == V4L2_PIX_FMT_NV12 && E.w == 640 && E.h == 480,
+		"NV12 640x480: encoder %ux%u, format %08x (only YUYV has the scaler: a smaller encoder takes the top left part)",
+		E.w, E.h, E.fourcc);
+}
 static void output_late(void) { E.no_output = 1; }
 static void output_there(void) { E.no_output = 0; look(); }
 static void encoder_quietly_waits(void) { CHECK(!E.open && says("\"error\":\"\",\"w\""), "%s", g_json); }
@@ -1396,6 +1412,10 @@ int main(void)
 		{AT(15), cool_97}, {AT(60), stopped_for_heat}, {AT(60), cool_80}, {AT(63), full_rate}, {AT(64), end});
 	RUN("camera 2 quicker than the main video's output: waits for it, not 30 s", {AT(0), output_late}, {AT(0), card_in},
 		{AT(0), stream_on}, {AT(3), encoder_quietly_waits}, {AT(4), output_there}, {AT(5.5), pictures_now}, {AT(6), end});
+	other = NV12CAM;
+	RUN("a raw NV12 camera on «Мінімум» and on a bad link: the whole picture, never its quarter", {AT(0), other_in_0},
+		{AT(0), stream_on}, {AT(3), nv12_whole}, {AT(3), preset_min}, {AT(6), nv12_whole}, {AT(6), nv12_least_kbps}, {AT(6), link_dead},
+		{AT(8), nv12_whole}, {AT(9), end});
 	/* Review of #89 */
 	rows_from_the_real_picture();
 	other.pictures_after = 1000 * (uint64_t)SEC;
