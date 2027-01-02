@@ -753,6 +753,9 @@ static const Dev WEBCAM = {.vid = 0x046d, .pid = 0x0825, .card = "HD Webcam", .f
 static const Dev NV12CAM = {.vid = 0x1e4e, .pid = 0x0109, .card = "NV12 Camera", .fourcc = V4L2_PIX_FMT_NV12,
 	.size = {{640, 480, 30}}, .node = -1};
 
+/* «Мінімум» is for a weak link: 64 kbit/s as with the halved 320x240 before (the whole picture's own would be 111) */
+static void nv12_least_kbps(void) { CHECK(E.kbps == 64 && E.fps == 10, "NV12 on «Мінімум»: more bits than the step has"); }
+
 static void look(void) { E.pictures = 0; }
 
 static void card_in(void) { plug(&card, 0); look(); }
@@ -1411,7 +1414,7 @@ int main(void)
 		{AT(0), stream_on}, {AT(3), encoder_quietly_waits}, {AT(4), output_there}, {AT(5.5), pictures_now}, {AT(6), end});
 	other = NV12CAM;
 	RUN("a raw NV12 camera on «Мінімум» and on a bad link: the whole picture, never its quarter", {AT(0), other_in_0},
-		{AT(0), stream_on}, {AT(3), nv12_whole}, {AT(3), preset_min}, {AT(6), nv12_whole}, {AT(6), link_dead},
+		{AT(0), stream_on}, {AT(3), nv12_whole}, {AT(3), preset_min}, {AT(6), nv12_whole}, {AT(6), nv12_least_kbps}, {AT(6), link_dead},
 		{AT(8), nv12_whole}, {AT(9), end});
 	/* Review of #89 */
 	rows_from_the_real_picture();

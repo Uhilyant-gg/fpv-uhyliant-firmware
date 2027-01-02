@@ -1359,8 +1359,7 @@ static void *worker(void *arg)
 		UhUsbStream q;
 		const char *slow;
 		uint32_t src_h = u.image_h ? u.image_h : u.h;
-		/* not scaled (uh_thermal gives only YUYV to DIVP): half a picture asked for would be the top left quarter */
-		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY || u.fourcc == V4L2_PIX_FMT_NV12;
+		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP */
 		int mjpg = u.fourcc == V4L2_PIX_FMT_MJPEG;
 		if (mjpg) { /* the decoder itself gives the whole picture or half of it; too big ones always half */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.half ? u.w / 2 : u.w,
@@ -1381,6 +1380,12 @@ static void *worker(void *arg)
 				mjpg_stop(&mj); /* another device, with a raw picture: as ever */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.w, src_h, u.fps,
 				!raw_only && uh_thermal_can_scale(), &q);
+			if (u.fourcc == V4L2_PIX_FMT_NV12) {
+				/* not scaled (uh_thermal gives only YUYV to DIVP): half a picture asked for would be the top
+				 * left quarter. The whole one goes, at the low step's own bitrate: that step is for a weak link */
+				q.w = u.w & ~15u;
+				q.h = src_h & ~1u;
+			}
 			uh_usb_stream_cap(set.preset, set.cap, &q);
 			slow = set.level == 0 || q.kbps <= UH_USB_CRAWL_KBPS ? "link" : "";
 			if (now - heat_at >= 1000000u) {
