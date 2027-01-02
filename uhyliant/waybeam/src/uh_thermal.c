@@ -389,11 +389,12 @@ static int syms(void)
 }
 
 /* The bitrate the encoder is given: the wanted one, more when fewer pictures than it was opened for come (CBR
- * spreads its bits over the pictures it expects), less the whole ones asked by time. */
+ * spreads its bits over the pictures it expects). */
 static uint32_t enc_kbps(void)
 {
 	uint32_t k = g_want_kbps ? g_want_kbps : UH_THERMAL_KBPS_DEFAULT;
-	k = uh_usb_enc_kbps(k, g_fps, g_want_fps);
+	if (g_want_fps && g_fps > g_want_fps)
+		k = k * g_fps / g_want_fps;
 	return k < UH_THERMAL_KBPS_MIN ? UH_THERMAL_KBPS_MIN : k;
 }
 
