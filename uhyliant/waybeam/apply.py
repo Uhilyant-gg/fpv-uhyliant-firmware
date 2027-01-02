@@ -210,6 +210,22 @@ EDITS = [
         "int uh_star6e_qp_cap(uint32_t max_qp)\n{\n\tg_uh_qp_cap = max_qp;\n\treturn rc_commit_intent(1);\n}\n\n"
         "static int apply_qp_delta(int delta)\n{\n",
     ),
+    # The main video's RTP time from the picture's own time, not from the sensor's frames a second: the frames are thinned
+    # after the sensor, and at 10 fps the stream's clock ran three times too slow (uh_rtp_clock.h).
+    ("include/star6e_video.h", '#include "stream_metrics.h"\n', '#include "stream_metrics.h"\n#include "uh_rtp_clock.h"\n'),
+    (
+        "include/star6e_video.h",
+        "\tuint32_t rtp_frame_ticks;\n",
+        "\tuint32_t rtp_frame_ticks;\n\tUhRtpClock uh_clock; /* FPV Uhyliant */\n",
+    ),
+    (
+        "src/star6e_video.c",
+        "\t\tuint64_t capture_us = 0;\n\n\t\tif (sidecar_active) {\n",
+        "\t\tuint64_t capture_us = 0;\n\n"
+        "\t\tstate->rtp_state.timestamp = uh_rtp_clock(&state->uh_clock, state->rtp_state.timestamp,\n"
+        "\t\t\t(stream->count > 0 && stream->packet) ? stream->packet[0].timestamp : 0); /* FPV Uhyliant */\n\n"
+        "\t\tif (sidecar_active) {\n",
+    ),
 ]
 
 
@@ -258,6 +274,7 @@ def main(argv):
         "src/uh_rate_core.c",
         "include/uh_rate.h",
         "include/uh_rate_core.h",
+        "include/uh_rtp_clock.h",
     ):
         shutil.copyfile(HERE / name, root / name)
     for rel, old, new in EDITS:
