@@ -1359,7 +1359,8 @@ static void *worker(void *arg)
 		UhUsbStream q;
 		const char *slow;
 		uint32_t src_h = u.image_h ? u.image_h : u.h;
-		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY; /* no DIVP */
+		/* not scaled (uh_thermal gives only YUYV to DIVP): half a picture asked for would be the top left quarter */
+		int raw_only = u.fourcc == V4L2_PIX_FMT_Y16 || u.fourcc == V4L2_PIX_FMT_GREY || u.fourcc == V4L2_PIX_FMT_NV12;
 		int mjpg = u.fourcc == V4L2_PIX_FMT_MJPEG;
 		if (mjpg) { /* the decoder itself gives the whole picture or half of it; too big ones always half */
 			uh_usb_stream_params_lim(set.preset, set.kbps, set.level, set.amin, set.amax, u.half ? u.w / 2 : u.w,
@@ -1590,8 +1591,12 @@ static void *worker(void *arg)
 			} else if (b.index < (uint32_t)u.nbufs) { /* crop w = 0 (not known yet): the whole picture */
 				/* the pictures the preset and the link want into the encoder (DIVP, or one CPU move) */
 				uint64_t cpu = thread_cpu_us();
-				if (uh_thermal_push((const uint8_t *)u.mem[b.index], u.stride, u.fourcc, pts, crop.x,
-					crop.y, crop.w, crop.h) == 0)
+				const uint8_t *f = (const uint8_t *)u.mem[b.index];
+				if (u.fourcc == V4L2_PIX_FMT_NV12) { /* its colour lies under all the device's rows, sent or not */
+					if (uh_thermal_take(pts) && uh_thermal_push_nv12(f, f + (size_t)u.stride * u.h, u.stride,
+						u.w, u.h, pts) == 0)
+						fps_count++;
+				} else if (uh_thermal_push(f, u.stride, u.fourcc, pts, crop.x, crop.y, crop.w, crop.h) == 0)
 					fps_count++;
 				cpu_us += thread_cpu_us() - cpu;
 			}
