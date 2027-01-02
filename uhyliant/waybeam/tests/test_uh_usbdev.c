@@ -349,6 +349,21 @@ static void test_auto_yields_first(void)
 	assert(!uh_usb_key_due(25, 25, 9000000) && !uh_usb_key_due(25, 13, 9000000) && !uh_usb_key_due(9, 5, 9000000));
 	assert(!uh_usb_key_due(25, 5, 1900000) && uh_usb_key_due(25, 5, 2000000) && uh_usb_key_due(25, 8, 2100000));
 	assert(!uh_usb_key_due(25, 0, 9000000));
+	/* what the encoder is told: as many bits a picture as the wanted rate has */
+	assert(uh_usb_enc_kbps(1000, 25, 0) == 1000 && uh_usb_enc_kbps(1000, 25, 25) == 1000);
+	assert(uh_usb_enc_kbps(1000, 15, 25) == 1000 && uh_usb_enc_kbps(150, 25, 15) == 250);
+	/* whole pictures by time: of 64 wanted 64 goes out, not 91 (weight 11: one whole + 9 in 2 s, it expects one + 24) */
+	assert(uh_usb_enc_kbps(64, 25, 5) == 224 && uh_usb_enc_kbps(64, 30, 5) == 256);
+	for (uint32_t open = 9; open <= 30; open++)
+		for (uint32_t want = 1; want < open; want++) {
+			uint32_t told = uh_usb_enc_kbps(1000, open, want);
+			int by_time = uh_usb_key_due(open, want, UH_USB_KEY_US);
+			/* a second of what goes out, in ordinary pictures, when the encoder gives told / (open + 10) to each */
+			double whole = by_time ? 0.5 : (double)want / open;
+			double out = told * (want + whole * 10) / (open + 10);
+			assert(out > 990 && out < 1001);
+			assert(told >= 1000 && told <= 1000 * open / want);
+		}
 }
 
 static uint32_t step_of(const char *name)

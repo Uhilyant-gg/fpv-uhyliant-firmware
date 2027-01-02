@@ -511,6 +511,19 @@ int uh_usb_key_due(uint32_t open_fps, uint32_t want_fps, uint64_t since_us)
 	return want_fps && open_fps > want_fps * (UH_USB_KEY_US / 1000000u) && since_us >= UH_USB_KEY_US;
 }
 
+uint32_t uh_usb_enc_kbps(uint32_t want_kbps, uint32_t open_fps, uint32_t want_fps)
+{
+	uint64_t period = UH_USB_KEY_US / 1000000u, pictures;
+
+	if (!want_fps || open_fps <= want_fps)
+		return want_kbps;
+	if (!uh_usb_key_due(open_fps, want_fps, UH_USB_KEY_US))
+		return (uint32_t)((uint64_t)want_kbps * open_fps / want_fps);
+	/* what goes out in one period, in ordinary pictures: one whole and the rest */
+	pictures = (uint64_t)want_fps * period + UH_USB_KEY_WEIGHT - 1;
+	return (uint32_t)((uint64_t)want_kbps * (open_fps + UH_USB_KEY_WEIGHT - 1) * period / pictures);
+}
+
 int uh_usb_rate_step(uint32_t have, uint32_t need, uint64_t since_us, uint64_t gap_us)
 {
 	if (!have)
