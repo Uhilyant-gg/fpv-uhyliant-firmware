@@ -298,7 +298,7 @@ air_now() {
 	fi
 	heard_at "${1%/*}" "$2"
 	if { [ -z "$FC_ANYWAY" ] || [ "$PILOT" = 1 ]; } && [ "$HEARD" -ge 0 ] && [ $(($2 - HEARD)) -le $HEARD_S ]; then
-		! fc_can || AIR_BUSY=1
+		AIR_BUSY=1
 		return 0
 	fi
 	[ "$2" -ge "${FC_ASK_AT:-0}" ] || return 0
