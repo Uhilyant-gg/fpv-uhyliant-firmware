@@ -163,7 +163,7 @@ int uh_usb_key_due(uint32_t open_fps, uint32_t want_fps, uint64_t since_us);
  * ones are asked by time (uh_usb_key_due) there are more of them than it counts on, and a whole one weighs about
  * UH_USB_KEY_WEIGHT ordinary ones (bench 2.1.53: 91 kbit/s went out for 64 wanted at 5 of 25 = 10.7; 85-104 on
  * 2.1.54-rc3): they are taken off. Only at the crawl, where it was measured: at a higher bitrate (the processor or the
- * heat took the pictures) a whole one weighs less, and the picture would only get softer. */
+ * heat took the pictures) a whole one probably weighs less (not measured), and the picture would only get softer. */
 #define UH_USB_KEY_WEIGHT 11
 uint32_t uh_usb_enc_kbps(uint32_t want_kbps, uint32_t open_fps, uint32_t want_fps);
 
