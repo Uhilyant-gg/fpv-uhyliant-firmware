@@ -158,6 +158,14 @@ int uh_usb_rate_step(uint32_t have, uint32_t need, uint64_t since_us, uint64_t g
  * open_fps pictures = a second at its full rate, but every 5 s at 5 a second. since_us = since the last one. */
 #define UH_USB_KEY_US 2000000u
 int uh_usb_key_due(uint32_t open_fps, uint32_t want_fps, uint64_t since_us);
+/* The bitrate the encoder is told, so that want_kbps really goes out when want_fps pictures a second come and it was
+ * opened for open_fps (CBR spreads its bits over the pictures it expects, one of them whole every open_fps). When whole
+ * ones are asked by time (uh_usb_key_due) there are more of them than it counts on, and a whole one weighs about
+ * UH_USB_KEY_WEIGHT ordinary ones (bench 2.1.53: 91 kbit/s went out for 64 wanted at 5 of 25 = 10.7; 85-104 on
+ * 2.1.54-rc3): they are taken off. Only at the crawl, where it was measured: at a higher bitrate (the processor or the
+ * heat took the pictures) a whole one probably weighs less (not measured), and the picture would only get softer. */
+#define UH_USB_KEY_WEIGHT 11
+uint32_t uh_usb_enc_kbps(uint32_t want_kbps, uint32_t open_fps, uint32_t want_fps);
 
 /* Y16 (little endian, any bit depth) → 8-bit luma 16…235 with auto contrast. *lo / *hi carry the range between
  * frames (start them at 0 / 0): they follow the picture smoothly. */
